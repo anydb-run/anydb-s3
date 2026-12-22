@@ -1,0 +1,55 @@
+cargo-features = ["panic-immediate-abort"]
+
+[workspace]
+resolver = "3"
+members = []
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MulanPSL-2.0"
+repository = ""
+homepage = ""
+
+# Maximum speed, minimum size. std/core are rebuilt from source with these
+# settings (see `[unstable] build-std` in .cargo/config.toml), so LTO reaches
+# into std instead of linking a prebuilt, unwind-enabled copy.
+# Note: `panic = "immediate-abort"` aborts on the first panic without printing
+# a message or running destructors. Use
+#   --config 'profile.release.panic="abort"'
+# when a diagnosable panic message is more valuable than the last few percent.
+# `cargo test --release` and libtest benches cannot run under this profile:
+# Cargo forces `unwind` for the libtest harness, so build-std would build two
+# std variants and fail with E0152. Run tests with `./test.sh` (dev profile) or
+# pin the strategy for a one-off release run:
+#   cargo test --release --config 'profile.release.panic="unwind"'
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "immediate-abort"
+overflow-checks = false
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+# `bench` inherits `release`. Keep the symbol table so `cargo bench` binaries
+# stay profileable (perf, flamegraph).
+strip = "none"
+# Cargo forces `unwind` for bench targets, so the whole bench graph must use it;
+# otherwise build-std compiles two std variants and fails with E0152.
+panic = "unwind"
+
+# build-std recompiles std for dev/test too; a single opt-level step keeps tests
+# fast without a noticeable build-time cost.
+[profile.dev.package.std]
+opt-level = 1
+
+[profile.test.package.std]
+opt-level = 1

@@ -1,0 +1,5 @@
+# Keep only the source language searchable, in sync with codegraph.json.
+/site/doc/*/
+!/site/doc/zh/
+**/i18n/*/
+!**/i18n/zh/

@@ -1,0 +1,22 @@
+[term]
+quiet = true
+
+# Rebuild std/core from source so the release profile's fat LTO,
+# codegen-units = 1 and immediate-abort panic strategy also cover the standard
+# library. Requires the nightly toolchain and the `rust-src` component:
+#   rustup component add rust-src
+# NOTE: this applies to every target and cannot be overridden from the command
+# line. Cross-compiling a `no_std` crate to a target without std support will
+# fail here because Cargo still builds std; temporarily move this file aside
+# for such a build.
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[target.'cfg(target_arch = "x86_64")']
+rustflags = [
+  "-C",
+  "target-feature=+aes,+pclmulqdq,+ssse3,+avx,+avx2,+adx,+bmi2"
+]
+
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "target-feature=+aes,+sha2,+neon"]

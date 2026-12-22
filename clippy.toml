@@ -1,0 +1,8 @@
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
+  { path = "std::collections::HashSet", reason = "use ihash::HashSet instead" },
+  { path = "std::collections::hash_map::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::hash::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::collections::hash_map::DefaultHasher", reason = "use ihash::IHasher instead" },
+  { path = "std::hash::DefaultHasher", reason = "use ihash::IHasher instead" }
+]

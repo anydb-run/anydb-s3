@@ -1,0 +1,3 @@
+{
+  "exclude": ["/site/doc/*/", "!/site/doc/zh/", "**/i18n/*/", "!**/i18n/zh/"]
+}
