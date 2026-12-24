@@ -1,0 +1,286 @@
+//! Tenant-scoped S3 bucket lifecycle (`ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket`)
+//! and bucket notification configuration (`?notification`).
+
+use anydb_obj_s3::{
+  BucketNotificationRule, EVENT_OBJECT_CREATED_COMPLETE_MULTIPART, EVENT_OBJECT_CREATED_PUT,
+  EVENT_OBJECT_REMOVED_DELETE, key::bucket_object_range,
+};
+use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn};
+use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
+use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi};
+use anydb_spi_type::{EngineId, EngineMask, ResourceId};
+use anydb_tenant::{CAP_TENANT_ADMIN, RESOURCE_ACTIVE, ResourceArgs};
+use hio::srv::{Response, StatusCode};
+
+use crate::{
+  auth::{CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, refresh_tenant_state},
+  error::{S3ErrCode, S3Error, S3Result},
+  meta::{
+    DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, S3Store, is_valid_bucket_name,
+    mp_part_range, mp_upload_bucket_range, push_unique_fence, s3_hub,
+  },
+  xml::{
+    BucketXmlEntry, parse_notification_xml, render_list_buckets, render_notification_config,
+  },
+};
+
+impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
+  S3Store<B, O>
+{
+  /// `GET /` — lists all active S3 buckets owned by `session.tenant_id`.
+  pub async fn list_buckets(&self, session: &AuthSession) -> S3Result<Response> {
+    if !session.cap_mask.contains(CapMask::from_raw(CAP_S3_READ)) {
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "principal lacks S3 read capability",
+      ));
+    }
+    refresh_tenant_state(&self.plane, session.tenant_id).await?;
+    let gate = self.plane.check_gate_fresh(session.tenant_id)?;
+    if gate.blocks_engine(EngineId::S3) {
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "S3 engine disabled or tenant suspended",
+      ));
+    }
+    let is_admin = session.cap_mask.raw() & CAP_TENANT_ADMIN != 0;
+    let all_resources = self.plane.resources_of(session.tenant_id).await?;
+    let mut bucket_li = Vec::new();
+    for res in all_resources {
+      if res.engine_id != EngineId::S3.get()
+        || res.namespace != DEFAULT_BUCKET_NS
+        || res.state != RESOURCE_ACTIVE
+      {
+        continue;
+      }
+      if !is_admin {
+        let Some(rid) = ResourceId::new(res.resource_id) else {
+          continue;
+        };
+        if self.plane.gate_is_stale() {
+          self.plane.sync_gate_cdc().await?;
+        }
+        if !self
+          .plane
+          .authorize(session, rid, CapMask::from_raw(CAP_S3_READ))
+          .await?
+        {
+          continue;
+        }
+      }
+      bucket_li.push(BucketXmlEntry {
+        name: res.name,
+        created_ms: res.created_ms,
+      });
+    }
+    bucket_li.sort_by(|a, b| a.name.cmp(&b.name));
+    let owner_id = format!("tenant-{}", session.tenant_id.get());
+    let body = render_list_buckets(&owner_id, &bucket_li);
+    Ok(
+      Response::new(StatusCode::OK)
+        .header("content-type", "application/xml")
+        .body(body.into_bytes()),
+    )
+  }
+
+  /// `PUT /{bucket}` — provisions a new S3 bucket inside `session.tenant_id`.
+  pub async fn create_bucket(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
+    if !session.cap_mask.contains(CapMask::from_raw(CAP_S3_WRITE)) {
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "principal lacks S3 write capability",
+      ));
+    }
+    if !is_valid_bucket_name(bucket) {
+      return Err(S3Error::new(
+        S3ErrCode::InvalidBucketName,
+        "invalid S3 bucket name",
+      ));
+    }
+    refresh_tenant_state(&self.plane, session.tenant_id).await?;
+    let gate = self.plane.check_gate_fresh(session.tenant_id)?;
+    if gate.blocks_engine(EngineId::S3) {
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "S3 engine disabled or tenant suspended",
+      ));
+    }
+    if self
+      .plane
+      .resource_by_name(
+        session.tenant_id,
+        DEFAULT_BUCKET_NS,
+        EngineId::S3.get(),
+        bucket,
+      )
+      .await?
+      .is_some()
+    {
+      return Err(S3Error::new(
+        S3ErrCode::BucketAlreadyOwnedByYou,
+        "bucket already exists in tenant",
+      ));
+    }
+    let hub = s3_hub();
+    let rec = self
+      .plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: session,
+          namespace: DEFAULT_BUCKET_NS,
+          engine_id: EngineId::S3,
+          name: bucket,
+          config: b"s3v1",
+          password: None,
+        },
+      )
+      .await?;
+
+    let (grant_caller, grant_cap) = if session.cap_mask.raw() & CAP_TENANT_ADMIN != 0 {
+      (
+        session.clone(),
+        CapMask::from_raw(CAP_S3_ALL | CAP_TENANT_ADMIN),
+      )
+    } else {
+      let mut proxy = session.clone();
+      proxy.cap_mask = session.cap_mask.union(CapMask::from_raw(CAP_TENANT_ADMIN));
+      (proxy, session.cap_mask)
+    };
+    self
+      .plane
+      .create_grant(
+        &grant_caller,
+        rec.resource_id,
+        session.principal_id.get(),
+        grant_cap,
+      )
+      .await?;
+
+    Ok(
+      Response::new(StatusCode::OK)
+        .header("location", format!("/{bucket}")),
+    )
+  }
+
+  /// `HEAD /{bucket}` — checks bucket existence and read authorization.
+  pub async fn head_bucket(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
+    let _res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .await?;
+    Ok(Response::new(StatusCode::OK))
+  }
+
+  /// `DELETE /{bucket}` — deletes an empty bucket after verifying `BucketNotEmpty`.
+  pub async fn delete_bucket(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
+    let res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_DELETE))
+      .await?;
+    let kv = self.plane.store();
+    let (obj_start, obj_end) = bucket_object_range(res.resource_id);
+    let existing = kv
+      .scan(&KeyRange::forward(obj_start, obj_end, 1), None, None)
+      .await?;
+    if !existing.is_empty() {
+      return Err(S3Error::new(
+        S3ErrCode::BucketNotEmpty,
+        "the bucket you tried to delete is not empty",
+      ));
+    }
+
+    // Clean up any abandoned multipart upload metadata inside this bucket.
+    let (up_start, up_end) = mp_upload_bucket_range(res.resource_id);
+    let uploads = kv
+      .scan(&KeyRange::forward(up_start, up_end, 1024), None, None)
+      .await?;
+    if !uploads.is_empty() {
+      let mut orphan_blobs = Vec::new();
+      let mut txn = kv.begin(None).await?;
+      let mut fence_li = Vec::new();
+      for pair in uploads {
+        push_unique_fence(kv, &mut fence_li, &pair.key)?;
+        txn.delete(pair.key.clone())?;
+        if let Ok(up) = icode::decode::<MultipartUploadRecord>(&pair.val) {
+          let (ps, pe) = mp_part_range(res.resource_id, &up.upload_id);
+          let parts = kv.scan(&KeyRange::forward(ps, pe, 10_000), None, None).await?;
+          for p in parts {
+            push_unique_fence(kv, &mut fence_li, &p.key)?;
+            txn.delete(p.key)?;
+            if let Ok(part) = icode::decode::<MultipartPartRecord>(&p.val)
+              && !part.obj_key.is_empty()
+              && let Ok(ok) = ObjKey::parse(&part.obj_key)
+            {
+              orphan_blobs.push(ok);
+            }
+          }
+        }
+      }
+      txn.commit(&fence_li, None).await?;
+      self.delete_orphan_blobs(orphan_blobs).await;
+    }
+
+    let hub = s3_hub();
+    self
+      .plane
+      .retire_resource(&hub, session, res.resource_id, false)
+      .await?;
+    Ok(Response::new(StatusCode::NO_CONTENT))
+  }
+
+  /// `GET /{bucket}?notification` — returns configured bucket notification rules as XML.
+  pub async fn get_notification(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
+    let _res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .await?;
+    let s3_mask = EngineMask::one(EngineId::S3).map_or(0, EngineMask::raw);
+    let bucket_prefix = format!("s3/{bucket}/");
+    let rules = self.plane.load_rules(session.tenant_id).await?;
+    let mut out = Vec::new();
+    for r in rules {
+      if !r.enabled || r.engine_mask != s3_mask {
+        continue;
+      }
+      let Some(rest) = r.source_prefix.strip_prefix(&bucket_prefix) else {
+        continue;
+      };
+      let (prefix_pat, kind) = rest.split_once('#').unwrap_or((rest, ""));
+      let prefix = prefix_pat.strip_suffix('*').unwrap_or(prefix_pat).to_owned();
+      let event = match kind {
+        "put" => EVENT_OBJECT_CREATED_PUT,
+        "complete_multipart" => EVENT_OBJECT_CREATED_COMPLETE_MULTIPART,
+        "delete" => EVENT_OBJECT_REMOVED_DELETE,
+        _ => continue,
+      };
+      out.push(BucketNotificationRule {
+        id: format!("rule-{}", r.rule_id),
+        prefix,
+        event_li: vec![event.to_owned()],
+        target_fn_path: format!("/{}", r.target_path),
+        max_attempts: r.max_attempts,
+        base_backoff_ms: r.base_backoff_ms,
+        max_depth: r.max_depth,
+      });
+    }
+    let xml = render_notification_config(&out);
+    Ok(
+      Response::new(StatusCode::OK)
+        .header("content-type", "application/xml")
+        .body(xml.into_bytes()),
+    )
+  }
+
+  /// `PUT /{bucket}?notification` — projects XML notification rules into `trigger_rule` (table 7).
+  pub async fn put_notification(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    body: &[u8],
+  ) -> S3Result<Response> {
+    let _res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_ADMIN))
+      .await?;
+    let cfg = parse_notification_xml(bucket, body)?;
+    self.register_notifications(session, &cfg).await?;
+    Ok(Response::new(StatusCode::OK))
+  }
+}

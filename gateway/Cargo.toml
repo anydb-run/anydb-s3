@@ -1,0 +1,44 @@
+[package]
+name = "anydb_s3_gateway"
+description = "Per-core S3 protocol HTTP/1.1 gateway with SigV4 authentication and streaming object assembly"
+keywords = ["s3", "gateway", "object-storage", "http", "sigv4"]
+categories = ["network-programming", "database-implementations"]
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_obj_s3 = { path = "../../../obj/s3", version = "0.1.0" }
+anydb_rel_sys = { path = "../../../engine/sys", version = "0.1.0" }
+anydb_spi_kv = { path = "../../../spi/kv", version = "0.1.0" }
+anydb_spi_obj = { path = "../../../spi/obj", version = "0.1.0" }
+anydb_spi_proto = { path = "../../../spi/proto", version = "0.1.0" }
+anydb_spi_rel = { path = "../../../spi/rel", version = "0.1.0" }
+anydb_spi_tenant = { path = "../../../spi/tenant", version = "0.1.0" }
+anydb_spi_type = { path = "../../../spi/type", version = "0.1.0" }
+anydb_store = { path = "../../../engine/store", version = "0.1.2", default-features = false }
+anydb_tenant = { path = "../../../tenant/core", version = "0.1.0" }
+anydb_net = { path = "../../../net", version = "0.1.4" }
+crc32c_simd = { path = "../../../alg/codec/crc32c_simd", version = "0.1.0" }
+icode = { path = "../../../alg/codec/icode", version = "0.4.0" }
+ordkey = { path = "../../../alg/codec/ordkey", version = "0.1.0" }
+ihash = { path = "../../../alg/hash/ihash", version = "0.3.1" }
+hio = { path = "../../../hio", version = "0.2.4", features = ["net", "http1", "srv", "tcp"] }
+hio_sync = { path = "../../../hio/core/sync", version = "0.2.2" }
+hio_exec = { path = "../../../hio/core/exec", version = "0.2.4" }
+hio_trait = { path = "../../../hio/core/trait", version = "0.2.2" }
+hmac = "0.13.0"
+sha2 = "0.11.3"
+itoa = "1.0.19"
+log = "0.4.35"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+anydb_mock_kv = { path = "../../../mock/kv", version = "0.1.0" }
+anydb_mock_obj = { path = "../../../mock/obj", version = "0.1.0" }
+anydb_mock_proto = { path = "../../../mock/proto", version = "0.1.0" }
+hio = { path = "../../../hio", version = "0.2.4", features = ["mock"] }
