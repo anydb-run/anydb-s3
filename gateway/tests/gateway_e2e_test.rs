@@ -6,7 +6,10 @@ use core::{
   task::{Context, Poll, Waker},
   time::Duration,
 };
-use std::net::SocketAddr;
+use std::{
+  net::SocketAddr,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -14,8 +17,10 @@ use anydb_net::Shutdown;
 use anydb_obj_s3::{ObjectCurrentRecord, Placement, key::object_current_key};
 use anydb_rel_sys::{OUTBOX_SCHEMA, OutboxEntry};
 use anydb_s3_gateway::{
-  CAP_S3_READ, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, presign_sigv4_query,
-  provision_s3_credential, sign_sigv4_headers, uri_encode,
+  CAP_S3_READ, S3GatewayCfg, SigV4SignReq, bind_s3_gateway,
+  meta::{mp_part_range, mp_upload_key},
+  presign_sigv4_query, provision_s3_credential, sign_sigv4_headers, uri_encode,
+  xml::utc_components_from_secs,
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{ListPageReq, ObjStore};
@@ -25,6 +30,8 @@ use anydb_spi_type::{EngineId, EngineMask, PrincipalId, RowCodec, RowScratch, Te
 use anydb_tenant::TenantPlane;
 use hio::{buf::LocalBuf, current_net_core, spawn_local, tcp::TcpStream, time::sleep};
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Digest, Sha256};
 
 struct HttpResp {
   status: u16,
@@ -601,4 +608,472 @@ async fn s3_gateway_auth_isolation_buckets_objects_multipart_notifications_and_r
 
   stop2.trigger();
   let _ = srv2.await;
+}
+
+struct SignAtSpec<'a> {
+  method: &'a str,
+  host: &'a str,
+  path: &'a str,
+  raw_query: &'a str,
+  ak: &'a str,
+  sk: &'a [u8],
+  body: &'a [u8],
+  unix_sec: i64,
+  presigned_expires: Option<u64>,
+}
+
+fn sign_at_unix_sec(spec: SignAtSpec<'_>) -> (String, String, String) {
+  let SignAtSpec {
+    method,
+    host,
+    path,
+    raw_query,
+    ak,
+    sk,
+    body,
+    unix_sec,
+    presigned_expires,
+  } = spec;
+  let (year, month, day, hour, minute, second, _) = utc_components_from_secs(unix_sec);
+  let date = format!("{year:04}{month:02}{day:02}");
+  let amz_date = format!("{date}T{hour:02}{minute:02}{second:02}Z");
+  let hex_lower = |bytes: &[u8]| -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+      s.push(HEX[(b >> 4) as usize] as char);
+      s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+  };
+  let hmac_bytes = |key: &[u8], msg: &[u8]| -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac");
+    mac.update(msg);
+    let out = mac.finalize().into_bytes();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+  };
+  let scope = format!("{date}/us-east-1/s3/aws4_request");
+  let (canon_qs, canon_hdrs, signed_hdrs, payload_hash) = if let Some(exp) = presigned_expires {
+    let cred_enc = uri_encode(&format!("{ak}/{scope}"), true);
+    let qs = format!(
+      "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={cred_enc}&X-Amz-Date={amz_date}&X-Amz-Expires={exp}&X-Amz-SignedHeaders=host"
+    );
+    (qs, format!("host:{host}\n"), String::from("host"), String::from("UNSIGNED-PAYLOAD"))
+  } else {
+    let ph = hex_lower(&Sha256::digest(body));
+    let hdrs = format!("host:{host}\nx-amz-content-sha256:{ph}\nx-amz-date:{amz_date}\n");
+    (
+      raw_query.to_owned(),
+      hdrs,
+      String::from("host;x-amz-content-sha256;x-amz-date"),
+      ph,
+    )
+  };
+  let canon_req = format!("{method}\n{path}\n{canon_qs}\n{canon_hdrs}\n{signed_hdrs}\n{payload_hash}");
+  let req_hash = hex_lower(&Sha256::digest(canon_req.as_bytes()));
+  let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+  let mut k_sec = Vec::with_capacity(4 + sk.len());
+  k_sec.extend_from_slice(b"AWS4");
+  k_sec.extend_from_slice(sk);
+  let k_date = hmac_bytes(&k_sec, date.as_bytes());
+  let k_reg = hmac_bytes(&k_date, b"us-east-1");
+  let k_svc = hmac_bytes(&k_reg, b"s3");
+  let k_sig = hmac_bytes(&k_svc, b"aws4_request");
+  let sig = hex_lower(&hmac_bytes(&k_sig, sts.as_bytes()));
+  if presigned_expires.is_some() {
+    (format!("{canon_qs}&X-Amz-Signature={sig}"), amz_date, payload_hash)
+  } else {
+    let auth = format!(
+      "AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_hdrs}, Signature={sig}"
+    );
+    (auth, amz_date, payload_hash)
+  }
+}
+
+#[hio::test]
+async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release() {
+  let kv = MemKvStore::new();
+  let obj = MemObjStore::new();
+  let plane = TenantPlane::new(kv.clone()).expect("plane");
+  plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+
+  let t1 = setup_tenant(&plane, "alpha", "alpha", b"alpha-secret-key").await;
+  let t2 = setup_tenant(&plane, "beta", "beta", b"beta-secret-key").await;
+
+  let stop = Shutdown::new();
+  let cfg = S3GatewayCfg {
+    base_domain: Some(String::from("s3.example.test")),
+    ..S3GatewayCfg::default()
+  };
+  let bound = bind_s3_gateway(
+    "127.0.0.1:0".parse().expect("addr"),
+    kv.clone(),
+    obj.clone(),
+    cfg,
+    stop.clone(),
+  )
+  .expect("bind");
+  let addr = bound.local_addr().expect("local addr");
+  let srv = spawn_local(async move {
+    let _ = bound.serve().await;
+  });
+  let host = addr.to_string();
+  let now_sec = i64::try_from(
+    SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .expect("time")
+      .as_secs(),
+  )
+  .expect("i64 sec");
+
+  // 1. Illegal SigV4 / Empty Signature / Expired Presigned / Skewed / Cross-tenant rejection.
+  let (auth_ok, date_ok, ph_ok) = sign_sigv4_headers(&SigV4SignReq {
+    method: "GET",
+    host: &host,
+    path: "/",
+    raw_query: "",
+    access_key: &t1.ak,
+    secret: &t1.sk,
+    region: "us-east-1",
+    body: b"",
+  })
+  .expect("sign");
+
+  // Empty Signature= in Authorization header.
+  let empty_sig_hdr = format!(
+    "{}, Signature=",
+    auth_ok.rsplit_once(", Signature=").expect("split sig").0
+  );
+  let empty_sig_resp = send_raw_http(
+    addr,
+    format!(
+      "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: {empty_sig_hdr}\r\nx-amz-date: {date_ok}\r\nx-amz-content-sha256: {ph_ok}\r\nConnection: close\r\n\r\n"
+    )
+    .as_bytes(),
+    false,
+  )
+  .await;
+  assert_eq!(empty_sig_resp.status, 403);
+  assert!(empty_sig_resp.body_str().contains("<Code>SignatureDoesNotMatch</Code>"));
+
+  // Empty Authorization header value.
+  let empty_auth_resp = send_raw_http(
+    addr,
+    format!("GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: \r\nConnection: close\r\n\r\n")
+      .as_bytes(),
+    false,
+  )
+  .await;
+  assert_eq!(empty_auth_resp.status, 400);
+  assert!(empty_auth_resp.body_str().contains("<Code>AuthorizationHeaderMalformed</Code>"));
+
+  // Illegal Authorization scheme.
+  let bearer_resp = send_raw_http(
+    addr,
+    format!("GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer badtoken\r\nConnection: close\r\n\r\n")
+      .as_bytes(),
+    false,
+  )
+  .await;
+  assert_eq!(bearer_resp.status, 400);
+  assert!(bearer_resp.body_str().contains("<Code>AuthorizationHeaderMalformed</Code>"));
+
+  // Wrong service scope (ec2 instead of s3) + missing x-amz-date.
+  let bad_scope = send_raw_http(
+    addr,
+    format!(
+      "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: AWS4-HMAC-SHA256 Credential={}/{}/us-east-1/ec2/aws4_request, SignedHeaders=host, Signature=deadbeef\r\nx-amz-date: {date_ok}\r\nConnection: close\r\n\r\n",
+      t1.ak, &date_ok[..8]
+    )
+    .as_bytes(),
+    false,
+  )
+  .await;
+  assert_eq!(bad_scope.status, 400);
+  assert!(bad_scope.body_str().contains("<Code>AuthorizationHeaderMalformed</Code>"));
+
+  let missing_date = send_raw_http(
+    addr,
+    format!("GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth_ok}\r\nConnection: close\r\n\r\n")
+      .as_bytes(),
+    false,
+  )
+  .await;
+  assert_eq!(missing_date.status, 400);
+  assert!(missing_date.body_str().contains("<Code>MissingSecurityHeader</Code>"));
+
+  // Clock skew > 900s (valid signature at now - 3600s).
+  let (skew_auth, skew_date, skew_ph) = sign_at_unix_sec(SignAtSpec {
+    method: "GET",
+    host: &host,
+    path: "/",
+    raw_query: "",
+    ak: &t1.ak,
+    sk: &t1.sk,
+    body: b"",
+    unix_sec: now_sec - 3600,
+    presigned_expires: None,
+  });
+  let skew_resp = send_raw_http(
+    addr,
+    format!(
+      "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: {skew_auth}\r\nx-amz-date: {skew_date}\r\nx-amz-content-sha256: {skew_ph}\r\nConnection: close\r\n\r\n"
+    )
+    .as_bytes(),
+    false,
+  )
+  .await;
+  assert_eq!(skew_resp.status, 403);
+  assert!(skew_resp.body_str().contains("<Code>RequestTimeTooSkewed</Code>"));
+
+  // Expired presigned URL (signed 120s ago with X-Amz-Expires=60).
+  assert_eq!(send_signed(addr, &host, "PUT", "/b-sec", t1.creds(), b"").await.status, 200);
+  assert_eq!(send_signed(addr, &host, "PUT", "/b-sec/secret.bin", t1.creds(), b"confidential").await.status, 200);
+  let (exp_qs, _, _) = sign_at_unix_sec(SignAtSpec {
+    method: "GET",
+    host: &host,
+    path: "/b-sec/secret.bin",
+    raw_query: "",
+    ak: &t1.ak,
+    sk: &t1.sk,
+    body: b"",
+    unix_sec: now_sec - 120,
+    presigned_expires: Some(60),
+  });
+  let exp_resp = send_raw_http(
+    addr,
+    format!("GET /b-sec/secret.bin?{exp_qs} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+      .as_bytes(),
+    false,
+  )
+  .await;
+  assert_eq!(exp_resp.status, 403);
+  assert!(exp_resp.body_str().contains("<Code>AccessDenied</Code>"));
+
+  // Empty X-Amz-Signature= in presigned URL.
+  let valid_presign = presign_sigv4_query(
+    &SigV4SignReq {
+      method: "GET",
+      host: &host,
+      path: "/b-sec/secret.bin",
+      raw_query: "",
+      access_key: &t1.ak,
+      secret: &t1.sk,
+      region: "us-east-1",
+      body: b"",
+    },
+    300,
+  )
+  .expect("presign");
+  let empty_presign_sig = format!(
+    "{}&X-Amz-Signature=",
+    valid_presign.rsplit_once("&X-Amz-Signature=").expect("split presign").0
+  );
+  let empty_presign_resp = send_raw_http(
+    addr,
+    format!(
+      "GET /b-sec/secret.bin?{empty_presign_sig} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .as_bytes(),
+    false,
+  )
+  .await;
+  assert_eq!(empty_presign_resp.status, 403);
+  assert!(empty_presign_resp.body_str().contains("<Code>SignatureDoesNotMatch</Code>"));
+
+  // Cross-tenant rejection across PUT/GET/DELETE/List/Multipart/Notification on Tenant 1's bucket.
+  assert_eq!(send_signed(addr, &host, "PUT", "/b-sec/hijack.txt", t2.creds(), b"x").await.status, 404);
+  assert_eq!(send_signed(addr, &host, "GET", "/b-sec/secret.bin", t2.creds(), b"").await.status, 404);
+  assert_eq!(send_signed(addr, &host, "DELETE", "/b-sec/secret.bin", t2.creds(), b"").await.status, 404);
+  assert_eq!(send_signed(addr, &host, "DELETE", "/b-sec", t2.creds(), b"").await.status, 404);
+  assert_eq!(send_signed(addr, &host, "GET", "/b-sec?list-type=2", t2.creds(), b"").await.status, 404);
+  assert_eq!(send_signed(addr, &host, "POST", "/b-sec/mp?uploads", t2.creds(), b"").await.status, 404);
+  assert_eq!(send_signed(addr, &host, "GET", "/b-sec?notification", t2.creds(), b"").await.status, 404);
+
+  // Non-empty bucket deletion blocked with 409 BucketNotEmpty, allowed after object deleted.
+  let del_nonempty = send_signed(addr, &host, "DELETE", "/b-sec", t1.creds(), b"").await;
+  assert_eq!(del_nonempty.status, 409);
+  assert!(del_nonempty.body_str().contains("<Code>BucketNotEmpty</Code>"));
+  assert_eq!(send_signed(addr, &host, "GET", "/b-sec/secret.bin", t1.creds(), b"").await.body, b"confidential");
+  assert_eq!(send_signed(addr, &host, "DELETE", "/b-sec/secret.bin", t1.creds(), b"").await.status, 204);
+  assert_eq!(send_signed(addr, &host, "DELETE", "/b-sec", t1.creds(), b"").await.status, 204);
+
+  // 2. URL-escaped + consecutive-slash object keys in BOTH path-style and virtual-hosted-style.
+  assert_eq!(send_signed(addr, &host, "PUT", "/keys-bkt", t1.creds(), b"").await.status, 200);
+  let vhost = format!("keys-bkt.s3.example.test:{}", addr.port());
+
+  // Path-style PUT with consecutive slashes + %20 + %2B + %252F + UTF-8 %E4%B8%AD%E6%96%87, read back via both styles.
+  let path_escaped_target = "/keys-bkt/a//b/space%20plus%2Bpct%252F%E4%B8%AD%E6%96%87.txt";
+  let vhost_escaped_target = "/a//b/space%20plus%2Bpct%252F%E4%B8%AD%E6%96%87.txt";
+  assert_eq!(
+    send_signed(addr, &host, "PUT", path_escaped_target, t1.creds(), b"path-double-slash").await.status,
+    200
+  );
+  let got_p = send_signed(addr, &host, "GET", path_escaped_target, t1.creds(), b"").await;
+  assert_eq!(got_p.status, 200);
+  assert_eq!(got_p.body, b"path-double-slash");
+  let got_vh = send_signed(addr, &vhost, "GET", vhost_escaped_target, t1.creds(), b"").await;
+  assert_eq!(got_vh.status, 200);
+  assert_eq!(got_vh.body, b"path-double-slash");
+
+  // Leading double slash in object key (`//lead//double.txt` in vhost == `/keys-bkt//lead//double.txt` in path-style).
+  assert_eq!(
+    send_signed(addr, &vhost, "PUT", "//lead//double%20k.txt", t1.creds(), b"leading-slash-key").await.status,
+    200
+  );
+  assert_eq!(
+    send_signed(addr, &host, "GET", "/keys-bkt//lead//double%20k.txt", t1.creds(), b"").await.body,
+    b"leading-slash-key"
+  );
+  assert_eq!(
+    send_signed(addr, &vhost, "GET", "//lead//double%20k.txt", t1.creds(), b"").await.body,
+    b"leading-slash-key"
+  );
+
+  // Path-style leading double slash before bucket (`//keys-bkt/foo`) is rejected cleanly (400 InvalidBucketName).
+  assert_eq!(send_signed(addr, &host, "GET", "//keys-bkt/foo", t1.creds(), b"").await.status, 400);
+
+  let listed_keys = send_signed(addr, &host, "GET", "/keys-bkt?list-type=2", t1.creds(), b"").await;
+  assert_eq!(listed_keys.status, 200);
+  assert!(listed_keys.body_str().contains("<Key>a//b/space plus+pct%2F中文.txt</Key>"), "{}", listed_keys.body_str());
+  assert!(listed_keys.body_str().contains("<Key>/lead//double k.txt</Key>"), "{}", listed_keys.body_str());
+
+  // 3. Concurrent If-None-Match: * and If-Match race (inline <=16KiB AND out-of-line >16KiB).
+  assert_eq!(send_signed(addr, &host, "PUT", "/race-bkt", t1.creds(), b"").await.status, 200);
+  let race_res = plane.resource_by_name(t1.tenant_id, "default", EngineId::S3.get(), "race-bkt").await.unwrap().unwrap();
+  let race_prefix = format!("tenant/{}/bucket/{}/", t1.tenant_id.get(), race_res.resource_id);
+
+  // 3a. Concurrent If-None-Match: * on inline key.
+  {
+    let (ak, sk, h) = (t1.ak.clone(), t1.sk.clone(), host.clone());
+    let f1 = spawn_local(async move {
+      send_req(SignedHttpReq {
+        addr, host: &h, method: "PUT", target: "/race-bkt/inm-inline.bin",
+        ak: &ak, sk: &sk, extra_headers: &[("If-None-Match", "*")], body: b"winner-1",
+      }).await.status
+    });
+    let (ak2, sk2, h2) = (t1.ak.clone(), t1.sk.clone(), host.clone());
+    let f2 = spawn_local(async move {
+      send_req(SignedHttpReq {
+        addr, host: &h2, method: "PUT", target: "/race-bkt/inm-inline.bin",
+        ak: &ak2, sk: &sk2, extra_headers: &[("If-None-Match", "*")], body: b"winner-2",
+      }).await.status
+    });
+    let mut statuses = [f1.await.unwrap(), f2.await.unwrap()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 412], "concurrent If-None-Match inline race must have 1 winner & 1 412");
+  }
+
+  // 3b. Concurrent If-None-Match: * on >16KiB object -> exactly 1 winner, 1 412, and zero leaked blobs!
+  let big_a = vec![0xAAu8; 24 * 1024];
+  let big_b = vec![0xBBu8; 24 * 1024];
+  {
+    let (ak, sk, h, ba) = (t1.ak.clone(), t1.sk.clone(), host.clone(), big_a.clone());
+    let f1 = spawn_local(async move {
+      send_req(SignedHttpReq {
+        addr, host: &h, method: "PUT", target: "/race-bkt/inm-large.bin",
+        ak: &ak, sk: &sk, extra_headers: &[("If-None-Match", "*")], body: &ba,
+      }).await.status
+    });
+    let (ak2, sk2, h2, bb) = (t1.ak.clone(), t1.sk.clone(), host.clone(), big_b.clone());
+    let f2 = spawn_local(async move {
+      send_req(SignedHttpReq {
+        addr, host: &h2, method: "PUT", target: "/race-bkt/inm-large.bin",
+        ak: &ak2, sk: &sk2, extra_headers: &[("If-None-Match", "*")], body: &bb,
+      }).await.status
+    });
+    let mut statuses = [f1.await.unwrap(), f2.await.unwrap()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 412], "concurrent If-None-Match large race must have 1 winner & 1 412");
+  }
+  assert_eq!(obj.list_page(&ListPageReq::prefix(&race_prefix, 100)).await.unwrap().item_li.len(), 1);
+
+  // 3c. Concurrent If-Match: <etag> race on existing >16KiB object -> 1 winner, 1 412, 1 live blob!
+  let etag_large = send_signed(addr, &host, "HEAD", "/race-bkt/inm-large.bin", t1.creds(), b"")
+    .await
+    .header("etag")
+    .unwrap()
+    .to_owned();
+  let big_c = vec![0xCCu8; 28 * 1024];
+  let big_d = vec![0xDDu8; 28 * 1024];
+  {
+    let (ak, sk, h, et, bc) = (t1.ak.clone(), t1.sk.clone(), host.clone(), etag_large.clone(), big_c.clone());
+    let f1 = spawn_local(async move {
+      send_req(SignedHttpReq {
+        addr, host: &h, method: "PUT", target: "/race-bkt/inm-large.bin",
+        ak: &ak, sk: &sk, extra_headers: &[("If-Match", &et)], body: &bc,
+      }).await.status
+    });
+    let (ak2, sk2, h2, et2, bd) = (t1.ak.clone(), t1.sk.clone(), host.clone(), etag_large.clone(), big_d.clone());
+    let f2 = spawn_local(async move {
+      send_req(SignedHttpReq {
+        addr, host: &h2, method: "PUT", target: "/race-bkt/inm-large.bin",
+        ak: &ak2, sk: &sk2, extra_headers: &[("If-Match", &et2)], body: &bd,
+      }).await.status
+    });
+    let mut statuses = [f1.await.unwrap(), f2.await.unwrap()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 412], "concurrent If-Match large race must have 1 winner & 1 412");
+  }
+  assert_eq!(obj.list_page(&ListPageReq::prefix(&race_prefix, 100)).await.unwrap().item_li.len(), 1);
+  let cur_large = send_signed(addr, &host, "GET", "/race-bkt/inm-large.bin", t1.creds(), b"").await;
+  assert_eq!(cur_large.status, 200);
+  assert!(cur_large.body == big_c || cur_large.body == big_d);
+
+  // 4. Out-of-bounds Range 416 cases (0-byte object, start==len, start>end, -0, malformed).
+  assert_eq!(send_signed(addr, &host, "PUT", "/race-bkt/empty.bin", t1.creds(), b"").await.status, 200);
+  let r_empty = send_signed_hdrs(addr, &host, "GET", "/race-bkt/empty.bin", t1.creds(), &[("Range", "bytes=0-0")]).await;
+  assert_eq!(r_empty.status, 416);
+  assert_eq!(r_empty.header("content-range"), Some("bytes */0"));
+
+  assert_eq!(send_signed(addr, &host, "PUT", "/race-bkt/small.bin", t1.creds(), b"0123456789").await.status, 200);
+  for bad_range in ["bytes=10-", "bytes=8-3", "bytes=-0", "bytes=abc-def"] {
+    let r = send_signed_hdrs(addr, &host, "GET", "/race-bkt/small.bin", t1.creds(), &[("Range", bad_range)]).await;
+    assert_eq!(r.status, 416, "range {bad_range} must return 416");
+    assert_eq!(r.header("content-range"), Some("bytes */10"));
+  }
+  let r_big_oob = send_signed_hdrs(addr, &host, "GET", "/race-bkt/inm-large.bin", t1.creds(), &[("Range", "bytes=28672-")]).await;
+  assert_eq!(r_big_oob.status, 416);
+  assert_eq!(r_big_oob.header("content-range"), Some("bytes */28672"));
+
+  // 5. Multipart Abort releases BOTH ObjStore part blobs and KV upload/part metadata!
+  let blobs_before = obj.list_page(&ListPageReq::prefix(&race_prefix, 100)).await.unwrap().item_li.len();
+  let init_mp = send_signed(addr, &host, "POST", "/race-bkt/abort-release.bin?uploads", t1.creds(), b"").await;
+  assert_eq!(init_mp.status, 200);
+  let uid_s = init_mp.body_str().find("<UploadId>").unwrap() + "<UploadId>".len();
+  let uid_e = init_mp.body_str()[uid_s..].find("</UploadId>").unwrap() + uid_s;
+  let abort_uid = init_mp.body_str()[uid_s..uid_e].to_owned();
+
+  let part_20k = vec![0x77u8; 20 * 1024];
+  let up1 = send_signed(addr, &host, "PUT", &format!("/race-bkt/abort-release.bin?partNumber=1&uploadId={abort_uid}"), t1.creds(), &part_20k).await;
+  assert_eq!(up1.status, 200);
+  let up2 = send_signed(addr, &host, "PUT", &format!("/race-bkt/abort-release.bin?partNumber=2&uploadId={abort_uid}"), t1.creds(), &part_20k).await;
+  assert_eq!(up2.status, 200);
+  let blobs_during = obj.list_page(&ListPageReq::prefix(&race_prefix, 100)).await.unwrap().item_li.len();
+  assert_eq!(blobs_during, blobs_before + 2, "2 >16KiB parts must be stored in ObjStore before abort");
+
+  assert_eq!(
+    send_signed(addr, &host, "DELETE", &format!("/race-bkt/abort-release.bin?uploadId={abort_uid}"), t1.creds(), b"").await.status,
+    204
+  );
+  let blobs_after = obj.list_page(&ListPageReq::prefix(&race_prefix, 100)).await.unwrap().item_li.len();
+  assert_eq!(blobs_after, blobs_before, "abort must delete all part blobs from ObjStore");
+
+  assert!(kv.get(&mp_upload_key(race_res.resource_id, &abort_uid), None, None).await.unwrap().is_none());
+  let (ps, pe) = mp_part_range(race_res.resource_id, &abort_uid);
+  assert!(kv.scan(&KeyRange::forward(ps, pe, 16), None, None).await.unwrap().is_empty());
+
+  assert_eq!(
+    send_signed(addr, &host, "GET", &format!("/race-bkt/abort-release.bin?uploadId={abort_uid}"), t1.creds(), b"").await.status,
+    404
+  );
+  assert_eq!(
+    send_signed(addr, &host, "PUT", &format!("/race-bkt/abort-release.bin?partNumber=3&uploadId={abort_uid}"), t1.creds(), b"late").await.status,
+    404
+  );
+
+  stop.trigger();
+  let _ = srv.await;
 }
