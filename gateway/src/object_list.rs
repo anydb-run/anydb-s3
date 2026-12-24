@@ -15,7 +15,7 @@ use hio::srv::{Response, StatusCode};
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  auth::{CAP_S3_DELETE, CAP_S3_READ, QueryParams, now_ms, percent_decode, refresh_tenant_state},
+  auth::{CAP_S3_DELETE, CAP_S3_READ, QueryParams, now_ms, percent_decode},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{GatewayTxnSink, ObjectExtraMeta, S3Store, extra_meta_key, push_unique_fence},
   object::{build_event_payload, validate_object_key},
@@ -300,8 +300,8 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
           let etag = match kv.get(&extra_meta_key(bucket_id, &key), None, None).await? {
             Some(ex_raw) => icode::decode::<ObjectExtraMeta>(&ex_raw)
-              .map(|ex| ex.etag_str())
-              .unwrap_or_else(|_| format!("{:016x}", cur.etag)),
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?
+              .etag_str(),
             None => format!("{:016x}", cur.etag),
           };
           last_cursor = Some(key.clone());
@@ -336,7 +336,6 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       item_li: &item_li,
       common_prefix_li: &common_li,
     });
-    let _ = refresh_tenant_state(&self.plane, session.tenant_id).await;
     Ok(
       Response::new(StatusCode::OK)
         .header("content-type", "application/xml")

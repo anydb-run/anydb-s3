@@ -1,7 +1,9 @@
 //! S3 request target routing, percent encoding, and tenant credential lookup.
 
 use core::{fmt::Write as _, net::IpAddr};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) use anydb_base::now_ms;
+use anydb_base::now_us;
 
 use anydb_rel_sys::{CredentialRow, CredentialRowKey, GlobalRouteRow, GlobalRouteRowKey};
 use anydb_spi_kv::{CdcEvent, CdcOp, CdcSource, KvStore};
@@ -298,7 +300,8 @@ pub async fn provision_s3_credential<S: KvStore + Clone>(
     ));
   }
   let cred_id = plane.alloc_global(b"credential_id").await?;
-  let seq = u32::try_from(cred_id).unwrap_or((cred_id & 0xffff_ffff) as u32);
+  // Lower 32 bits form the access-key sequence suffix.
+  let seq = cred_id as u32;
   let access_key = encode_s3_access_key(caller.tenant_id, seq);
   let now = now_ms();
   let row = CredentialRow {
@@ -341,21 +344,8 @@ pub async fn provision_s3_credential<S: KvStore + Clone>(
 }
 
 #[inline]
-pub(crate) fn now_ms() -> u64 {
-  SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .ok()
-    .and_then(|d| u64::try_from(d.as_millis()).ok())
-    .unwrap_or(1)
-}
-
-#[inline]
 pub(crate) fn now_secs() -> i64 {
-  SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .ok()
-    .and_then(|d| i64::try_from(d.as_secs()).ok())
-    .unwrap_or(0)
+  now_us() / 1_000_000
 }
 
 /// Ensures `plane`'s per-core gate and rule caches reflect the latest KV state for `tenant_id`.

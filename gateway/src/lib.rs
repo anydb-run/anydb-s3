@@ -8,6 +8,7 @@ pub mod error;
 pub mod meta;
 mod multipart;
 mod object;
+mod object_copy;
 mod object_list;
 pub mod server;
 pub mod sigv4;

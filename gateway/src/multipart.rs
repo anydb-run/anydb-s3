@@ -2,6 +2,7 @@
 
 use core::cell::RefCell;
 
+use anydb_base::crypto::sha256;
 use anydb_obj_s3::{
   BlobRef, BucketEventReq, INLINE_MAX_BYTE, ObjectCurrentRecord, ObjectVersionRecord, Placement,
   key::{object_current_key, object_version_key},
@@ -15,7 +16,6 @@ use anydb_spi_obj::{
 use anydb_spi_tenant::{AuthSession, CapMask};
 use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::srv::{Ctx, Response, StatusCode};
-use sha2::{Digest, Sha256};
 
 use crate::{
   auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms},
@@ -221,15 +221,19 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let bucket_id = res.resource_id;
     let _up = self.load_upload(bucket_id, upload_id, key).await?;
 
-    let marker = query
-      .get("part-number-marker")
-      .and_then(|v| v.parse::<u32>().ok())
-      .unwrap_or(0);
-    let max_parts = query
-      .get("max-parts")
-      .and_then(|v| v.parse::<usize>().ok())
-      .unwrap_or(1_000)
-      .min(1_000);
+    let marker = match query.get("part-number-marker") {
+      Some(v) => v
+        .parse::<u32>()
+        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid part-number-marker"))?,
+      None => 0,
+    };
+    let max_parts = match query.get("max-parts") {
+      Some(v) => v
+        .parse::<usize>()
+        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid max-parts"))?
+        .min(1_000),
+      None => 1_000,
+    };
 
     let (start, end) = mp_part_range(bucket_id, upload_id);
     let kv = self.plane.store();
@@ -287,11 +291,13 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
       .await?;
     let prefix = query.get("prefix").unwrap_or("");
-    let max_uploads = query
-      .get("max-uploads")
-      .and_then(|v| v.parse::<usize>().ok())
-      .unwrap_or(1_000)
-      .min(1_000);
+    let max_uploads = match query.get("max-uploads") {
+      Some(v) => v
+        .parse::<usize>()
+        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid max-uploads"))?
+        .min(1_000),
+      None => 1_000,
+    };
     let (start, end) = mp_upload_bucket_range(res.resource_id);
     let pairs = self
       .plane
@@ -380,7 +386,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let mut prev_num = 0u32;
     let mut selected_parts = Vec::with_capacity(req_parts.len());
     let mut total_size = 0u64;
-    let mut etag_digest = Sha256::new();
+    let mut etag_input = Vec::with_capacity(req_parts.len() * 16);
 
     for req_p in &req_parts {
       if req_p.part_number == 0 || req_p.part_number > MAX_PART_NUMBER {
@@ -408,13 +414,13 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           format!("part {} ETag mismatch", req_p.part_number),
         ));
       }
-      etag_digest.update(rec.etag_hi.to_be_bytes());
-      etag_digest.update(rec.etag_lo.to_be_bytes());
+      etag_input.extend_from_slice(&rec.etag_hi.to_be_bytes());
+      etag_input.extend_from_slice(&rec.etag_lo.to_be_bytes());
       total_size = total_size.saturating_add(rec.size_byte);
       selected_parts.push(rec);
     }
 
-    let final_hash = etag_digest.finalize();
+    let final_hash = sha256(&etag_input);
     let mut hi_bytes = [0u8; 8];
     let mut lo_bytes = [0u8; 8];
     hi_bytes.copy_from_slice(&final_hash[0..8]);

@@ -2,21 +2,18 @@
 
 use core::fmt::Write as _;
 
+use anydb_base::crypto::{ct_eq, hmac_sha256, sha256};
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi, TriggerCtx};
 use anydb_spi_type::{EngineId, PrincipalId};
 use anydb_tenant::TenantPlane;
 use hio::srv::{Ctx, Method};
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha256};
 
 use crate::{
   auth::{QueryParams, now_secs, percent_decode, resolve_s3_credential, uri_encode},
   error::{S3ErrCode, S3Error, S3Result},
   xml::{unix_secs_from_utc, utc_components_from_secs},
 };
-
-type HmacSha256 = Hmac<Sha256>;
 
 const MAX_PRESIGN_EXPIRES_SEC: u64 = 604_800;
 
@@ -95,18 +92,23 @@ fn parse_auth_header(auth_header: &str) -> S3Result<(&str, &str, &str)> {
 
 fn split_credential_scope(raw: &str) -> S3Result<(&str, &str, &str)> {
   let mut iter = raw.split('/');
-  let access_key = iter.next().unwrap_or("");
-  let date = iter.next().unwrap_or("");
-  let region = iter.next().unwrap_or("");
-  let service = iter.next().unwrap_or("");
-  let terminator = iter.next().unwrap_or("");
-  if iter.next().is_some()
-    || access_key.is_empty()
+  let (Some(access_key), Some(date), Some(region), Some("s3"), Some("aws4_request"), None) = (
+    iter.next(),
+    iter.next(),
+    iter.next(),
+    iter.next(),
+    iter.next(),
+    iter.next(),
+  ) else {
+    return Err(S3Error::new(
+      S3ErrCode::AuthorizationHeaderMalformed,
+      "invalid SigV4 Credential scope",
+    ));
+  };
+  if access_key.is_empty()
     || date.len() != 8
     || !date.bytes().all(|b| b.is_ascii_digit())
     || region.is_empty()
-    || service != "s3"
-    || terminator != "aws4_request"
   {
     return Err(S3Error::new(
       S3ErrCode::AuthorizationHeaderMalformed,
@@ -201,7 +203,7 @@ fn canonical_headers_from_ctx<S>(ctx: &Ctx<S>, signed_headers: &str) -> S3Result
 /// Computes the lower-case hex SHA-256 digest of `bytes`.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-  hex_lower(&Sha256::digest(bytes))
+  hex_lower(&sha256(bytes))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -214,23 +216,13 @@ fn hex_lower(bytes: &[u8]) -> String {
   out
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> S3Result<[u8; 32]> {
-  let mut mac = HmacSha256::new_from_slice(key)
-    .map_err(|_| S3Error::new(S3ErrCode::InternalError, "invalid HMAC key"))?;
-  mac.update(data);
-  let tag = mac.finalize().into_bytes();
-  let mut out = [0u8; 32];
-  out.copy_from_slice(&tag);
-  Ok(out)
-}
-
 fn compute_sigv4_signature(
   secret: &[u8],
   date: &str,
   region: &str,
   amz_date: &str,
   canonical_req: &str,
-) -> S3Result<String> {
+) -> String {
   let scope = format!("{date}/{region}/s3/aws4_request");
   let req_hash = sha256_hex(canonical_req.as_bytes());
   let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
@@ -238,25 +230,12 @@ fn compute_sigv4_signature(
   let mut k_secret = Vec::with_capacity(4 + secret.len());
   k_secret.extend_from_slice(b"AWS4");
   k_secret.extend_from_slice(secret);
-  let k_date = hmac_sha256(&k_secret, date.as_bytes())?;
-  let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-  let k_service = hmac_sha256(&k_region, b"s3")?;
-  let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
-  let sig = hmac_sha256(&k_signing, string_to_sign.as_bytes())?;
-  Ok(hex_lower(&sig))
-}
-
-fn ct_eq_str(left: &str, right: &str) -> bool {
-  let lb = left.as_bytes();
-  let rb = right.as_bytes();
-  if lb.len() != rb.len() {
-    return false;
-  }
-  let mut diff = 0u8;
-  for (&a, &b) in lb.iter().zip(rb.iter()) {
-    diff |= a ^ b;
-  }
-  diff == 0
+  let k_date = hmac_sha256(&k_secret, date.as_bytes());
+  let k_region = hmac_sha256(&k_date, region.as_bytes());
+  let k_service = hmac_sha256(&k_region, b"s3");
+  let k_signing = hmac_sha256(&k_service, b"aws4_request");
+  let sig = hmac_sha256(&k_signing, string_to_sign.as_bytes());
+  hex_lower(&sig)
 }
 
 /// Authenticates an incoming `hio::srv::Ctx` via AWS SigV4 headers or presigned query params.
@@ -362,7 +341,7 @@ pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
       String::from("UNSIGNED-PAYLOAD")
     } else {
       let computed = sha256_hex(ctx.body());
-      if !ct_eq_str(&hdr_hash.to_ascii_lowercase(), &computed) {
+      if !ct_eq(hdr_hash.to_ascii_lowercase().as_bytes(), computed.as_bytes()) {
         return Err(S3Error::new(
           S3ErrCode::ContentSha256Mismatch,
           "x-amz-content-sha256 does not match body digest",
@@ -388,8 +367,8 @@ pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
 
   let (tenant_id, principal, secret) = resolve_s3_credential(plane, parts.access_key).await?;
   let expected_sig =
-    compute_sigv4_signature(&secret, parts.date, parts.region, parts.amz_date, &canonical_req)?;
-  if !ct_eq_str(&expected_sig, &parts.signature.to_ascii_lowercase()) {
+    compute_sigv4_signature(&secret, parts.date, parts.region, parts.amz_date, &canonical_req);
+  if !ct_eq(expected_sig.as_bytes(), parts.signature.to_ascii_lowercase().as_bytes()) {
     return Err(S3Error::new(
       S3ErrCode::SignatureDoesNotMatch,
       "SigV4 signature mismatch",
@@ -458,7 +437,7 @@ pub fn sign_sigv4_headers(req: &SigV4SignReq<'_>) -> S3Result<(String, String, S
     "{}\n{canonical_uri}\n{canonical_qs}\n{canonical_hdrs}\n{signed_headers}\n{payload_hash}",
     req.method
   );
-  let sig = compute_sigv4_signature(req.secret, &date, req.region, &amz_date, &canonical_req)?;
+  let sig = compute_sigv4_signature(req.secret, &date, req.region, &amz_date, &canonical_req);
   let auth = format!(
     "AWS4-HMAC-SHA256 Credential={}/{date}/{}/s3/aws4_request, SignedHeaders={signed_headers}, Signature={sig}",
     req.access_key, req.region
@@ -490,6 +469,6 @@ pub fn presign_sigv4_query(
     req.method,
     collapse_ows(req.host),
   );
-  let sig = compute_sigv4_signature(req.secret, &date, req.region, &amz_date, &canonical_req)?;
+  let sig = compute_sigv4_signature(req.secret, &date, req.region, &amz_date, &canonical_req);
   Ok(format!("{canonical_qs}&X-Amz-Signature={sig}"))
 }

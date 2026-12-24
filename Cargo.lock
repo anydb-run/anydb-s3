@@ -203,17 +203,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anydb_mock_proto"
-version = "0.1.0"
-dependencies = [
- "anydb_spi_proto",
- "anydb_spi_rel",
- "anydb_spi_tenant",
- "anydb_spi_type",
- "ihash",
-]
-
-[[package]]
 name = "anydb_net"
 version = "0.1.4"
 dependencies = [
@@ -265,9 +254,9 @@ dependencies = [
 name = "anydb_s3_gateway"
 version = "0.1.0"
 dependencies = [
+ "anydb_base",
  "anydb_mock_kv",
  "anydb_mock_obj",
- "anydb_mock_proto",
  "anydb_net",
  "anydb_obj_s3",
  "anydb_rel_sys",
@@ -281,8 +270,6 @@ dependencies = [
  "anydb_tenant",
  "crc32c_simd",
  "hio",
- "hio_exec",
- "hio_sync",
  "hio_trait",
  "hmac",
  "icode",
@@ -831,6 +818,7 @@ dependencies = [
  "rustls",
  "rustls-graviola-quic",
  "rustls-pemfile",
+ "s3fifo",
  "thiserror",
  "webpki-roots",
 ]
@@ -1840,6 +1828,13 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "s3fifo"
+version = "0.1.1"
+dependencies = [
+ "ihash",
+]
 
 [[package]]
 name = "scopeguard"

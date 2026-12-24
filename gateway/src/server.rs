@@ -10,7 +10,6 @@ use std::rc::Rc;
 use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
-use anydb_tenant::TenantPlane;
 use hio::{
   signal::ShutdownFlag,
   spawn_local,
@@ -87,12 +86,6 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     &self.store
   }
 
-  /// Borrows the underlying [`TenantPlane`].
-  #[must_use]
-  pub fn plane(&self) -> &TenantPlane<B> {
-    self.store.plane()
-  }
-
   /// Dispatches one HTTP/1.1 request and returns an S3 response or XML error.
   pub async fn dispatch(&self, ctx: &Ctx<Self>) -> Response {
     let seq = self.req_seq.get().wrapping_add(1).max(1);
@@ -146,15 +139,13 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       (Method::Post, Some(b), Some(k)) if query.has("uploads") => {
         self.store.create_multipart_upload(ctx, &session, b, k).await
       }
-      (Method::Post, Some(b), Some(k)) if query.get("uploadId").is_some() => {
-        let upload_id = query.get("uploadId").unwrap_or_default();
+      (Method::Post, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
         self
           .store
           .complete_multipart_upload(&session, b, k, upload_id, ctx.body())
           .await
       }
-      (Method::Put, Some(b), Some(k)) if query.get("uploadId").is_some() => {
-        let upload_id = query.get("uploadId").unwrap_or_default();
+      (Method::Put, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
         let part_raw = query.get("partNumber").ok_or_else(|| {
           S3Error::new(S3ErrCode::InvalidArgument, "missing partNumber query parameter")
         })?;
@@ -166,19 +157,16 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           .upload_part(ctx, &session, b, k, part_num, upload_id)
           .await
       }
-      (Method::Get, Some(b), Some(k)) if query.get("uploadId").is_some() => {
-        let upload_id = query.get("uploadId").unwrap_or_default();
+      (Method::Get, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
         self.store.list_parts(&session, b, k, upload_id, &query).await
       }
-      (Method::Delete, Some(b), Some(k)) if query.get("uploadId").is_some() => {
-        let upload_id = query.get("uploadId").unwrap_or_default();
+      (Method::Delete, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
         self
           .store
           .abort_multipart_upload(&session, b, k, upload_id)
           .await
       }
-      (Method::Put, Some(b), Some(k)) if ctx.header("x-amz-copy-source").is_some() => {
-        let copy_src = ctx.header("x-amz-copy-source").unwrap_or_default();
+      (Method::Put, Some(b), Some(k)) if let Some(copy_src) = ctx.header("x-amz-copy-source") => {
         self.store.copy_object(ctx, &session, b, k, copy_src).await
       }
       (Method::Put, Some(b), Some(k)) => self.store.put_object(ctx, &session, b, k).await,

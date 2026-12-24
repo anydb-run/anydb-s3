@@ -12,6 +12,33 @@ license = "MulanPSL-2.0"
 repository = ""
 homepage = ""
 
+[workspace.dependencies]
+anydb_base = { path = "../../core/base", version = "0.1.4" }
+anydb_obj_s3 = { path = "../../obj/s3", version = "0.1.0" }
+anydb_rel_sys = { path = "../../engine/sys", version = "0.1.0" }
+anydb_spi_kv = { path = "../../spi/kv", version = "0.1.0" }
+anydb_spi_obj = { path = "../../spi/obj", version = "0.1.0" }
+anydb_spi_proto = { path = "../../spi/proto", version = "0.1.0" }
+anydb_spi_rel = { path = "../../spi/rel", version = "0.1.0" }
+anydb_spi_tenant = { path = "../../spi/tenant", version = "0.1.0" }
+anydb_spi_type = { path = "../../spi/type", version = "0.1.0" }
+anydb_store = { path = "../../engine/store", version = "0.1.2", default-features = false }
+anydb_tenant = { path = "../../tenant/core", version = "0.1.0" }
+anydb_net = { path = "../../net", version = "0.1.4" }
+crc32c_simd = { path = "../../alg/codec/crc32c_simd", version = "0.1.0" }
+icode = { path = "../../alg/codec/icode", version = "0.4.0" }
+ordkey = { path = "../../alg/codec/ordkey", version = "0.1.0" }
+ihash = { path = "../../alg/hash/ihash", version = "0.3.1" }
+hio = { path = "../../hio", version = "0.2.4" }
+hio_trait = { path = "../../hio/core/trait", version = "0.2.2" }
+itoa = "1.0.19"
+log = "0.4.35"
+thiserror = "2.0.21"
+anydb_mock_kv = { path = "../../mock/kv", version = "0.1.0" }
+anydb_mock_obj = { path = "../../mock/obj", version = "0.1.0" }
+hmac = "0.13.0"
+sha2 = "0.11.3"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_unsafe = "deny"

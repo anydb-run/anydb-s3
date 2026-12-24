@@ -2,11 +2,12 @@
 
 use core::{fmt::Write as _, net::Ipv4Addr};
 
+use anydb_base::crypto::sha256;
 use anydb_obj_s3::{
   BlobRef, BucketNotificationConfig, BucketRegisterCtx, ObjectCurrentRecord,
-  key::{OBJ_PREFIX, object_current_key},
+  key::{OBJ_PREFIX, OBJ_UPPER, object_current_key},
 };
-use anydb_rel_sys::{ResourceRow, ResourceRowKey};
+use anydb_rel_sys::ResourceRow;
 use anydb_spi_kv::{CdcSource, KvStore, KvTxn, ShardFence};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_proto::{EventTxnSink, ProtoErr, ProtoResult};
@@ -20,16 +21,12 @@ use anydb_spi_tenant::{
 };
 use anydb_spi_type::{ColId, DatabaseId, Datum, EngineId, IndexId, ResourceId, SchemaId, TableId, TenantId};
 use anydb_store::KvRelEngine;
-use anydb_tenant::{CAP_TENANT_ADMIN, TenantPlane};
-use hio::srv::Method;
+use anydb_tenant::TenantPlane;
 use icode::{Decode, Encode};
 use ordkey::{KeyCursor, KeyEncoder, prefix_end};
-use sha2::{Digest, Sha256};
 
 use crate::{
-  auth::{
-    CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, now_ms, refresh_tenant_state,
-  },
+  auth::{now_ms, refresh_tenant_state},
   error::{S3ErrCode, S3Error, S3Result},
 };
 
@@ -221,7 +218,7 @@ pub fn format_etag_str(hi: u64, lo: u64, multipart_parts: u32) -> String {
 /// Computes deterministic `(etag_hi, etag_lo)` from payload bytes via SHA-256.
 #[must_use]
 pub fn compute_etag_128(data: &[u8]) -> (u64, u64) {
-  let digest = Sha256::digest(data);
+  let digest = sha256(data);
   let mut hi_bytes = [0u8; 8];
   let mut lo_bytes = [0u8; 8];
   hi_bytes.copy_from_slice(&digest[0..8]);
@@ -253,7 +250,7 @@ pub fn mp_upload_bucket_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
   let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_MP_UPLOAD])
     .u64(bucket_id)
     .finish();
-  let end = prefix_end(&start).unwrap_or_else(|| vec![b'p']);
+  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
   (start, end)
 }
 
@@ -274,7 +271,7 @@ pub fn mp_part_range(bucket_id: u64, upload_id: &str) -> (Vec<u8>, Vec<u8>) {
     .u64(bucket_id)
     .bytes(upload_id.as_bytes())
     .finish();
-  let end = prefix_end(&start).unwrap_or_else(|| vec![b'p']);
+  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
   (start, end)
 }
 
@@ -438,7 +435,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
 
   /// Borrows the underlying tenant control plane.
   #[must_use]
-  pub const fn plane(&self) -> &TenantPlane<B> {
+  pub(crate) const fn plane(&self) -> &TenantPlane<B> {
     &self.plane
   }
 
@@ -561,7 +558,6 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     cfg.register(&rel, &mut txn, &ctx).await?;
     txn.commit().await?;
     refresh_tenant_state(&self.plane, session.tenant_id).await?;
-    let _ = (ResourceRowKey { tenant_id: 0, resource_id: 0 }, CAP_S3_ALL, CAP_S3_READ, CAP_S3_WRITE, CAP_S3_DELETE, CAP_TENANT_ADMIN, Method::Get);
     Ok(())
   }
 }
