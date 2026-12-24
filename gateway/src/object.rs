@@ -60,6 +60,23 @@ pub(crate) fn validate_object_key(key: &str) -> S3Result<()> {
   Ok(())
 }
 
+fn push_json_escaped(out: &mut String, raw: &str) {
+  use core::fmt::Write as _;
+  for ch in raw.chars() {
+    match ch {
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      c if c.is_control() => {
+        let _ = write!(out, "\\u{:04x}", c as u32);
+      }
+      c => out.push(c),
+    }
+  }
+}
+
 pub(crate) fn build_event_payload(
   bucket_id: u64,
   bucket: &str,
@@ -67,10 +84,16 @@ pub(crate) fn build_event_payload(
   etag: &str,
   size_byte: u64,
 ) -> Vec<u8> {
-  format!(
-    "{{\"bucket_id\":{bucket_id},\"bucket\":\"{bucket}\",\"key\":\"{key}\",\"etag\":\"{etag}\",\"size\":{size_byte}}}"
-  )
-  .into_bytes()
+  use core::fmt::Write as _;
+  let mut out = String::with_capacity(64 + bucket.len() + key.len() + etag.len());
+  let _ = write!(out, "{{\"bucket_id\":{bucket_id},\"bucket\":\"");
+  push_json_escaped(&mut out, bucket);
+  out.push_str("\",\"key\":\"");
+  push_json_escaped(&mut out, key);
+  out.push_str("\",\"etag\":\"");
+  push_json_escaped(&mut out, etag);
+  let _ = write!(out, "\",\"size\":{size_byte}}}");
+  out.into_bytes()
 }
 
 fn apply_object_headers(
@@ -762,4 +785,21 @@ fn parse_copy_source(raw: &str) -> S3Result<(String, String)> {
     ));
   }
   Ok((percent_decode(b_raw)?, percent_decode(k_raw)?))
+}
+
+#[cfg(test)]
+mod tests {
+  use core::str::from_utf8;
+
+  use super::build_event_payload;
+
+  #[test]
+  fn build_event_payload_escapes_json_special_chars() {
+    let raw = build_event_payload(7, "bkt", "dir/a\"b\\c\nd.txt", "etag1", 42);
+    let text = from_utf8(&raw).expect("utf8");
+    assert_eq!(
+      text,
+      r#"{"bucket_id":7,"bucket":"bkt","key":"dir/a\"b\\c\nd.txt","etag":"etag1","size":42}"#
+    );
+  }
 }
