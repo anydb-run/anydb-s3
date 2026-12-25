@@ -20,6 +20,7 @@ mod object_meta_ops;
 mod object_version;
 pub mod server;
 pub mod sigv4;
+mod usage_acc;
 mod usage_ops;
 pub mod usage_quota;
 pub mod xml;
@@ -32,10 +33,14 @@ pub use auth::{
 };
 pub use error::{S3ErrCode, S3Error, S3Result};
 pub use meta::{S3BucketAdapter, S3Hub, S3Store, is_valid_bucket_name, s3_hub};
-pub use server::{BoundS3Server, S3Gateway, S3GatewayCfg, bind_s3_gateway, serve_s3};
+pub use server::{
+  BoundS3Server, S3Gateway, S3GatewayCfg, S3GatewayHooks, bind_s3_gateway,
+  bind_s3_gateway_with_hooks, serve_s3,
+};
 pub use sigv4::{SigV4SignReq, presign_sigv4_query, sign_sigv4_headers};
 pub use usage_quota::{
-  DEFAULT_USAGE_FLUSH_THRESHOLD, DEFAULT_USAGE_HARD_CAP, NoopUsageSink, QuotaLeaseGrant,
-  QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3QuotaLedger, S3UsageAccumulator,
-  S3UsageBucketKey, S3UsageCounters, S3UsageFlushEntry, S3UsageSink, USAGE_HOUR_MS,
+  DEFAULT_USAGE_FLUSH_THRESHOLD, DEFAULT_USAGE_HARD_CAP, NoopQuotaLease, NoopUsageSink,
+  QuotaLeaseGrant, QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3QuotaLedger,
+  S3UsageAccumulator, S3UsageBucketKey, S3UsageCounters, S3UsageFlushEntry, S3UsageSink,
+  USAGE_HOUR_MS,
 };

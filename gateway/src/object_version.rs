@@ -28,6 +28,7 @@ use crate::{
   },
   object::build_event_payload,
   usage_ops::UsageDeltaSummary,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{format_http_date_ms, format_iso8601_ms},
   xml_config::parse_tagging_header,
 };
@@ -435,8 +436,12 @@ pub(crate) struct WriteObjectOutcome {
   pub delta: UsageDeltaSummary,
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   pub(crate) async fn load_bucket_write_cfgs(
     &self,

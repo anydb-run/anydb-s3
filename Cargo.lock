@@ -77,7 +77,6 @@ dependencies = [
  "anydb_spi_type",
  "anydb_tuple",
  "crc32c_simd",
- "crc32fast",
  "hio",
  "hio_exec",
  "hio_sync",
@@ -1835,6 +1834,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "s3fifo"
 version = "0.1.1"
 dependencies = [
+ "hashbrown",
  "ihash",
 ]
 

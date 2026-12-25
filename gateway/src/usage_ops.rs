@@ -1,11 +1,11 @@
-//! `S3Store` quota enforcement, lazy seeding, usage delta recording, and `?quota`/`?usage` endpoints.
+//! `S3Store` quota enforcement, snapshot-consistent seeding fence, and `?quota`/`?usage` endpoints.
 
+use anydb_base::{MetaUsageDelta, RawUsageDelta};
 use anydb_obj_s3::{
   ObjectCurrentRecord,
   key::{ObjKey as S3MetaKey, bucket_object_range, decode_obj_key},
 };
-use anydb_base::{MetaUsageDelta, RawUsageDelta};
-use anydb_spi_kv::{CdcSource, KeyRange, KvStore};
+use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::TenantId;
@@ -18,8 +18,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ObjectVersionMeta, S3Store, version_meta_bucket_range},
   usage_quota::{
-    QuotaReservation, QuotaScopeKey, S3BucketQuotaCfg, S3UsageAccumulator, S3UsageBucketKey,
-    S3UsageCounters,
+    QuotaReservation, QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageAccumulator,
+    S3UsageBucketKey, S3UsageCounters, S3UsageSink,
   },
   xml_config::{parse_quota_xml, render_quota_xml},
   xml_version::render_bucket_usage_xml,
@@ -33,12 +33,38 @@ pub(crate) struct UsageDeltaSummary {
   pub meta_bytes: i64,
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+/// Unified quota reservation request shared across `PutObject`, `CopyObject`, and `CompleteMultipartUpload`.
+pub(crate) struct WriteQuotaReq<'a> {
+  pub session: &'a AuthSession,
+  pub res: &'a ResourceRecord,
+  pub versioning: BucketVersioningState,
+  pub key: &'a str,
+  pub known_prev: Option<Option<&'a ObjectCurrentRecord>>,
+  pub new_size: u64,
+}
+
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
-  /// Lazily scans live logical usage for `bucket_id` only on first quota seed or `?usage` read.
-  pub(crate) async fn scan_bucket_logical_usage(&self, bucket_id: u64) -> S3Result<(u64, u64)> {
+  /// Scans live logical usage for `bucket_id`, optionally pinned to an MVCC snapshot.
+  pub(crate) async fn scan_bucket_logical_usage_at(
+    &self,
+    bucket_id: u64,
+    use_snapshot: bool,
+  ) -> S3Result<(u64, u64)> {
     let kv = self.plane.store();
+    let read_ts = if use_snapshot {
+      let snap = kv.begin(None).await?;
+      let ts = snap.start_ts();
+      let _ = snap.rollback().await;
+      Some(ts)
+    } else {
+      None
+    };
     let versioning = self.load_versioning_state(bucket_id).await?;
     let mut bytes = 0u64;
     let mut objs = 0u64;
@@ -49,7 +75,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           break;
         }
         let batch = kv
-          .scan(&KeyRange::forward(lower, upper.clone(), 256), None, None)
+          .scan(&KeyRange::forward(lower, upper.clone(), 256), read_ts, None)
           .await?;
         if batch.is_empty() {
           break;
@@ -79,7 +105,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           break;
         }
         let batch = kv
-          .scan(&KeyRange::forward(lower, upper.clone(), 256), None, None)
+          .scan(&KeyRange::forward(lower, upper.clone(), 256), read_ts, None)
           .await?;
         if batch.is_empty() {
           break;
@@ -105,16 +131,60 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     Ok((bytes, objs))
   }
 
-  /// Checks tenant quota gate and reserves `(add_bytes, add_objs)` if bucket quota is active.
-  pub(crate) async fn reserve_write_quota(
+  async fn ensure_quota_seeded(
     &self,
-    session: &AuthSession,
-    res: &ResourceRecord,
-    add_bytes: u64,
-    add_objs: u64,
-    now_ms: u64,
-  ) -> S3Result<Option<QuotaReservation>> {
-    let gate = self.plane.check_gate_fresh(session.tenant_id)?;
+    scope_key: QuotaScopeKey,
+    mut cfg: S3BucketQuotaCfg,
+  ) -> S3Result<Option<S3BucketQuotaCfg>> {
+    loop {
+      if self.quota.is_seeded(scope_key) {
+        return Ok(Some(cfg));
+      }
+      if self.quota.is_seeding(scope_key) {
+        self.quota.wait_seeding(scope_key).await;
+        let Some(fresh) = self
+          .load_bucket_cfg::<S3BucketQuotaCfg>(scope_key.bucket_id, CFG_QUOTA)
+          .await?
+          .filter(|c| c.incarnation == scope_key.incarnation)
+        else {
+          return Ok(None);
+        };
+        cfg = fresh;
+        continue;
+      }
+
+      let (guard, seed_gen) = self.quota.begin_seed(scope_key);
+      let (used_bytes, used_objs) = self
+        .scan_bucket_logical_usage_at(scope_key.bucket_id, true)
+        .await?;
+      let fresh_cfg = self
+        .load_bucket_cfg::<S3BucketQuotaCfg>(scope_key.bucket_id, CFG_QUOTA)
+        .await?
+        .filter(|c| c.incarnation == scope_key.incarnation);
+      self
+        .quota
+        .complete_seed(guard, seed_gen, fresh_cfg, used_bytes, used_objs);
+
+      if self.quota.is_seeded(scope_key) {
+        return Ok(fresh_cfg);
+      }
+      let Some(reloaded) = self
+        .load_bucket_cfg::<S3BucketQuotaCfg>(scope_key.bucket_id, CFG_QUOTA)
+        .await?
+        .filter(|c| c.incarnation == scope_key.incarnation)
+      else {
+        return Ok(None);
+      };
+      cfg = reloaded;
+    }
+  }
+
+  /// Checks tenant gate, loads `CFG_QUOTA` at most once, seeds safely, and reserves net delta.
+  pub(crate) async fn reserve_object_write_quota(
+    &self,
+    req: WriteQuotaReq<'_>,
+  ) -> S3Result<Option<QuotaReservation<L>>> {
+    let gate = self.plane.check_gate_fresh(req.session.tenant_id)?;
     if gate.quota_exceeded {
       return Err(S3Error::new(
         S3ErrCode::QuotaExceeded,
@@ -122,26 +192,48 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       ));
     }
     let Some(cfg) = self
-      .load_bucket_cfg::<S3BucketQuotaCfg>(res.resource_id, CFG_QUOTA)
+      .load_bucket_cfg::<S3BucketQuotaCfg>(req.res.resource_id, CFG_QUOTA)
       .await?
+      .filter(|c| c.incarnation == req.res.incarnation)
     else {
       return Ok(None);
     };
-    if cfg.incarnation != res.incarnation {
-      return Ok(None);
-    }
+
     let scope_key = QuotaScopeKey {
-      tenant_id: session.tenant_id,
-      bucket_id: res.resource_id,
-      incarnation: res.incarnation,
+      tenant_id: req.session.tenant_id,
+      bucket_id: req.res.resource_id,
+      incarnation: req.res.incarnation,
     };
-    if !self.quota.is_seeded(scope_key) {
-      let (used_bytes, used_objs) = self.scan_bucket_logical_usage(res.resource_id).await?;
-      self.quota.upsert_seeded(scope_key, cfg, used_bytes, used_objs);
-    }
+    let Some(_active_cfg) = self.ensure_quota_seeded(scope_key, cfg).await? else {
+      return Ok(None);
+    };
+
+    let (need_bytes, need_objs) = if req.versioning == BucketVersioningState::Unversioned {
+      let prev_size = match req.known_prev {
+        Some(Some(cur)) => Some(cur.size_byte),
+        Some(None) => None,
+        None => self
+          .load_current_object(req.res.resource_id, req.key)
+          .await?
+          .map(|(cur, _)| cur.size_byte),
+      };
+      match prev_size {
+        Some(old) => (req.new_size.saturating_sub(old), 0),
+        None => (req.new_size, 1),
+      }
+    } else {
+      (req.new_size, 1)
+    };
+
     self
       .quota
-      .reserve_write(scope_key, add_bytes, add_objs, now_ms)
+      .reserve_write(
+        scope_key,
+        need_bytes,
+        need_objs,
+        self.quota.lease_spi().now_ms(),
+      )
+      .await
       .map(Some)
   }
 
@@ -153,12 +245,24 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     delta: UsageDeltaSummary,
     ingress_bytes: u64,
     now_ms: u64,
+    had_quota_guard: bool,
   ) {
+    if !had_quota_guard {
+      self.quota.apply_untracked_commit(
+        QuotaScopeKey {
+          tenant_id,
+          bucket_id: res.resource_id,
+          incarnation: res.incarnation,
+        },
+        delta.logical_bytes,
+        delta.obj_cnt,
+      );
+    }
     let key = S3UsageBucketKey {
       tenant_id,
       bucket_id: res.resource_id,
       incarnation: res.incarnation,
-      hour_ts: S3UsageAccumulator::hour_bucket(now_ms),
+      hour_ts: S3UsageAccumulator::<S>::hour_bucket(now_ms),
     };
     self.usage.record(
       key,
@@ -181,7 +285,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       tenant_id,
       bucket_id: res.resource_id,
       incarnation: res.incarnation,
-      hour_ts: S3UsageAccumulator::hour_bucket(now_ms),
+      hour_ts: S3UsageAccumulator::<S>::hour_bucket(now_ms),
     };
     self.usage.record(
       key,
@@ -205,14 +309,17 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       bucket_id: res.resource_id,
       incarnation: res.incarnation,
     };
-    self
-      .quota
-      .apply_delete_commit(scope_key, delta.logical_bytes, delta.obj_cnt, now_ms);
+    self.quota.apply_delete_commit(
+      scope_key,
+      delta.logical_bytes,
+      delta.obj_cnt,
+      self.quota.lease_spi().now_ms(),
+    );
     let usage_key = S3UsageBucketKey {
       tenant_id,
       bucket_id: res.resource_id,
       incarnation: res.incarnation,
-      hour_ts: S3UsageAccumulator::hour_bucket(now_ms),
+      hour_ts: S3UsageAccumulator::<S>::hour_bucket(now_ms),
     };
     self.usage.record(
       usage_key,
@@ -267,9 +374,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       bucket_id: res.resource_id,
       incarnation: res.incarnation,
     };
-    if self.quota.is_seeded(scope_key) {
-      self.quota.upsert_seeded(scope_key, cfg, 0, 0);
-    }
+    self.quota.notify_quota_updated(scope_key, cfg);
     Ok(Response::new(StatusCode::OK))
   }
 
@@ -303,7 +408,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     };
     let (logical_bytes, object_count) = match self.quota.committed_usage(scope_key) {
       Some(pair) => pair,
-      None => self.scan_bucket_logical_usage(res.resource_id).await?,
+      None => self.scan_bucket_logical_usage_at(res.resource_id, false).await?,
     };
     let (pending_bytes, pending_objs) = self.usage.pending_bucket_delta(
       session.tenant_id,

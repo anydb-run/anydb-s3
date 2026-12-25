@@ -13,6 +13,7 @@ use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{S3Store, bucket_cfg_key, push_unique_fence},
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_config::{
     parse_encryption_xml, parse_lifecycle_xml, parse_object_lock_xml,
     parse_public_access_block_xml, parse_tagging_xml, parse_versioning_xml, render_encryption_xml,
@@ -150,8 +151,12 @@ pub struct TagSetRecord {
   pub tags: Vec<(String, String)>,
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   pub(crate) async fn load_bucket_cfg<T: for<'a> Decode<'a>>(
     &self,

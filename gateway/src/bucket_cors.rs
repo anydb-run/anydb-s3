@@ -11,11 +11,16 @@ use crate::{
   bucket_cfg::{CFG_CORS, CorsConfig, CorsRule},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{DEFAULT_BUCKET_NS, S3Store},
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_config::{parse_cors_xml, render_cors_xml},
 };
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   /// `GET /{bucket}?cors`
   pub async fn get_bucket_cors(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {

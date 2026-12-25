@@ -29,6 +29,8 @@ use crate::{
   },
   object::validate_object_key,
   object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
+  usage_ops::WriteQuotaReq,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{parse_complete_multipart_xml, render_complete_multipart, render_create_multipart},
 };
 
@@ -42,8 +44,12 @@ pub struct PartTarget<'a> {
   pub upload_id: &'a str,
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   pub(crate) async fn load_upload(
     &self,
@@ -400,138 +406,146 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let etag_str = format_etag_str(etag_hi, etag_lo, part_cnt);
 
     let now = now_ms();
+    let versioning = self.load_versioning_state(bucket_id).await?;
     let quota_guard = self
-      .reserve_write_quota(session, &res, total_size, 1, now)
+      .reserve_object_write_quota(WriteQuotaReq {
+        session,
+        res: &res,
+        versioning,
+        key,
+        known_prev: None,
+        new_size: total_size,
+      })
       .await?;
 
-    let (placement, inline_data, blob_entry, new_obj_key, crc) = if !upload.sse_c_alg.is_empty() {
-      let mut sealed_parts = Vec::with_capacity(selected_parts.len());
-      for p in &selected_parts {
-        let raw = if p.obj_key.is_empty() {
-          p.inline_data.clone()
+    let mut new_obj_key: Option<ObjKey> = None;
+    let cur_key = object_current_key(bucket_id, key);
+
+    let commit_res: S3Result<(WriteObjectOutcome, Vec<ObjKey>)> = async {
+      let (placement, inline_data, blob_entry, crc) = if !upload.sse_c_alg.is_empty() {
+        let mut sealed_parts = Vec::with_capacity(selected_parts.len());
+        for p in &selected_parts {
+          let raw = if p.obj_key.is_empty() {
+            p.inline_data.clone()
+          } else {
+            let ok = ObjKey::parse(&p.obj_key)?;
+            self.obj.get(&ok).await?.data
+          };
+          sealed_parts.push((p.part_number, raw));
+        }
+        let packed = pack_sse_c_multipart(upload_id, &sealed_parts);
+        let c = crc32c(&packed);
+        if packed.len() as u64 <= INLINE_MAX_BYTE {
+          (Placement::Inline, packed, None, c)
         } else {
-          let ok = ObjKey::parse(&p.obj_key)?;
-          self.obj.get(&ok).await?.data
-        };
-        sealed_parts.push((p.part_number, raw));
-      }
-      let packed = pack_sse_c_multipart(upload_id, &sealed_parts);
-      let c = crc32c(&packed);
-      if packed.len() as u64 <= INLINE_MAX_BYTE {
-        (Placement::Inline, packed, None, None, c)
+          let blob_id = self.plane.alloc_global(b"s3_blob").await?;
+          let final_ok = scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?;
+          new_obj_key = Some(final_ok.clone());
+          let vcrc = self.store_large_payload(&final_ok, &packed).await?;
+          let entry = BlobEntry {
+            blob_id,
+            obj_key: final_ok.as_str().to_owned(),
+            ref_cnt: 1,
+            crc32c: vcrc,
+            size_byte: packed.len() as u64,
+          };
+          (
+            placement_for(packed.len() as u64, true),
+            Vec::new(),
+            Some(entry),
+            vcrc,
+          )
+        }
+      } else if total_size <= INLINE_MAX_BYTE {
+        let mut assembled = Vec::with_capacity(total_size as usize);
+        for p in &selected_parts {
+          if p.obj_key.is_empty() {
+            assembled.extend_from_slice(&p.inline_data);
+          } else {
+            let ok = ObjKey::parse(&p.obj_key)?;
+            let data = self.obj.get(&ok).await?;
+            assembled.extend_from_slice(&data.data);
+          }
+        }
+        let c = crc32c(&assembled);
+        (Placement::Inline, assembled, None, c)
       } else {
         let blob_id = self.plane.alloc_global(b"s3_blob").await?;
         let final_ok = scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?;
-        let vcrc = self.store_large_payload(&final_ok, &packed).await?;
+        new_obj_key = Some(final_ok.clone());
+        let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
+        let init = StreamPutInit::new(final_ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
+        let part_idx = RefCell::new(0usize);
+        let pending = RefCell::new(Vec::<u8>::new());
+        let pending_off = RefCell::new(0usize);
+        let hasher = RefCell::new(Crc32cHasher::new());
+
+        let meta = self
+          .obj
+          .put_stream(init, || async {
+            loop {
+              {
+                let buf = pending.borrow();
+                let mut off = pending_off.borrow_mut();
+                if *off < buf.len() {
+                  let end = (*off + DEFAULT_CHUNK_BYTE).min(buf.len());
+                  let chunk = buf[*off..end].to_vec();
+                  *off = end;
+                  hasher.borrow_mut().update(&chunk);
+                  return Ok(Some(chunk));
+                }
+              }
+              let idx = *part_idx.borrow();
+              if idx >= selected_parts.len() {
+                return Ok(None);
+              }
+              *part_idx.borrow_mut() = idx + 1;
+              let p = &selected_parts[idx];
+              let bytes = if p.obj_key.is_empty() {
+                p.inline_data.clone()
+              } else {
+                let ok = ObjKey::parse(&p.obj_key).map_err(|_| ObjErr::InvalidKey)?;
+                self.obj.get(&ok).await?.data
+              };
+              *pending.borrow_mut() = bytes;
+              *pending_off.borrow_mut() = 0;
+            }
+          })
+          .await?;
+
+        let crc = hasher.into_inner().finalize();
+        if meta.size_byte != total_size {
+          return Err(S3Error::new(
+            S3ErrCode::InternalError,
+            "assembled multipart object size mismatch",
+          ));
+        }
+        if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != crc {
+          return Err(S3Error::new(
+            S3ErrCode::InternalError,
+            "assembled multipart object CRC32C mismatch",
+          ));
+        }
         let entry = BlobEntry {
           blob_id,
           obj_key: final_ok.as_str().to_owned(),
           ref_cnt: 1,
-          crc32c: vcrc,
-          size_byte: packed.len() as u64,
+          crc32c: crc,
+          size_byte: total_size,
         };
         (
-          placement_for(packed.len() as u64, true),
+          placement_for(total_size, true),
           Vec::new(),
           Some(entry),
-          Some(final_ok),
-          vcrc,
+          crc,
         )
-      }
-    } else if total_size <= INLINE_MAX_BYTE {
-      let mut assembled = Vec::with_capacity(total_size as usize);
-      for p in &selected_parts {
-        if p.obj_key.is_empty() {
-          assembled.extend_from_slice(&p.inline_data);
-        } else {
-          let ok = ObjKey::parse(&p.obj_key)?;
-          let data = self.obj.get(&ok).await?;
-          assembled.extend_from_slice(&data.data);
-        }
-      }
-      let c = crc32c(&assembled);
-      (Placement::Inline, assembled, None, None, c)
-    } else {
-      let blob_id = self.plane.alloc_global(b"s3_blob").await?;
-      let final_ok = scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?;
-      let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
-      let init = StreamPutInit::new(final_ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
-      let part_idx = RefCell::new(0usize);
-      let pending = RefCell::new(Vec::<u8>::new());
-      let pending_off = RefCell::new(0usize);
-      let hasher = RefCell::new(Crc32cHasher::new());
+      };
 
-      let meta = self
-        .obj
-        .put_stream(init, || async {
-          loop {
-            {
-              let buf = pending.borrow();
-              let mut off = pending_off.borrow_mut();
-              if *off < buf.len() {
-                let end = (*off + DEFAULT_CHUNK_BYTE).min(buf.len());
-                let chunk = buf[*off..end].to_vec();
-                *off = end;
-                hasher.borrow_mut().update(&chunk);
-                return Ok(Some(chunk));
-              }
-            }
-            let idx = *part_idx.borrow();
-            if idx >= selected_parts.len() {
-              return Ok(None);
-            }
-            *part_idx.borrow_mut() = idx + 1;
-            let p = &selected_parts[idx];
-            let bytes = if p.obj_key.is_empty() {
-              p.inline_data.clone()
-            } else {
-              let ok = ObjKey::parse(&p.obj_key).map_err(|_| ObjErr::InvalidKey)?;
-              self.obj.get(&ok).await?.data
-            };
-            *pending.borrow_mut() = bytes;
-            *pending_off.borrow_mut() = 0;
-          }
-        })
+      let (all_ps, all_pe) = mp_part_range(bucket_id, upload_id);
+      let all_part_pairs = kv
+        .scan(&KeyRange::forward(all_ps, all_pe, 10_001), None, None)
         .await?;
 
-      let crc = hasher.into_inner().finalize();
-      if meta.size_byte != total_size {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "assembled multipart object size mismatch",
-        ));
-      }
-      if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != crc {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "assembled multipart object CRC32C mismatch",
-        ));
-      }
-      let entry = BlobEntry {
-        blob_id,
-        obj_key: final_ok.as_str().to_owned(),
-        ref_cnt: 1,
-        crc32c: crc,
-        size_byte: total_size,
-      };
-      (
-        placement_for(total_size, true),
-        Vec::new(),
-        Some(entry),
-        Some(final_ok),
-        crc,
-      )
-    };
-
-    let (all_ps, all_pe) = mp_part_range(bucket_id, upload_id);
-    let all_part_pairs = kv
-      .scan(&KeyRange::forward(all_ps, all_pe, 10_001), None, None)
-      .await?;
-
-    let versioning = self.load_versioning_state(bucket_id).await?;
-    let cur_key = object_current_key(bucket_id, key);
-
-    let commit_res: S3Result<(WriteObjectOutcome, Vec<ObjKey>)> = async {
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
       let prev_cur = match txn.get(&cur_key, None).await? {
@@ -625,10 +639,22 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
 
     match commit_res {
       Ok((mut outcome, mut part_blobs)) => {
+        let had_quota_guard = quota_guard.is_some();
         if let Some(guard) = quota_guard {
-          guard.commit(outcome.delta.logical_bytes, outcome.delta.obj_cnt, now);
+          guard.commit(
+            outcome.delta.logical_bytes,
+            outcome.delta.obj_cnt,
+            self.quota.lease_spi().now_ms(),
+          );
         }
-        self.record_write_usage(session.tenant_id, &res, outcome.delta, 0, now);
+        self.record_write_usage(
+          session.tenant_id,
+          &res,
+          outcome.delta,
+          0,
+          now,
+          had_quota_guard,
+        );
         part_blobs.append(&mut outcome.orphan_blobs);
         self.delete_orphan_blobs(part_blobs).await;
         let xml = render_complete_multipart(bucket, key, &etag_str);

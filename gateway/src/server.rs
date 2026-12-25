@@ -19,6 +19,9 @@ use crate::{
   meta::S3Store,
   multipart::PartTarget,
   sigv4::authenticate_sigv4_body,
+  usage_quota::{
+    NoopQuotaLease, NoopUsageSink, S3QuotaLedger, S3QuotaLeaseSpi, S3UsageAccumulator, S3UsageSink,
+  },
 };
 
 const BUCKET_SUBRESOURCES: &[&str] = &[
@@ -138,18 +141,52 @@ impl Default for S3GatewayCfg {
 }
 
 /// Per-core `!Send` S3 protocol dispatcher.
-pub struct S3Gateway<B, O> {
-  store: Rc<S3Store<B, O>>,
+pub struct S3Gateway<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
+  store: Rc<S3Store<B, O, S, L>>,
   cfg: S3GatewayCfg,
   req_seq: Cell<u64>,
 }
 
+/// Optional usage and quota lease hooks passed to [`bind_s3_gateway_with_hooks`].
+pub struct S3GatewayHooks<S, L> {
+  /// Per-core incremental usage accumulator.
+  pub usage: Rc<S3UsageAccumulator<S>>,
+  /// Per-core hard quota and credit lease ledger.
+  pub quota: Rc<S3QuotaLedger<L>>,
+}
+
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Gateway<B, O>
+  S3Gateway<B, O, NoopUsageSink, NoopQuotaLease>
 {
   /// Creates an S3 gateway backed by `kv` and `obj`.
   pub fn new(kv: B, obj: O, cfg: S3GatewayCfg) -> S3Result<Self> {
-    let store = Rc::new(S3Store::new(kv, obj)?);
+    Self::new_with_hooks(
+      kv,
+      obj,
+      cfg,
+      S3GatewayHooks {
+        usage: Rc::new(S3UsageAccumulator::default()),
+        quota: Rc::new(S3QuotaLedger::default()),
+      },
+    )
+  }
+}
+
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Gateway<B, O, S, L>
+{
+  /// Creates an S3 gateway with custom static-dispatched usage and quota hooks.
+  pub fn new_with_hooks(
+    kv: B,
+    obj: O,
+    cfg: S3GatewayCfg,
+    hooks: S3GatewayHooks<S, L>,
+  ) -> S3Result<Self> {
+    let store = Rc::new(S3Store::new_with_hooks(kv, obj, hooks.usage, hooks.quota)?);
     Ok(Self {
       store,
       cfg,
@@ -159,7 +196,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
 
   /// Borrows the underlying [`S3Store`].
   #[must_use]
-  pub fn store(&self) -> &S3Store<B, O> {
+  pub fn store(&self) -> &S3Store<B, O, S, L> {
     &self.store
   }
 
@@ -447,36 +484,42 @@ impl<C> Layer<C> for S3Layer {
   }
 }
 
-impl<B, O, C> Service<S3Gateway<B, O>> for S3Service<C>
+impl<B, O, S, L, C> Service<S3Gateway<B, O, S, L>> for S3Service<C>
 where
   B: KvStore + CdcSource + Clone + 'static,
   O: ObjStore + ObjStreamStore + Clone + 'static,
-  C: Service<S3Gateway<B, O>>,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+  C: Service<S3Gateway<B, O, S, L>>,
 {
-  async fn call(&self, ctx: Ctx<S3Gateway<B, O>>) -> Response {
+  async fn call(&self, ctx: Ctx<S3Gateway<B, O, S, L>>) -> Response {
     ctx.state().dispatch(&ctx).await
   }
 }
 
 /// Bound S3 HTTP/1.1 listener ready to drive its accept loop.
-pub struct BoundS3Server<B, O> {
+pub struct BoundS3Server<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
   server: Server,
-  gateway: S3Gateway<B, O>,
+  gateway: S3Gateway<B, O, S, L>,
   flag: ShutdownFlag,
   stop: Shutdown,
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  BoundS3Server<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> BoundS3Server<B, O, S, L>
 {
   /// Returns the bound socket address (useful when binding port `0`).
   pub fn local_addr(&self) -> IoResult<SocketAddr> {
     self.server.local_addr()
   }
 
-  /// Borrows the underlying [`S3Store`] (for wiring usage sinks, quota lease SPIs, or explicit flush).
+  /// Borrows the underlying [`S3Store`] (for wiring usage/quota queries or explicit flush).
   #[must_use]
-  pub fn store(&self) -> &S3Store<B, O> {
+  pub fn store(&self) -> &S3Store<B, O, S, L> {
     self.gateway.store()
   }
 
@@ -504,8 +547,35 @@ pub fn bind_s3_gateway<
   obj: O,
   cfg: S3GatewayCfg,
   stop: Shutdown,
-) -> S3Result<BoundS3Server<B, O>> {
-  let gateway = S3Gateway::new(kv, obj, cfg.clone())?;
+) -> S3Result<BoundS3Server<B, O, NoopUsageSink, NoopQuotaLease>> {
+  bind_s3_gateway_with_hooks(
+    addr,
+    kv,
+    obj,
+    cfg,
+    stop,
+    S3GatewayHooks {
+      usage: Rc::new(S3UsageAccumulator::default()),
+      quota: Rc::new(S3QuotaLedger::default()),
+    },
+  )
+}
+
+/// Synchronously binds the S3 HTTP/1.1 gateway with explicit static usage and quota hooks.
+pub fn bind_s3_gateway_with_hooks<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+>(
+  addr: SocketAddr,
+  kv: B,
+  obj: O,
+  cfg: S3GatewayCfg,
+  stop: Shutdown,
+  hooks: S3GatewayHooks<S, L>,
+) -> S3Result<BoundS3Server<B, O, S, L>> {
+  let gateway = S3Gateway::new_with_hooks(kv, obj, cfg.clone(), hooks)?;
   let srv_cfg = SrvCfg::new()
     .with_max_head_len(cfg.max_head_len)
     .with_max_body_len(cfg.max_body_len)

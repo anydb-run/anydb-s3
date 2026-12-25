@@ -21,7 +21,6 @@ use hio::{
 
 use crate::{
   auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms},
-  bucket_cfg::{BucketVersioningState, CFG_QUOTA},
   checksum::{
     apply_checksum_header, open_sse_c_stored, parse_byte_range, parse_sse_c_headers, seal_sse_c,
     ssec_object_aad, verify_payload_checksums,
@@ -35,7 +34,8 @@ use crate::{
     WriteObjectOutcome, WriteObjectSpec, apply_object_headers, check_read_preconditions,
     extract_put_headers,
   },
-  usage_quota::S3BucketQuotaCfg,
+  usage_ops::WriteQuotaReq,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
 pub(crate) fn validate_object_key(key: &str) -> S3Result<()> {
@@ -84,8 +84,12 @@ pub(crate) fn build_event_payload(
   out.into_bytes()
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   pub(crate) async fn store_large_payload(
     &self,
@@ -147,10 +151,13 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let if_match = ctx.header("if-match");
     let if_none_match = ctx.header("if-none-match");
 
-    if if_match.is_some() || if_none_match.is_some() {
-      let existing = self.load_current_object(bucket_id, key).await?;
-      check_write_preconditions(existing.as_ref(), if_match, if_none_match)?;
-    }
+    let existing = if if_match.is_some() || if_none_match.is_some() {
+      let loaded = self.load_current_object(bucket_id, key).await?;
+      check_write_preconditions(loaded.as_ref(), if_match, if_none_match)?;
+      Some(loaded)
+    } else {
+      None
+    };
 
     let (checksum_alg, checksum_b64) = verify_payload_checksums(ctx, data)?;
     let (versioning, lock_cfg, enc_cfg) = self.load_bucket_write_cfgs(bucket_id).await?;
@@ -158,19 +165,16 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
 
     let size_byte = data.len() as u64;
-    let (need_bytes, need_objs) = if versioning == BucketVersioningState::Unversioned
-      && self
-        .load_bucket_cfg::<S3BucketQuotaCfg>(bucket_id, CFG_QUOTA)
-        .await?
-        .is_some()
-      && let Some((prev, _)) = self.load_current_object(bucket_id, key).await?
-    {
-      (size_byte.saturating_sub(prev.size_byte), 0)
-    } else {
-      (size_byte, 1)
-    };
+    let known_prev = existing.as_ref().map(|opt| opt.as_ref().map(|(c, _)| c));
     let quota_guard = self
-      .reserve_write_quota(session, &res, need_bytes, need_objs, now)
+      .reserve_object_write_quota(WriteQuotaReq {
+        session,
+        res: &res,
+        versioning,
+        key,
+        known_prev,
+        new_size: size_byte,
+      })
       .await?;
     let (etag_hi, etag_lo) = compute_etag_128(data);
     let etag_str = format_etag_str(etag_hi, etag_lo, 0);
@@ -314,10 +318,22 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
 
     match commit_res {
       Ok(outcome) => {
+        let had_quota_guard = quota_guard.is_some();
         if let Some(guard) = quota_guard {
-          guard.commit(outcome.delta.logical_bytes, outcome.delta.obj_cnt, now);
+          guard.commit(
+            outcome.delta.logical_bytes,
+            outcome.delta.obj_cnt,
+            self.quota.lease_spi().now_ms(),
+          );
         }
-        self.record_write_usage(session.tenant_id, &res, outcome.delta, size_byte, now);
+        self.record_write_usage(
+          session.tenant_id,
+          &res,
+          outcome.delta,
+          size_byte,
+          now,
+          had_quota_guard,
+        );
         if !outcome.orphan_blobs.is_empty() {
           self.delete_orphan_blobs(outcome.orphan_blobs).await;
         }

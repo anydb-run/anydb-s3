@@ -16,14 +16,19 @@ use crate::{
     mp_upload_bucket_range,
   },
   object::validate_object_key,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{
     ListPartsXml, ListUploadsXml, PartXmlEntry, UploadXmlEntry, render_list_parts,
     render_list_uploads,
   },
 };
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   /// `GET /{bucket}/{key}?uploadId={id}` — lists uploaded parts for an active multipart upload.
   pub async fn list_parts(

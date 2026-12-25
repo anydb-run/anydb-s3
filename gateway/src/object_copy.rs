@@ -19,12 +19,18 @@ use crate::{
   },
   object::{check_write_preconditions, validate_object_key},
   object_version::{WriteObjectOutcome, WriteObjectSpec, check_read_preconditions, extract_put_headers},
+  usage_ops::WriteQuotaReq,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::render_copy_object,
   xml_config::parse_tagging_header,
 };
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   /// `PUT /{bucket}/{key}` with `x-amz-copy-source` — zero-copy or re-encrypted object copy.
   pub async fn copy_object<G>(
@@ -102,74 +108,85 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       now,
     )?;
 
-    let needs_reencrypt = src_ssec.is_some() || dst_hdrs.sse_c.is_some();
-    let (new_inline, new_blob_entry, new_ok_cleanup, final_size, final_etag_hi, final_etag_lo, final_crc, final_placement, sse_c_alg, sse_c_key_md5) =
-      if needs_reencrypt {
-        let raw_stored = if src_cur.placement == Placement::Inline {
-          src_cur.inline_data.clone()
-        } else {
-          let ex = src_ex_opt.as_ref().ok_or_else(|| {
-            S3Error::new(S3ErrCode::InternalError, "missing source ObjectExtraMeta")
-          })?;
-          let ok = ObjKey::parse(&ex.obj_key)?;
-          self.obj.get(&ok).await?.data
-        };
-        let plain = if let Some(sk) = &src_ssec {
-          let mp_parts = src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts);
-          open_sse_c_stored(&sk.key, src_res.resource_id, &src_key, mp_parts, &raw_stored)?
-        } else {
-          raw_stored
-        };
-        let (ehi, elo) = compute_etag_128(&plain);
-        let p_size = plain.len() as u64;
-        let (alg, md5, stored) = if let Some(dk) = &dst_hdrs.sse_c {
-          (
-            String::from("AES256"),
-            dk.key_md5_b64.clone(),
-            seal_sse_c(&dk.key, &ssec_object_aad(dst_res.resource_id, dst_key), &plain)?,
-          )
-        } else {
-          (String::new(), String::new(), plain)
-        };
-        let scrc = crc32c(&stored);
-        let plc = placement_for(stored.len() as u64, false);
-        if plc == Placement::Inline {
-          (stored, None, None, p_size, ehi, elo, scrc, plc, alg, md5)
-        } else {
-          let bid = self.plane.alloc_global(b"s3_blob").await?;
-          let ok = scoped_obj_key(session.tenant_id, dst_res.resource_id, "o", dst_key, bid)?;
-          let vcrc = self.store_large_payload(&ok, &stored).await?;
-          let entry = BlobEntry {
-            blob_id: bid,
-            obj_key: ok.as_str().to_owned(),
-            ref_cnt: 1,
-            crc32c: vcrc,
-            size_byte: stored.len() as u64,
-          };
-          (Vec::new(), Some(entry), Some(ok), p_size, ehi, elo, scrc, plc, alg, md5)
-        }
-      } else {
-        (
-          src_cur.inline_data.clone(),
-          None,
-          None,
-          src_cur.size_byte,
-          src_ex_opt.as_ref().map_or(src_cur.etag, |e| e.etag_hi),
-          src_ex_opt.as_ref().map_or(0, |e| e.etag_lo),
-          src_ex_opt.as_ref().map_or(0, |e| e.crc32c),
-          src_cur.placement,
-          String::new(),
-          String::new(),
-        )
-      };
-
     let quota_guard = self
-      .reserve_write_quota(session, &dst_res, final_size, 1, now)
+      .reserve_object_write_quota(WriteQuotaReq {
+        session,
+        res: &dst_res,
+        versioning: dst_ver_state,
+        key: dst_key,
+        known_prev: None,
+        new_size: src_cur.size_byte,
+      })
       .await?;
+
+    let needs_reencrypt = src_ssec.is_some() || dst_hdrs.sse_c.is_some();
+    let mut new_ok_cleanup: Option<ObjKey> = None;
+    let mut final_etag_hi = src_ex_opt.as_ref().map_or(src_cur.etag, |e| e.etag_hi);
+    let mut final_etag_lo = src_ex_opt.as_ref().map_or(0, |e| e.etag_lo);
 
     let kv = self.plane.store();
     let dst_cur_key = object_current_key(dst_res.resource_id, dst_key);
     let commit_res: S3Result<WriteObjectOutcome> = async {
+      let (new_inline, new_blob_entry, final_size, final_crc, final_placement, sse_c_alg, sse_c_key_md5) =
+        if needs_reencrypt {
+          let raw_stored = if src_cur.placement == Placement::Inline {
+            src_cur.inline_data.clone()
+          } else {
+            let ex = src_ex_opt.as_ref().ok_or_else(|| {
+              S3Error::new(S3ErrCode::InternalError, "missing source ObjectExtraMeta")
+            })?;
+            let ok = ObjKey::parse(&ex.obj_key)?;
+            self.obj.get(&ok).await?.data
+          };
+          let plain = if let Some(sk) = &src_ssec {
+            let mp_parts = src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts);
+            open_sse_c_stored(&sk.key, src_res.resource_id, &src_key, mp_parts, &raw_stored)?
+          } else {
+            raw_stored
+          };
+          let (ehi, elo) = compute_etag_128(&plain);
+          final_etag_hi = ehi;
+          final_etag_lo = elo;
+          let p_size = plain.len() as u64;
+          let (alg, md5, stored) = if let Some(dk) = &dst_hdrs.sse_c {
+            (
+              String::from("AES256"),
+              dk.key_md5_b64.clone(),
+              seal_sse_c(&dk.key, &ssec_object_aad(dst_res.resource_id, dst_key), &plain)?,
+            )
+          } else {
+            (String::new(), String::new(), plain)
+          };
+          let scrc = crc32c(&stored);
+          let plc = placement_for(stored.len() as u64, false);
+          if plc == Placement::Inline {
+            (stored, None, p_size, scrc, plc, alg, md5)
+          } else {
+            let bid = self.plane.alloc_global(b"s3_blob").await?;
+            let ok = scoped_obj_key(session.tenant_id, dst_res.resource_id, "o", dst_key, bid)?;
+            new_ok_cleanup = Some(ok.clone());
+            let vcrc = self.store_large_payload(&ok, &stored).await?;
+            let entry = BlobEntry {
+              blob_id: bid,
+              obj_key: ok.as_str().to_owned(),
+              ref_cnt: 1,
+              crc32c: vcrc,
+              size_byte: stored.len() as u64,
+            };
+            (Vec::new(), Some(entry), p_size, scrc, plc, alg, md5)
+          }
+        } else {
+          (
+            src_cur.inline_data.clone(),
+            None,
+            src_cur.size_byte,
+            src_ex_opt.as_ref().map_or(0, |e| e.crc32c),
+            src_cur.placement,
+            String::new(),
+            String::new(),
+          )
+        };
+
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
       let prev_dst = match txn.get(&dst_cur_key, None).await? {
@@ -304,10 +321,22 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
 
     match commit_res {
       Ok(outcome) => {
+        let had_quota_guard = quota_guard.is_some();
         if let Some(guard) = quota_guard {
-          guard.commit(outcome.delta.logical_bytes, outcome.delta.obj_cnt, now);
+          guard.commit(
+            outcome.delta.logical_bytes,
+            outcome.delta.obj_cnt,
+            self.quota.lease_spi().now_ms(),
+          );
         }
-        self.record_write_usage(session.tenant_id, &dst_res, outcome.delta, 0, now);
+        self.record_write_usage(
+          session.tenant_id,
+          &dst_res,
+          outcome.delta,
+          0,
+          now,
+          had_quota_guard,
+        );
         if !outcome.orphan_blobs.is_empty() {
           self.delete_orphan_blobs(outcome.orphan_blobs).await;
         }

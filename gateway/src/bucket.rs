@@ -23,13 +23,17 @@ use crate::{
     bucket_cfg_range, is_valid_bucket_name, mp_part_range, mp_upload_bucket_range,
     push_unique_fence, s3_hub, version_meta_bucket_range,
   },
-  usage_quota::QuotaScopeKey,
+  usage_quota::{QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink},
   xml::{BucketXmlEntry, render_list_buckets},
   xml_version::{parse_notification_xml, render_notification_config},
 };
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   /// `GET /` — lists all active S3 buckets owned by `session.tenant_id`.
   pub async fn list_buckets(&self, session: &AuthSession) -> S3Result<Response> {

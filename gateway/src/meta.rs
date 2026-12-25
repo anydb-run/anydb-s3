@@ -29,7 +29,9 @@ use ordkey::{KeyCursor, KeyEncoder, prefix_end};
 use crate::{
   auth::{CAP_S3_WRITE, now_ms, refresh_tenant_state},
   error::{S3ErrCode, S3Error, S3Result},
-  usage_quota::{S3QuotaLedger, S3QuotaLeaseSpi, S3UsageAccumulator, S3UsageSink},
+  usage_quota::{
+    NoopQuotaLease, NoopUsageSink, S3QuotaLedger, S3QuotaLeaseSpi, S3UsageAccumulator, S3UsageSink,
+  },
 };
 
 /// Default bucket resource namespace inside a tenant.
@@ -584,17 +586,17 @@ impl<K: KvStore + Clone> RelAutoId for TenantRel<'_, K> {
 }
 
 /// Core S3 metadata and object store coordinator.
-pub struct S3Store<B, O> {
+pub struct S3Store<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
   pub(crate) plane: TenantPlane<B>,
   pub(crate) obj: O,
-  pub(crate) usage: Rc<S3UsageAccumulator>,
-  pub(crate) quota: Rc<S3QuotaLedger>,
+  pub(crate) usage: Rc<S3UsageAccumulator<S>>,
+  pub(crate) quota: Rc<S3QuotaLedger<L>>,
 }
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+  S3Store<B, O, NoopUsageSink, NoopQuotaLease>
 {
-  /// Builds an `S3Store` backed by `kv` and `obj`.
+  /// Builds an `S3Store` backed by `kv` and `obj` with default no-op usage/lease hooks.
   pub fn new(kv: B, obj: O) -> S3Result<Self> {
     Self::new_with_hooks(
       kv,
@@ -603,13 +605,21 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       Rc::new(S3QuotaLedger::default()),
     )
   }
+}
 
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
+{
   /// Builds an `S3Store` with caller-supplied usage accumulator and quota ledger.
   pub fn new_with_hooks(
     kv: B,
     obj: O,
-    usage: Rc<S3UsageAccumulator>,
-    quota: Rc<S3QuotaLedger>,
+    usage: Rc<S3UsageAccumulator<S>>,
+    quota: Rc<S3QuotaLedger<L>>,
   ) -> S3Result<Self> {
     let plane = TenantPlane::new(kv)?;
     Ok(Self {
@@ -622,24 +632,14 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
 
   /// Borrows the per-core usage accumulator.
   #[must_use]
-  pub fn usage(&self) -> &Rc<S3UsageAccumulator> {
+  pub fn usage(&self) -> &Rc<S3UsageAccumulator<S>> {
     &self.usage
   }
 
   /// Borrows the per-core hard quota ledger.
   #[must_use]
-  pub fn quota(&self) -> &Rc<S3QuotaLedger> {
+  pub fn quota(&self) -> &Rc<S3QuotaLedger<L>> {
     &self.quota
-  }
-
-  /// Attaches an external usage flush sink (e.g., `engine/usage` channel).
-  pub fn set_usage_sink(&self, sink: Rc<dyn S3UsageSink>) {
-    self.usage.set_sink(sink);
-  }
-
-  /// Attaches an external distributed quota credit lease coordinator.
-  pub fn set_quota_lease_spi(&self, spi: Option<Rc<dyn S3QuotaLeaseSpi>>) {
-    self.quota.set_lease_spi(spi);
   }
 
   /// Borrows the underlying tenant control plane.

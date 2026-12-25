@@ -20,6 +20,7 @@ use crate::{
   multipart::{MAX_PART_NUMBER, PartTarget},
   object::validate_object_key,
   object_version::check_read_preconditions,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_version::render_copy_part_result,
 };
 
@@ -67,8 +68,12 @@ fn parse_copy_source_range(raw: &str, total: u64) -> S3Result<(u64, u64)> {
   Ok((start, end))
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   /// `PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` with `x-amz-copy-source`.
   pub async fn upload_part_copy<G>(

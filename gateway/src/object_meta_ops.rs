@@ -16,6 +16,7 @@ use crate::{
     push_unique_fence, version_meta_key,
   },
   object::validate_object_key,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::format_http_date_ms,
   xml_config::{
     parse_legal_hold_xml, parse_retention_xml, parse_tagging_xml, render_legal_hold_xml,
@@ -33,8 +34,12 @@ struct TargetVersion {
   is_current: bool,
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   async fn resolve_target_version(
     &self,

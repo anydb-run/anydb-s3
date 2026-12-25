@@ -23,6 +23,7 @@ use crate::{
   object::{build_event_payload, validate_object_key},
   object_version::{enforce_delete_lock, format_version_id},
   usage_ops::UsageDeltaSummary,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{DeletedXmlEntry, parse_delete_xml, render_delete_objects},
 };
 
@@ -45,8 +46,12 @@ struct DeleteCtx<'a> {
   session: &'a AuthSession,
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   async fn next_live_version_row(
     &self,

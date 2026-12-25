@@ -21,6 +21,7 @@ use crate::{
     object_version_range, version_meta_key, version_prefix_bounds,
   },
   object_version::format_version_id,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{ListObjectsXml, ObjectXmlEntry, render_list_objects},
   xml_version::{ListVersionsXml, VersionXmlEntry, render_list_object_versions},
 };
@@ -58,8 +59,12 @@ fn parse_list_common(query: &QueryParams) -> S3Result<(Option<&str>, usize, bool
   Ok((delimiter, max_keys, url_encode))
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
-  S3Store<B, O>
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
 {
   /// `GET /{bucket}` — `ListObjects` (v1) and `ListObjectsV2` (v2) with `O(K log N)` delimiter skip-scan.
   pub async fn list_objects(
