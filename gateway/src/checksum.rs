@@ -7,10 +7,8 @@ use anydb_spi_obj::Checksum;
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response};
 
-use crate::{
-  error::{S3ErrCode, S3Error, S3Result},
-  xml::unix_secs_from_utc,
-};
+use crate::error::{S3ErrCode, S3Error, S3Result};
+pub use crate::xml::parse_http_or_iso_secs;
 
 const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -101,6 +99,68 @@ pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
   }
   Some(out)
 }
+
+/// Supported S3 trailing/object checksum algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum S3ChecksumAlg {
+  /// IEEE CRC32 (4 bytes).
+  Crc32 = 1,
+  /// Castagnoli CRC32C (4 bytes).
+  Crc32c = 2,
+  /// SHA-1 (20 bytes).
+  Sha1 = 3,
+  /// SHA-256 (32 bytes).
+  Sha256 = 4,
+}
+
+impl S3ChecksumAlg {
+  /// Parses `x-amz-checksum-algorithm` header text.
+  pub fn parse(raw: &str) -> S3Result<Self> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+      "CRC32" => Ok(Self::Crc32),
+      "CRC32C" => Ok(Self::Crc32c),
+      "SHA1" => Ok(Self::Sha1),
+      "SHA256" => Ok(Self::Sha256),
+      _ => Err(S3Error::new(
+        S3ErrCode::InvalidArgument,
+        "unsupported x-amz-checksum-algorithm",
+      )),
+    }
+  }
+
+  /// Decodes from persisted `u8` tag.
+  #[must_use]
+  pub const fn from_u8(tag: u8) -> Option<Self> {
+    match tag {
+      1 => Some(Self::Crc32),
+      2 => Some(Self::Crc32c),
+      3 => Some(Self::Sha1),
+      4 => Some(Self::Sha256),
+      _ => None,
+    }
+  }
+
+  /// Canonical response header name (`x-amz-checksum-*`).
+  #[must_use]
+  pub const fn header_name(self) -> &'static str {
+    match self {
+      Self::Crc32 => "x-amz-checksum-crc32",
+      Self::Crc32c => "x-amz-checksum-crc32c",
+      Self::Sha1 => "x-amz-checksum-sha1",
+      Self::Sha256 => "x-amz-checksum-sha256",
+    }
+  }
+
+  /// Expected raw digest width in bytes.
+  #[must_use]
+  pub const fn digest_len(self) -> usize {
+    match self {
+      Self::Crc32 | Self::Crc32c => 4,
+      Self::Sha1 => 20,
+      Self::Sha256 => 32,
+    }
+  }
 
   /// Computes base64-encoded checksum of `data`.
   #[must_use]
@@ -339,100 +399,6 @@ fn compute_ssec_tag(key: &[u8; 32], nonce: &[u8; 16], aad: &[u8], ct: &[u8]) -> 
   hmac_sha256(key, &msg)
 }
 
-/// Parses an HTTP-date (`IMF-fixdate`, `RFC 850`, `asctime`) or ISO-8601 UTC timestamp into Unix seconds.
-pub fn parse_http_or_iso_secs(raw: &str) -> Option<i64> {
-  let s = raw.trim();
-  if s.is_empty() {
-    return None;
-  }
-  if let Some(iso) = parse_iso8601_utc_secs(s) {
-    return Some(iso);
-  }
-  // IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
-  if let Some((_, rest)) = s.split_once(',') {
-    let parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.len() == 5 && parts[4].eq_ignore_ascii_case("GMT") {
-      let day = parts[0].parse::<u8>().ok()?;
-      let month = parse_month_abbr(parts[1])?;
-      let year = parts[2].parse::<i64>().ok()?;
-      let (h, m, sec) = parse_hms(parts[3])?;
-      return unix_secs_from_utc(year, month, day, h, m, sec);
-    }
-    // RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT`
-    if parts.len() == 3 && parts[2].eq_ignore_ascii_case("GMT") {
-      let d_parts: Vec<&str> = parts[0].split('-').collect();
-      if d_parts.len() == 3 {
-        let day = d_parts[0].parse::<u8>().ok()?;
-        let month = parse_month_abbr(d_parts[1])?;
-        let y_short = d_parts[2].parse::<i64>().ok()?;
-        let year = if y_short < 70 {
-          2000 + y_short
-        } else {
-          1900 + y_short
-        };
-        let (h, m, sec) = parse_hms(parts[1])?;
-        return unix_secs_from_utc(year, month, day, h, m, sec);
-      }
-    }
-  }
-  // ANSI C asctime: `Sun Nov  6 08:49:37 1994`
-  let parts: Vec<&str> = s.split_whitespace().collect();
-  if parts.len() == 5 {
-    let month = parse_month_abbr(parts[1])?;
-    let day = parts[2].parse::<u8>().ok()?;
-    let (h, m, sec) = parse_hms(parts[3])?;
-    let year = parts[4].parse::<i64>().ok()?;
-    return unix_secs_from_utc(year, month, day, h, m, sec);
-  }
-  None
-}
-
-fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
-  // Accept `YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS.fffZ`
-  if s.len() < 20 || !s.ends_with('Z') || s.as_bytes()[10] != b'T' {
-    return None;
-  }
-  let year = s[0..4].parse::<i64>().ok()?;
-  if s.as_bytes()[4] != b'-' || s.as_bytes()[7] != b'-' {
-    return None;
-  }
-  let month = s[5..7].parse::<u8>().ok()?;
-  let day = s[8..10].parse::<u8>().ok()?;
-  let time_part = &s[11..s.len() - 1];
-  let hms_part = time_part.split('.').next()?;
-  let (h, m, sec) = parse_hms(hms_part)?;
-  unix_secs_from_utc(year, month, day, h, m, sec)
-}
-
-fn parse_hms(raw: &str) -> Option<(u8, u8, u8)> {
-  let mut it = raw.split(':');
-  let h = it.next()?.parse::<u8>().ok()?;
-  let m = it.next()?.parse::<u8>().ok()?;
-  let s = it.next()?.parse::<u8>().ok()?;
-  if it.next().is_some() {
-    return None;
-  }
-  Some((h, m, s))
-}
-
-fn parse_month_abbr(raw: &str) -> Option<u8> {
-  match raw.to_ascii_lowercase().as_str() {
-    "jan" => Some(1),
-    "feb" => Some(2),
-    "mar" => Some(3),
-    "apr" => Some(4),
-    "may" => Some(5),
-    "jun" => Some(6),
-    "jul" => Some(7),
-    "aug" => Some(8),
-    "sep" => Some(9),
-    "oct" => Some(10),
-    "nov" => Some(11),
-    "dec" => Some(12),
-    _ => None,
-  }
-}
-
 /// Checks whether a comma-separated `If-Match` / `If-None-Match` header matches `etag`.
 #[must_use]
 pub fn etag_header_matches(header_val: &str, etag: &str) -> bool {
@@ -532,26 +498,6 @@ pub fn ssec_part_aad(bucket_id: u64, upload_id: &str, part_number: u32) -> Vec<u
   aad.push(0);
   aad.extend_from_slice(&part_number.to_be_bytes());
   aad
-}
-
-/// Packs SSE-C sealed parts into a self-describing container so `CompleteMultipartUpload`
-/// need not possess the customer key.
-#[must_use]
-pub fn pack_sse_c_multipart(upload_id: &str, parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
-  let uid = upload_id.as_bytes();
-  let uid_len = u16::try_from(uid.len()).unwrap_or(u16::MAX);
-  let total_payload: usize = parts.iter().map(|(_, b)| 12 + b.len()).sum();
-  let mut out = Vec::with_capacity(14 + uid.len() + total_payload);
-  out.extend_from_slice(b"SSECMP01");
-  out.extend_from_slice(&uid_len.to_be_bytes());
-  out.extend_from_slice(&uid[..usize::from(uid_len)]);
-  out.extend_from_slice(&(u32::try_from(parts.len()).unwrap_or(u32::MAX)).to_be_bytes());
-  for (part_num, sealed) in parts {
-    out.extend_from_slice(&part_num.to_be_bytes());
-    out.extend_from_slice(&(sealed.len() as u64).to_be_bytes());
-    out.extend_from_slice(sealed);
-  }
-  out
 }
 
 /// Plaintext chunk granularity for chunked SSE-C AEAD (`SSECCK01`).

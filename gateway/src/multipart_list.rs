@@ -1,4 +1,4 @@
-//! S3 multipart listing (`ListParts` and `ListMultipartUploads`) with pagination and delimiters.
+//! S3 multipart listing (`ListParts` and `ListMultipartUploads`) with `O(K log N)` prefix skip-scan.
 
 use core::cmp::Ordering;
 
@@ -12,8 +12,9 @@ use crate::{
   auth::{CAP_S3_READ, QueryParams},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    MultipartPartRecord, MultipartUploadRecord, S3Store, decode_mp_part_num, mp_part_range,
-    mp_upload_bucket_range,
+    MultipartPartRecord, S3Store, decode_mp_part_num, decode_mp_upload_index_key, mp_part_key,
+    mp_part_range, mp_upload_index_bucket_range, mp_upload_index_key_start,
+    mp_upload_index_prefix_bounds,
   },
   object::validate_object_key,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -22,6 +23,8 @@ use crate::{
     render_list_uploads,
   },
 };
+
+const SCAN_BATCH_CAP: usize = 128;
 
 impl<
   B: KvStore + CdcSource + Clone + 'static,
@@ -60,35 +63,45 @@ impl<
       None => 1_000,
     };
 
-    let (start, end) = mp_part_range(bucket_id, upload_id);
-    let kv = self.plane.store();
-    let pairs = kv
-      .scan(&KeyRange::forward(start, end, 10_001), None, None)
-      .await?;
     let mut part_li = Vec::new();
     let mut is_truncated = false;
     let mut next_marker = None;
-    for pair in pairs {
-      let Some(part_num) = decode_mp_part_num(&pair.key) else {
-        continue;
-      };
-      if part_num <= marker {
-        continue;
+    if max_parts > 0
+      && let Some(start_part) = marker.checked_add(1)
+    {
+      let start = mp_part_key(bucket_id, upload_id, start_part);
+      let (_, end) = mp_part_range(bucket_id, upload_id);
+      let pairs = self
+        .plane
+        .store()
+        .scan(&KeyRange::forward(start, end, max_parts + 1), None, None)
+        .await?;
+      for pair in pairs {
+        let Some(part_num) = decode_mp_part_num(&pair.key) else {
+          return Err(S3Error::new(
+            S3ErrCode::InternalError,
+            "corrupt MultipartPart key",
+          ));
+        };
+        if part_num <= marker {
+          continue;
+        }
+        if part_li.len() >= max_parts {
+          is_truncated = true;
+          next_marker = part_li.last().map(|p: &PartXmlEntry| p.part_number);
+          break;
+        }
+        let rec: MultipartPartRecord = icode::decode(&pair.val)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
+        part_li.push(PartXmlEntry {
+          part_number: rec.part_number,
+          updated_ms: rec.updated_ms,
+          etag: rec.etag_str(),
+          size_byte: rec.size_byte,
+        });
       }
-      if part_li.len() >= max_parts {
-        is_truncated = true;
-        next_marker = part_li.last().map(|p: &PartXmlEntry| p.part_number);
-        break;
-      }
-      let rec: MultipartPartRecord = icode::decode(&pair.val)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
-      part_li.push(PartXmlEntry {
-        part_number: rec.part_number,
-        updated_ms: rec.updated_ms,
-        etag: rec.etag_str(),
-        size_byte: rec.size_byte,
-      });
     }
+
     let xml = render_list_parts(&ListPartsXml {
       bucket,
       key,
@@ -106,7 +119,7 @@ impl<
     )
   }
 
-  /// `GET /{bucket}?uploads` — lists in-flight multipart uploads inside `bucket`.
+  /// `GET /{bucket}?uploads` — lists in-flight multipart uploads with `O(K log N)` prefix skip-scan.
   pub async fn list_multipart_uploads(
     &self,
     session: &AuthSession,
@@ -116,6 +129,7 @@ impl<
     let res = self
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
       .await?;
+    let bucket_id = res.resource_id;
     let prefix = query.get("prefix").unwrap_or("");
     let delimiter = query.get("delimiter");
     if let Some(delim) = delimiter
@@ -146,26 +160,6 @@ impl<
       }
     };
 
-    let (start, end) = mp_upload_bucket_range(res.resource_id);
-    let pairs = self
-      .plane
-      .store()
-      .scan(&KeyRange::forward(start, end, 10_001), None, None)
-      .await?;
-    let mut rows: Vec<MultipartUploadRecord> = Vec::new();
-    for pair in pairs {
-      let rec: MultipartUploadRecord = icode::decode(&pair.val)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
-      if rec.key.starts_with(prefix) {
-        rows.push(rec);
-      }
-    }
-    rows.sort_by(|a, b| {
-      a.key
-        .cmp(&b.key)
-        .then_with(|| a.upload_id.cmp(&b.upload_id))
-    });
-
     let mut upload_li = Vec::new();
     let mut common_li = Vec::new();
     let mut common_seen = HashSet::new();
@@ -173,48 +167,136 @@ impl<
     let mut next_km: Option<String> = None;
     let mut next_uidm: Option<String> = None;
 
-    for rec in rows {
-      if let Some(km) = key_marker.filter(|s| !s.is_empty()) {
-        match rec.key.as_str().cmp(km) {
-          Ordering::Less => continue,
-          Ordering::Equal => match upload_id_marker.filter(|s| !s.is_empty()) {
-            Some(um) if rec.upload_id.as_str() <= um => continue,
-            Some(_) => {}
-            None => continue,
-          },
-          Ordering::Greater => {}
+    if max_uploads > 0 {
+      let kv = self.plane.store();
+      let (bucket_start, bucket_end) = mp_upload_index_bucket_range(bucket_id);
+      let mut lower = match key_marker.filter(|s| !s.is_empty()) {
+        Some(km) => {
+          if let Some(delim) = delimiter
+            && km.ends_with(delim)
+            && let Some((_, end)) = mp_upload_index_prefix_bounds(bucket_id, km)
+          {
+            end
+          } else {
+            mp_upload_index_key_start(bucket_id, km)
+          }
         }
+        None if !prefix.is_empty() => mp_upload_index_prefix_bounds(bucket_id, prefix)
+          .map_or_else(|| mp_upload_index_key_start(bucket_id, prefix), |(s, _)| s),
+        None => bucket_start.clone(),
+      };
+      if lower < bucket_start {
+        lower = bucket_start;
       }
-      if let Some(delim) = delimiter {
-        let rest = &rec.key[prefix.len()..];
-        if let Some(pos) = rest.find(delim) {
-          let mut common = String::with_capacity(prefix.len() + pos + delim.len());
-          common.push_str(prefix);
-          common.push_str(&rest[..pos]);
-          common.push_str(delim);
-          if common_seen.insert(common.clone()) {
-            if upload_li.len() + common_li.len() >= max_uploads {
-              is_truncated = true;
+
+      'outer: loop {
+        if lower >= bucket_end {
+          break;
+        }
+        let need = max_uploads
+          .saturating_sub(upload_li.len() + common_li.len())
+          .saturating_add(1)
+          .clamp(16, SCAN_BATCH_CAP);
+        let batch = kv
+          .scan(
+            &KeyRange::forward(lower.clone(), bucket_end.clone(), need),
+            None,
+            None,
+          )
+          .await?;
+        if batch.is_empty() {
+          break;
+        }
+        let batch_len = batch.len();
+        let mut advanced_by_skip = false;
+        let mut last_raw_key = Vec::new();
+        for pair in batch {
+          last_raw_key = pair.key.clone();
+          let Some((row_bid, key, upload_id)) = decode_mp_upload_index_key(&pair.key) else {
+            return Err(S3Error::new(
+              S3ErrCode::InternalError,
+              "corrupt MultipartUploadIndex key",
+            ));
+          };
+          if row_bid != bucket_id || !key.starts_with(prefix) {
+            break 'outer;
+          }
+          if let Some(km) = key_marker.filter(|s| !s.is_empty()) {
+            match key.as_str().cmp(km) {
+              Ordering::Less => continue,
+              Ordering::Equal => match upload_id_marker.filter(|s| !s.is_empty()) {
+                Some(um) if upload_id.as_str() <= um => continue,
+                Some(_) => {}
+                None => continue,
+              },
+              Ordering::Greater => {}
+            }
+          }
+          if let Some(delim) = delimiter {
+            let rest = &key[prefix.len()..];
+            if let Some(pos) = rest.find(delim) {
+              let mut common = String::with_capacity(prefix.len() + pos + delim.len());
+              common.push_str(prefix);
+              common.push_str(&rest[..pos]);
+              common.push_str(delim);
+              if common_seen.insert(common.clone()) {
+                if upload_li.len() + common_li.len() >= max_uploads {
+                  is_truncated = true;
+                  break 'outer;
+                }
+                next_km = Some(common.clone());
+                next_uidm = None;
+                common_li.push(common.clone());
+              }
+              let skip = mp_upload_index_prefix_bounds(bucket_id, &common)
+                .map_or_else(Vec::new, |(_, end)| end);
+              if skip.is_empty() || skip >= bucket_end {
+                break 'outer;
+              }
+              if upload_li.len() + common_li.len() >= max_uploads {
+                let probe = kv
+                  .scan(&KeyRange::forward(skip, bucket_end.clone(), 1), None, None)
+                  .await?;
+                is_truncated = probe.into_iter().any(|p| {
+                  matches!(
+                    decode_mp_upload_index_key(&p.key),
+                    Some((b, k, _)) if b == bucket_id && k.starts_with(prefix)
+                  )
+                });
+                break 'outer;
+              }
+              lower = skip;
+              advanced_by_skip = true;
               break;
             }
-            next_km = Some(common.clone());
-            next_uidm = None;
-            common_li.push(common);
           }
-          continue;
+          if upload_li.len() + common_li.len() >= max_uploads {
+            is_truncated = true;
+            break 'outer;
+          }
+          let created_bytes: [u8; 8] = pair.val.as_slice().try_into().map_err(|_| {
+            S3Error::new(
+              S3ErrCode::InternalError,
+              "corrupt MultipartUploadIndex value",
+            )
+          })?;
+          let created_ms = u64::from_be_bytes(created_bytes);
+          next_km = Some(key.clone());
+          next_uidm = Some(upload_id.clone());
+          upload_li.push(UploadXmlEntry {
+            key,
+            upload_id,
+            created_ms,
+          });
+        }
+        if !advanced_by_skip {
+          if batch_len < need {
+            break;
+          }
+          last_raw_key.push(0);
+          lower = last_raw_key;
         }
       }
-      if upload_li.len() + common_li.len() >= max_uploads {
-        is_truncated = true;
-        break;
-      }
-      next_km = Some(rec.key.clone());
-      next_uidm = Some(rec.upload_id.clone());
-      upload_li.push(UploadXmlEntry {
-        key: rec.key,
-        upload_id: rec.upload_id,
-        created_ms: rec.created_ms,
-      });
     }
 
     let xml = render_list_uploads(&ListUploadsXml {

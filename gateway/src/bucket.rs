@@ -5,7 +5,7 @@ use anydb_obj_s3::{
   BucketNotificationRule, EVENT_OBJECT_CREATED_COMPLETE_MULTIPART, EVENT_OBJECT_CREATED_PUT,
   EVENT_OBJECT_REMOVED_DELETE, key::bucket_object_range,
 };
-use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi};
 use anydb_spi_type::{EngineId, EngineMask, ResourceId};
@@ -20,13 +20,16 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, RETENTION_NONE, S3Store,
-    bucket_cfg_range, is_valid_bucket_name, mp_part_range, mp_upload_bucket_range,
-    push_unique_fence, s3_hub, version_meta_bucket_range,
+    bucket_cfg_range, bucket_lifecycle_lock_key, extra_meta_bucket_range, is_valid_bucket_name,
+    mp_part_range, mp_upload_bucket_range, mp_upload_index_bucket_range, mp_upload_index_key,
+    push_unique_fence, s3_hub, version_list_bucket_range, version_meta_bucket_range,
   },
   usage_quota::{QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink},
   xml::{BucketXmlEntry, render_list_buckets},
   xml_version::{parse_notification_xml, render_notification_config},
 };
+
+const DELETE_BATCH_LIMIT: usize = 256;
 
 impl<
   B: KvStore + CdcSource + Clone + 'static,
@@ -203,85 +206,195 @@ impl<
     Ok(Response::new(StatusCode::OK))
   }
 
-  /// `DELETE /{bucket}` — deletes an empty bucket after verifying `BucketNotEmpty`.
+  /// `DELETE /{bucket}` — atomically fences concurrent writers, retires bucket, and drains all uploads/parts.
   pub async fn delete_bucket(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
-    let res = self
+    let initial_res = self
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_DELETE))
       .await?;
     let kv = self.plane.store();
-    let (obj_start, obj_end) = bucket_object_range(res.resource_id);
-    let existing = kv
-      .scan(&KeyRange::forward(obj_start, obj_end, 1), None, None)
+    let lock_key = bucket_lifecycle_lock_key(initial_res.resource_id);
+    let mut lock_txn = kv.begin(None).await?;
+    lock_txn
+      .lock_keys(
+        &[lock_key.as_slice()],
+        LockMode::Exclusive,
+        LockWaitPolicy::Wait,
+        None,
+      )
       .await?;
-    if !existing.is_empty() {
-      return Err(S3Error::new(
-        S3ErrCode::BucketNotEmpty,
-        "the bucket you tried to delete is not empty",
-      ));
-    }
-    let (vm_start, vm_end) = version_meta_bucket_range(res.resource_id);
-    let existing_versions = kv
-      .scan(&KeyRange::forward(vm_start, vm_end, 1), None, None)
-      .await?;
-    if !existing_versions.is_empty() {
-      return Err(S3Error::new(
-        S3ErrCode::BucketNotEmpty,
-        "the bucket you tried to delete is not empty",
-      ));
-    }
 
-    // Clean up any abandoned multipart upload metadata and bucket configs inside this bucket.
-    let (up_start, up_end) = mp_upload_bucket_range(res.resource_id);
-    let uploads = kv
-      .scan(&KeyRange::forward(up_start, up_end, 1024), None, None)
-      .await?;
-    let (cfg_start, cfg_end) = bucket_cfg_range(res.resource_id);
-    let cfgs = kv
-      .scan(&KeyRange::forward(cfg_start, cfg_end, 64), None, None)
-      .await?;
-    if !uploads.is_empty() || !cfgs.is_empty() {
-      let mut orphan_blobs = Vec::new();
-      let mut txn = kv.begin(None).await?;
-      let mut fence_li = Vec::new();
-      for pair in cfgs {
-        push_unique_fence(kv, &mut fence_li, &pair.key)?;
-        txn.delete(pair.key)?;
+    let retire_res: S3Result<anydb_tenant::ResourceRecord> = async {
+      let res = self
+        .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_DELETE))
+        .await?;
+      let (obj_start, obj_end) = bucket_object_range(res.resource_id);
+      if !kv
+        .scan(&KeyRange::forward(obj_start, obj_end, 1), None, None)
+        .await?
+        .is_empty()
+      {
+        return Err(S3Error::new(
+          S3ErrCode::BucketNotEmpty,
+          "the bucket you tried to delete is not empty",
+        ));
+      }
+      let (ex_start, ex_end) = extra_meta_bucket_range(res.resource_id);
+      if !kv
+        .scan(&KeyRange::forward(ex_start, ex_end, 1), None, None)
+        .await?
+        .is_empty()
+      {
+        return Err(S3Error::new(
+          S3ErrCode::BucketNotEmpty,
+          "the bucket you tried to delete is not empty",
+        ));
+      }
+      let (vm_start, vm_end) = version_meta_bucket_range(res.resource_id);
+      if !kv
+        .scan(&KeyRange::forward(vm_start, vm_end, 1), None, None)
+        .await?
+        .is_empty()
+      {
+        return Err(S3Error::new(
+          S3ErrCode::BucketNotEmpty,
+          "the bucket you tried to delete is not empty",
+        ));
+      }
+      let (vl_start, vl_end) = version_list_bucket_range(res.resource_id);
+      if !kv
+        .scan(&KeyRange::forward(vl_start, vl_end, 1), None, None)
+        .await?
+        .is_empty()
+      {
+        return Err(S3Error::new(
+          S3ErrCode::BucketNotEmpty,
+          "the bucket you tried to delete is not empty",
+        ));
+      }
+      let hub = s3_hub();
+      self
+        .plane
+        .retire_resource(&hub, session, res.resource_id, false)
+        .await?;
+      Ok(res)
+    }
+    .await;
+
+    let res = match retire_res {
+      Ok(res) => {
+        lock_txn.rollback().await?;
+        res
+      }
+      Err(err) => {
+        let _ = lock_txn.rollback().await;
+        return Err(err);
+      }
+    };
+
+    // Drain all abandoned multipart uploads, upload index entries, parts, and bucket configs in bounded batches.
+    let mut orphan_blobs = Vec::new();
+    loop {
+      let (up_start, up_end) = mp_upload_bucket_range(res.resource_id);
+      let uploads = kv
+        .scan(
+          &KeyRange::forward(up_start, up_end, DELETE_BATCH_LIMIT),
+          None,
+          None,
+        )
+        .await?;
+      if uploads.is_empty() {
+        break;
       }
       for pair in uploads {
+        let up: MultipartUploadRecord = icode::decode(&pair.val).map_err(|_| {
+          S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord")
+        })?;
+        self
+          .drain_multipart_parts_in_batches(res.resource_id, &up.upload_id, &mut orphan_blobs)
+          .await?;
+        let idx_key = mp_upload_index_key(res.resource_id, &up.key, &up.upload_id);
+        let mut txn = kv.begin(None).await?;
+        let mut fence_li = Vec::new();
         push_unique_fence(kv, &mut fence_li, &pair.key)?;
-        txn.delete(pair.key.clone())?;
-        if let Ok(up) = icode::decode::<MultipartUploadRecord>(&pair.val) {
-          let (ps, pe) = mp_part_range(res.resource_id, &up.upload_id);
-          let parts = kv
-            .scan(&KeyRange::forward(ps, pe, 10_000), None, None)
-            .await?;
-          for p in parts {
-            push_unique_fence(kv, &mut fence_li, &p.key)?;
-            txn.delete(p.key)?;
-            if let Ok(part) = icode::decode::<MultipartPartRecord>(&p.val)
-              && !part.obj_key.is_empty()
-              && let Ok(ok) = ObjKey::parse(&part.obj_key)
-            {
-              orphan_blobs.push(ok);
-            }
-          }
-        }
+        txn.delete(pair.key)?;
+        push_unique_fence(kv, &mut fence_li, &idx_key)?;
+        txn.delete(idx_key)?;
+        txn.commit(&fence_li, None).await?;
       }
-      txn.commit(&fence_li, None).await?;
+    }
+    self
+      .delete_range_in_batches(mp_upload_index_bucket_range(res.resource_id))
+      .await?;
+    self
+      .delete_range_in_batches(bucket_cfg_range(res.resource_id))
+      .await?;
+    if !orphan_blobs.is_empty() {
       self.delete_orphan_blobs(orphan_blobs).await;
     }
 
-    let hub = s3_hub();
-    self
-      .plane
-      .retire_resource(&hub, session, res.resource_id, false)
-      .await?;
     self.quota.evict_bucket(QuotaScopeKey {
       tenant_id: session.tenant_id,
       bucket_id: res.resource_id,
       incarnation: res.incarnation,
     });
     Ok(Response::new(StatusCode::NO_CONTENT))
+  }
+
+  pub(crate) async fn drain_multipart_parts_in_batches(
+    &self,
+    bucket_id: u64,
+    upload_id: &str,
+    orphan_blobs: &mut Vec<ObjKey>,
+  ) -> S3Result<()> {
+    let kv = self.plane.store();
+    let (ps, pe) = mp_part_range(bucket_id, upload_id);
+    loop {
+      let parts = kv
+        .scan(
+          &KeyRange::forward(ps.clone(), pe.clone(), DELETE_BATCH_LIMIT),
+          None,
+          None,
+        )
+        .await?;
+      if parts.is_empty() {
+        return Ok(());
+      }
+      let mut txn = kv.begin(None).await?;
+      let mut fence_li = Vec::new();
+      for p in parts {
+        let part: MultipartPartRecord = icode::decode(&p.val)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
+        if !part.obj_key.is_empty() {
+          orphan_blobs.push(ObjKey::parse(&part.obj_key)?);
+        }
+        push_unique_fence(kv, &mut fence_li, &p.key)?;
+        txn.delete(p.key)?;
+      }
+      txn.commit(&fence_li, None).await?;
+    }
+  }
+
+  async fn delete_range_in_batches(&self, (start, end): (Vec<u8>, Vec<u8>)) -> S3Result<()> {
+    let kv = self.plane.store();
+    loop {
+      let pairs = kv
+        .scan(
+          &KeyRange::forward(start.clone(), end.clone(), DELETE_BATCH_LIMIT),
+          None,
+          None,
+        )
+        .await?;
+      if pairs.is_empty() {
+        return Ok(());
+      }
+      let mut txn = kv.begin(None).await?;
+      let mut fence_li = Vec::new();
+      for pair in pairs {
+        push_unique_fence(kv, &mut fence_li, &pair.key)?;
+        txn.delete(pair.key)?;
+      }
+      txn.commit(&fence_li, None).await?;
+    }
   }
 
   /// `GET /{bucket}?notification` — returns configured bucket notification rules as XML.

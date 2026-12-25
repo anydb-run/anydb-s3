@@ -1,45 +1,23 @@
 //! S3 `UploadPartCopy` (`PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` with `x-amz-copy-source`).
 
-use anydb_obj_s3::{INLINE_MAX_BYTE, Placement};
-use anydb_spi_kv::{CdcSource, KvStore, KvTxn};
+use anydb_obj_s3::Placement;
+use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore, RangeSpec};
 use anydb_spi_tenant::{AuthSession, CapMask};
-use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
-  auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms, percent_decode},
-  checksum::{open_sse_c_stored, parse_sse_c_headers, seal_sse_c, ssec_part_aad},
+  auth::{CAP_S3_READ, CAP_S3_WRITE, now_ms},
+  checksum::{open_sse_c_stored, parse_sse_c_headers},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{
-    MultipartPartRecord, ObjectExtraMeta, S3Store, compute_etag_128, format_etag_str, mp_part_key,
-    mp_upload_key, push_unique_fence, scoped_obj_key,
-  },
-  multipart::{MAX_PART_NUMBER, PartTarget},
+  meta::{MultipartPartRecord, ObjectExtraMeta, S3Store, compute_etag_128, format_etag_str},
+  multipart::{MAX_PART_NUMBER, PartTarget, apply_sse_headers},
   object::validate_object_key,
+  object_copy::parse_copy_source,
   object_version::check_read_preconditions,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_version::render_copy_part_result,
 };
-
-fn parse_copy_source_hdr(raw: &str) -> S3Result<(String, String, Option<String>)> {
-  let trimmed = raw.trim().strip_prefix('/').unwrap_or(raw.trim());
-  let (path_part, qs_part) = match trimmed.split_once('?') {
-    Some((p, q)) => (p, Some(q)),
-    None => (trimmed, None),
-  };
-  let (sb, sk) = path_part
-    .split_once('/')
-    .ok_or_else(|| S3Error::new(S3ErrCode::InvalidArgument, "malformed x-amz-copy-source"))?;
-  let src_bucket = percent_decode(sb)?;
-  let src_key = percent_decode(sk)?;
-  validate_object_key(&src_key)?;
-  let src_vid = match qs_part {
-    Some(q) => QueryParams::parse(q)?.get("versionId").map(str::to_owned),
-    None => None,
-  };
-  Ok((src_bucket, src_key, src_vid))
-}
 
 fn parse_copy_source_range(raw: &str, total: u64) -> S3Result<(u64, u64)> {
   let spec = raw.trim().strip_prefix("bytes=").ok_or_else(|| {
@@ -101,7 +79,8 @@ impl<
         "partNumber must be between 1 and 10000",
       ));
     }
-    let (src_bucket, src_key, src_vid) = parse_copy_source_hdr(copy_source)?;
+    let (src_bucket, src_key, src_vid) = parse_copy_source(copy_source)?;
+    validate_object_key(&src_key)?;
     let src_res = self
       .authorize_bucket(session, &src_bucket, CapMask::from_raw(CAP_S3_READ))
       .await?;
@@ -222,42 +201,18 @@ impl<
     let size_byte = part_plain.len() as u64;
     let (etag_hi, etag_lo) = compute_etag_128(&part_plain);
     let etag_str = format_etag_str(etag_hi, etag_lo, 0);
-
-    let sealed_buf;
-    let stored_bytes: &[u8] = if let Some(dk) = &dst_ssec {
-      sealed_buf = seal_sse_c(
-        &dk.key,
-        &ssec_part_aad(dst_bucket_id, upload_id, part_number),
-        &part_plain,
-      )?;
-      &sealed_buf
-    } else {
-      &part_plain
-    };
-
-    let crc = crc32c(stored_bytes);
-    let now = now_ms();
-    let (inline_data, obj_key_str, new_ok) = if stored_bytes.len() as u64 <= INLINE_MAX_BYTE {
-      (stored_bytes.to_vec(), String::new(), None)
-    } else {
-      let part_seq = self.plane.alloc_global(b"s3_blob").await?;
-      let ok = scoped_obj_key(
+    let (inline_data, obj_key_str, new_ok, crc, stored_byte) = self
+      .store_part_payload(
         session.tenant_id,
         dst_bucket_id,
-        "mp",
-        &format!("{upload_id}/{part_number}"),
-        part_seq,
-      )?;
-      let verified = self.store_large_payload(&ok, stored_bytes).await?;
-      if verified != crc {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "copied part CRC32C verification mismatch",
-        ));
-      }
-      (Vec::new(), ok.as_str().to_owned(), Some(ok))
-    };
+        upload_id,
+        part_number,
+        dst_ssec.as_ref(),
+        &part_plain,
+      )
+      .await?;
 
+    let now = now_ms();
     let part_rec = MultipartPartRecord {
       part_number,
       size_byte,
@@ -268,43 +223,14 @@ impl<
       checksum_b64: String::new(),
       obj_key: obj_key_str,
       inline_data,
+      stored_byte,
       updated_ms: now,
     };
 
-    let kv = self.plane.store();
-    let pkey = mp_part_key(dst_bucket_id, upload_id, part_number);
-    let commit_res: S3Result<Option<ObjKey>> = async {
-      let mut txn = kv.begin(None).await?;
-      let mut fence_li = Vec::new();
-      let prev_ok = match txn.get(&pkey, None).await? {
-        Some(raw) => {
-          let prev: MultipartPartRecord = icode::decode(&raw)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
-          if prev.obj_key.is_empty() {
-            None
-          } else {
-            Some(ObjKey::parse(&prev.obj_key)?)
-          }
-        }
-        None => None,
-      };
-      let _up_still = txn
-        .get(&mp_upload_key(dst_bucket_id, upload_id), None)
-        .await?
-        .ok_or_else(|| {
-          S3Error::new(
-            S3ErrCode::NoSuchUpload,
-            "multipart upload aborted or completed",
-          )
-        })?;
-      push_unique_fence(kv, &mut fence_li, &pkey)?;
-      txn.put(pkey, icode::encode(&part_rec))?;
-      txn.commit(&fence_li, None).await?;
-      Ok(prev_ok)
-    }
-    .await;
-
-    match commit_res {
+    match self
+      .commit_part_record(dst_bucket_id, upload_id, part_number, &part_rec)
+      .await
+    {
       Ok(old_ok) => {
         if let Some(ok) = old_ok {
           self.delete_orphan_blobs(vec![ok]).await;
@@ -316,21 +242,13 @@ impl<
         if let Some(sv) = src_ex_opt.as_ref().filter(|e| !e.version_id.is_empty()) {
           resp = resp.header("x-amz-copy-source-version-id", sv.version_id.clone());
         }
-        if !up.sse_alg.is_empty() {
-          resp = resp.header("x-amz-server-side-encryption", up.sse_alg);
-        }
-        if !up.sse_c_alg.is_empty() {
-          resp = resp
-            .header(
-              "x-amz-server-side-encryption-customer-algorithm",
-              up.sse_c_alg,
-            )
-            .header(
-              "x-amz-server-side-encryption-customer-key-md5",
-              up.sse_c_key_md5,
-            );
-        }
-        Ok(resp)
+        Ok(apply_sse_headers(
+          resp,
+          &up.sse_alg,
+          "",
+          &up.sse_c_alg,
+          &up.sse_c_key_md5,
+        ))
       }
       Err(err) => {
         if let Some(ok) = new_ok {

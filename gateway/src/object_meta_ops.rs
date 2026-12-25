@@ -1,7 +1,7 @@
 //! Object-level metadata subresources (`?tagging`, `?retention`, `?legal-hold`, `?attributes`).
 
 use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
-use anydb_spi_kv::{CdcSource, KvStore, KvTxn};
+use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use hio::srv::{Ctx, Response, StatusCode};
@@ -94,35 +94,116 @@ impl<
     }
   }
 
-  async fn update_object_extra_in_txn(
+  async fn mutate_object_extra_in_txn<F>(
     &self,
     bucket_id: u64,
     key: &str,
-    stored_vid: &str,
-    is_current: bool,
-    updated_extra: ObjectExtraMeta,
-  ) -> S3Result<()> {
+    version_id: Option<&str>,
+    mut f: F,
+  ) -> S3Result<ObjectExtraMeta>
+  where
+    F: FnMut(&mut ObjectExtraMeta) -> S3Result<()>,
+  {
+    const MAX_CONFLICT_RETRIES: usize = 16;
     let kv = self.plane.store();
-    let mut txn = kv.begin(None).await?;
-    let mut fence_li = Vec::new();
-    let vm_key = version_meta_key(bucket_id, key, stored_vid);
-    if let Some(raw_vm) = txn.get(&vm_key, None).await?
-      && let Ok(mut vm) = icode::decode::<ObjectVersionMeta>(&raw_vm)
-    {
-      vm.extra = updated_extra.clone();
-      push_unique_fence(kv, &mut fence_li, &vm_key)?;
-      txn.put(vm_key, icode::encode(&vm))?;
-    }
-    if is_current {
-      let cur_key = object_current_key(bucket_id, key);
-      if txn.get(&cur_key, None).await?.is_some() {
-        let ex_key = extra_meta_key(bucket_id, key);
-        push_unique_fence(kv, &mut fence_li, &ex_key)?;
-        txn.put(ex_key, icode::encode(&updated_extra))?;
+    let cur_key = object_current_key(bucket_id, key);
+    let ex_key = extra_meta_key(bucket_id, key);
+
+    for _attempt in 0..MAX_CONFLICT_RETRIES {
+      let mut txn = kv.begin(None).await?;
+      let mut fence_li = Vec::new();
+      let step_res: S3Result<(String, ObjectExtraMeta)> = async {
+        let cur_opt = match txn.get(&cur_key, None).await? {
+          Some(raw) => Some(
+            icode::decode::<ObjectCurrentRecord>(&raw)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?,
+          ),
+          None => None,
+        };
+        let stored_vid = match version_id {
+          Some(vid) => vid.to_owned(),
+          None => {
+            if cur_opt.is_none() {
+              if Self::latest_is_delete_marker_in_txn(&txn, bucket_id, key)
+                .await?
+                .is_some()
+              {
+                return Err(S3Error::new(
+                  S3ErrCode::MethodNotAllowed,
+                  "latest version is a delete marker",
+                ));
+              }
+              return Err(S3Error::new(S3ErrCode::NoSuchKey, "object does not exist"));
+            }
+            match txn.get(&ex_key, None).await? {
+              Some(raw) => {
+                let ex: ObjectExtraMeta = icode::decode(&raw).map_err(|_| {
+                  S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta")
+                })?;
+                if ex.version_id.is_empty() {
+                  String::from("null")
+                } else {
+                  ex.version_id
+                }
+              }
+              None => String::from("null"),
+            }
+          }
+        };
+
+        let vm_key = version_meta_key(bucket_id, key, &stored_vid);
+        let Some(raw_vm) = txn.get(&vm_key, None).await? else {
+          return Err(if version_id.is_some() {
+            S3Error::new(
+              S3ErrCode::NoSuchVersion,
+              "specified versionId does not exist",
+            )
+          } else {
+            S3Error::new(S3ErrCode::NoSuchKey, "object does not exist")
+          });
+        };
+        let mut vm: ObjectVersionMeta = icode::decode(&raw_vm)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
+        if vm.is_delete_marker {
+          return Err(S3Error::new(
+            S3ErrCode::MethodNotAllowed,
+            "method not allowed against delete marker",
+          ));
+        }
+
+        f(&mut vm.extra)?;
+
+        push_unique_fence(kv, &mut fence_li, &vm_key)?;
+        txn.put(vm_key, icode::encode(&vm))?;
+        if let Some(cur) = cur_opt
+          && cur.version_seq == vm.seq
+        {
+          push_unique_fence(kv, &mut fence_li, &cur_key)?;
+          push_unique_fence(kv, &mut fence_li, &ex_key)?;
+          txn.put(ex_key.clone(), icode::encode(&vm.extra))?;
+        }
+        Ok((vm.extra.version_id.clone(), vm.extra))
+      }
+      .await;
+
+      let (_vid, out_extra) = match step_res {
+        Ok(v) => v,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+
+      match txn.commit(&fence_li, None).await {
+        Ok(_) => return Ok(out_extra),
+        Err(KvErr::Conflict) => continue,
+        Err(err) => return Err(err.into()),
       }
     }
-    txn.commit(&fence_li, None).await?;
-    Ok(())
+    Err(S3Error::new(
+      S3ErrCode::ServiceUnavailable,
+      "concurrent object metadata update conflict",
+    ))
   }
 
   async fn ensure_object_lock_enabled(&self, bucket_id: u64) -> S3Result<()> {
@@ -179,23 +260,15 @@ impl<
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
       .await?;
     let tags = parse_tagging_xml(body)?;
-    let mut target = self
-      .resolve_target_version(res.resource_id, key, query.get("versionId"))
-      .await?;
-    let vid_hdr = target.extra.version_id.clone();
-    target.extra.tags = tags;
-    self
-      .update_object_extra_in_txn(
-        res.resource_id,
-        key,
-        &target.stored_vid,
-        target.is_current,
-        target.extra,
-      )
+    let updated = self
+      .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
+        extra.tags = tags.clone();
+        Ok(())
+      })
       .await?;
     let mut resp = Response::new(StatusCode::OK);
-    if !vid_hdr.is_empty() {
-      resp = resp.header("x-amz-version-id", vid_hdr);
+    if !updated.version_id.is_empty() {
+      resp = resp.header("x-amz-version-id", updated.version_id);
     }
     Ok(resp)
   }
@@ -212,23 +285,15 @@ impl<
     let res = self
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
       .await?;
-    let mut target = self
-      .resolve_target_version(res.resource_id, key, query.get("versionId"))
-      .await?;
-    let vid_hdr = target.extra.version_id.clone();
-    target.extra.tags.clear();
-    self
-      .update_object_extra_in_txn(
-        res.resource_id,
-        key,
-        &target.stored_vid,
-        target.is_current,
-        target.extra,
-      )
+    let updated = self
+      .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
+        extra.tags.clear();
+        Ok(())
+      })
       .await?;
     let mut resp = Response::new(StatusCode::NO_CONTENT);
-    if !vid_hdr.is_empty() {
-      resp = resp.header("x-amz-version-id", vid_hdr);
+    if !updated.version_id.is_empty() {
+      resp = resp.header("x-amz-version-id", updated.version_id);
     }
     Ok(resp)
   }
@@ -289,38 +354,33 @@ impl<
     let bypass = ctx
       .header("x-amz-bypass-governance-retention")
       .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let mut target = self
-      .resolve_target_version(res.resource_id, key, query.get("versionId"))
-      .await?;
-    let ex_mode = target.extra.retention_mode;
-    let ex_until = target.extra.retain_until_ms;
-    if ex_until > now {
-      if ex_mode == RETENTION_COMPLIANCE
-        && (new_mode != RETENTION_COMPLIANCE || new_until < ex_until)
-      {
-        return Err(S3Error::new(
-          S3ErrCode::AccessDenied,
-          "cannot reduce COMPLIANCE retention period",
-        ));
-      }
-      if ex_mode == RETENTION_GOVERNANCE && !bypass && (new_mode != ex_mode || new_until < ex_until)
-      {
-        return Err(S3Error::new(
-          S3ErrCode::AccessDenied,
-          "x-amz-bypass-governance-retention required to shorten GOVERNANCE retention",
-        ));
-      }
-    }
-    target.extra.retention_mode = new_mode;
-    target.extra.retain_until_ms = new_until;
     self
-      .update_object_extra_in_txn(
-        res.resource_id,
-        key,
-        &target.stored_vid,
-        target.is_current,
-        target.extra,
-      )
+      .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
+        let ex_mode = extra.retention_mode;
+        let ex_until = extra.retain_until_ms;
+        if ex_until > now {
+          if ex_mode == RETENTION_COMPLIANCE
+            && (new_mode != RETENTION_COMPLIANCE || new_until < ex_until)
+          {
+            return Err(S3Error::new(
+              S3ErrCode::AccessDenied,
+              "cannot reduce COMPLIANCE retention period",
+            ));
+          }
+          if ex_mode == RETENTION_GOVERNANCE
+            && !bypass
+            && (new_mode != ex_mode || new_until < ex_until)
+          {
+            return Err(S3Error::new(
+              S3ErrCode::AccessDenied,
+              "x-amz-bypass-governance-retention required to shorten GOVERNANCE retention",
+            ));
+          }
+        }
+        extra.retention_mode = new_mode;
+        extra.retain_until_ms = new_until;
+        Ok(())
+      })
       .await?;
     Ok(Response::new(StatusCode::OK))
   }
@@ -364,18 +424,11 @@ impl<
       .await?;
     self.ensure_object_lock_enabled(res.resource_id).await?;
     let hold = parse_legal_hold_xml(body)?;
-    let mut target = self
-      .resolve_target_version(res.resource_id, key, query.get("versionId"))
-      .await?;
-    target.extra.legal_hold = hold;
     self
-      .update_object_extra_in_txn(
-        res.resource_id,
-        key,
-        &target.stored_vid,
-        target.is_current,
-        target.extra,
-      )
+      .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
+        extra.legal_hold = hold;
+        Ok(())
+      })
       .await?;
     Ok(Response::new(StatusCode::OK))
   }

@@ -1,19 +1,24 @@
 //! S3 server-side `CopyObject` operation with versionId, SSE-C, tagging directive, and conditionals.
 
 use anydb_obj_s3::{ObjectCurrentRecord, Placement, key::object_current_key, placement_for};
-use anydb_spi_kv::{CdcSource, KeyVersion, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
+use anydb_spi_type::EngineId;
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms, percent_decode},
-  checksum::{open_sse_c_stored, parse_sse_c_headers, seal_sse_c, ssec_object_aad},
+  checksum::{
+    SSEC_CHUNK_BYTE, open_sse_c_stored, parse_sse_c_headers, seal_sse_c_chunked,
+    ssec_chunked_total_len, ssec_object_aad,
+  },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BlobEntry, ObjectExtraMeta, S3Store, blob_entry_key, compute_etag_128, extra_meta_key,
-    format_etag_str, push_unique_fence, scoped_obj_key,
+    BlobEntry, DEFAULT_BUCKET_NS, ObjectExtraMeta, S3Store, blob_entry_key,
+    bucket_lifecycle_lock_key, compute_etag_128, extra_meta_key, format_etag_str,
+    push_unique_fence, scoped_obj_key,
   },
   object::{check_write_preconditions, validate_object_key},
   object_version::{
@@ -161,7 +166,7 @@ impl<
           (
             String::from("AES256"),
             dk.key_md5_b64.clone(),
-            seal_sse_c(
+            seal_sse_c_chunked(
               &dk.key,
               &ssec_object_aad(dst_res.resource_id, dst_key),
               &plain,
@@ -171,7 +176,14 @@ impl<
           (String::new(), String::new(), plain)
         };
         let scrc = crc32c(&stored);
-        let plc = placement_for(stored.len() as u64, false);
+        let plc = placement_for(
+          if dst_hdrs.sse_c.is_some() {
+            ssec_chunked_total_len(p_size, SSEC_CHUNK_BYTE)
+          } else {
+            p_size
+          },
+          false,
+        );
         if plc == Placement::Inline {
           (stored, None, p_size, scrc, plc, alg, md5)
         } else {
@@ -200,134 +212,180 @@ impl<
         )
       };
 
-      let mut txn = kv.begin(None).await?;
-      let mut fence_li = Vec::new();
-      let prev_dst = match txn.get(&dst_cur_key, None).await? {
-        Some(raw) => Some(icode::decode::<ObjectCurrentRecord>(&raw).map_err(|_| {
-          S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectCurrentRecord")
-        })?),
-        None => None,
-      };
-      let prev_dst_ex = match txn
-        .get(&extra_meta_key(dst_res.resource_id, dst_key), None)
-        .await?
-      {
-        Some(raw) => Some(
-          icode::decode::<ObjectExtraMeta>(&raw)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectExtraMeta"))?,
-        ),
-        None => None,
-      };
-      let prev_pair = prev_dst.as_ref().map(|c| (c.clone(), prev_dst_ex));
-      check_write_preconditions(prev_pair.as_ref(), dst_if_match, dst_if_none)?;
-
-      if !needs_reencrypt && let Some(bref) = &src_cur.blob_ref {
-        let bkey = blob_entry_key(bref.blob_id);
-        let raw_entry = txn
-          .get(&bkey, None)
+      let lock_key = bucket_lifecycle_lock_key(dst_res.resource_id);
+      let mut out_commit = None;
+      for attempt in 0..16_usize {
+        let mut txn = kv.begin(None).await?;
+        txn
+          .lock_keys(
+            &[lock_key.as_slice()],
+            LockMode::Shared,
+            LockWaitPolicy::Wait,
+            None,
+          )
+          .await?;
+        if self
+          .plane
+          .resource_by_name(
+            session.tenant_id,
+            DEFAULT_BUCKET_NS,
+            EngineId::S3.get(),
+            dst_bucket,
+          )
           .await?
-          .ok_or_else(|| S3Error::new(S3ErrCode::NoSuchKey, "source blob reference missing"))?;
-        let mut entry: BlobEntry = icode::decode(&raw_entry)
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt BlobEntry"))?;
-        entry.ref_cnt = entry.ref_cnt.saturating_add(1);
-        push_unique_fence(kv, &mut fence_li, &bkey)?;
-        txn.put(bkey, icode::encode(&entry))?;
-      }
-
-      let mut dst_extra = if replace_meta {
-        ObjectExtraMeta {
-          content_type: dst_hdrs.content_type,
-          user_meta: dst_hdrs.user_meta,
-          cache_control: dst_hdrs.cache_control,
-          content_disposition: dst_hdrs.content_disposition,
-          content_encoding: dst_hdrs.content_encoding,
-          content_language: dst_hdrs.content_language,
-          expires: dst_hdrs.expires,
-          ..ObjectExtraMeta::default()
+          .is_none()
+        {
+          let _ = txn.rollback().await;
+          return Err(S3Error::new(
+            S3ErrCode::NoSuchBucket,
+            "destination bucket does not exist",
+          ));
         }
-      } else if let Some(ex) = &src_ex_opt {
-        ex.clone()
-      } else {
-        ObjectExtraMeta {
-          content_type: String::from("application/octet-stream"),
-          ..ObjectExtraMeta::default()
-        }
-      };
-      dst_extra.etag_hi = final_etag_hi;
-      dst_extra.etag_lo = final_etag_lo;
-      dst_extra.multipart_parts = if needs_reencrypt {
-        0
-      } else {
-        src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts)
-      };
-      dst_extra.crc32c = final_crc;
-      dst_extra.obj_key = if needs_reencrypt {
-        new_blob_entry
-          .as_ref()
-          .map_or_else(String::new, |e| e.obj_key.clone())
-      } else {
-        src_ex_opt
-          .as_ref()
-          .map_or_else(String::new, |e| e.obj_key.clone())
-      };
-      dst_extra.sse_alg = dst_hdrs.sse_alg.clone();
-      dst_extra.sse_kms_key_id = dst_hdrs.sse_kms_key_id.clone();
-      dst_extra.sse_c_alg = sse_c_alg.clone();
-      dst_extra.sse_c_key_md5 = sse_c_key_md5.clone();
-      dst_extra.retention_mode = dst_hdrs.retention_mode;
-      dst_extra.retain_until_ms = dst_hdrs.retain_until_ms;
-      dst_extra.legal_hold = dst_hdrs.legal_hold;
-      if replace_tags {
-        dst_extra.tags = match ctx.header("x-amz-tagging") {
-          Some(raw) => parse_tagging_header(raw)?,
-          None => Vec::new(),
+        let mut fence_li = Vec::new();
+        let prev_dst = match txn.get(&dst_cur_key, None).await? {
+          Some(raw) => Some(icode::decode::<ObjectCurrentRecord>(&raw).map_err(|_| {
+            S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectCurrentRecord")
+          })?),
+          None => None,
         };
-      }
+        let prev_dst_ex = match txn
+          .get(&extra_meta_key(dst_res.resource_id, dst_key), None)
+          .await?
+        {
+          Some(raw) => Some(
+            icode::decode::<ObjectExtraMeta>(&raw)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectExtraMeta"))?,
+          ),
+          None => None,
+        };
+        let prev_pair = prev_dst.as_ref().map(|c| (c.clone(), prev_dst_ex));
+        if let Err(err) = check_write_preconditions(prev_pair.as_ref(), dst_if_match, dst_if_none) {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
 
-      let final_etag_str = format_etag_str(
-        dst_extra.etag_hi,
-        dst_extra.etag_lo,
-        dst_extra.multipart_parts,
-      );
-      let (blob_ref, new_blob_for_write) = if needs_reencrypt {
-        let br = new_blob_entry.as_ref().map(|entry| anydb_obj_s3::BlobRef {
-          blob_id: entry.blob_id,
-          pack_id: 0,
-          offset: 0,
-          len: entry.size_byte,
-          packed: final_placement == Placement::Pack,
-        });
-        (br, new_blob_entry)
-      } else {
-        (src_cur.blob_ref.clone(), None)
-      };
-      let out = self
-        .write_object_records_in_txn(
-          &mut txn,
-          &mut fence_li,
-          WriteObjectSpec {
-            versioning: dst_ver_state,
-            bucket_id: dst_res.resource_id,
-            bucket: dst_bucket,
-            key: dst_key,
-            now,
-            size_byte: final_size,
-            etag_hi: final_etag_hi,
-            placement: final_placement,
-            inline_data: new_inline,
-            blob_ref,
-            new_blob_entry: new_blob_for_write,
-            extra_rec: dst_extra,
-            prev_cur: prev_dst.as_ref(),
-            write_cur_cond: WriteCond::None,
-            session,
-            event_kind: "put",
-            etag_str: &final_etag_str,
-          },
+        if !needs_reencrypt && let Some(bref) = &src_cur.blob_ref {
+          let bkey = blob_entry_key(bref.blob_id);
+          let raw_entry = txn
+            .get(&bkey, None)
+            .await?
+            .ok_or_else(|| S3Error::new(S3ErrCode::NoSuchKey, "source blob reference missing"))?;
+          let mut entry: BlobEntry = icode::decode(&raw_entry)
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt BlobEntry"))?;
+          entry.ref_cnt = entry.ref_cnt.saturating_add(1);
+          push_unique_fence(kv, &mut fence_li, &bkey)?;
+          txn.put(bkey, icode::encode(&entry))?;
+        }
+
+        let mut dst_extra = if replace_meta {
+          ObjectExtraMeta {
+            content_type: dst_hdrs.content_type.clone(),
+            user_meta: dst_hdrs.user_meta.clone(),
+            cache_control: dst_hdrs.cache_control.clone(),
+            content_disposition: dst_hdrs.content_disposition.clone(),
+            content_encoding: dst_hdrs.content_encoding.clone(),
+            content_language: dst_hdrs.content_language.clone(),
+            expires: dst_hdrs.expires.clone(),
+            ..ObjectExtraMeta::default()
+          }
+        } else if let Some(ex) = &src_ex_opt {
+          ex.clone()
+        } else {
+          ObjectExtraMeta {
+            content_type: String::from("application/octet-stream"),
+            ..ObjectExtraMeta::default()
+          }
+        };
+        dst_extra.etag_hi = final_etag_hi;
+        dst_extra.etag_lo = final_etag_lo;
+        dst_extra.multipart_parts = if needs_reencrypt {
+          0
+        } else {
+          src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts)
+        };
+        dst_extra.crc32c = final_crc;
+        dst_extra.obj_key = if needs_reencrypt {
+          new_blob_entry
+            .as_ref()
+            .map_or_else(String::new, |e| e.obj_key.clone())
+        } else {
+          src_ex_opt
+            .as_ref()
+            .map_or_else(String::new, |e| e.obj_key.clone())
+        };
+        dst_extra.sse_alg = dst_hdrs.sse_alg.clone();
+        dst_extra.sse_kms_key_id = dst_hdrs.sse_kms_key_id.clone();
+        dst_extra.sse_c_alg = sse_c_alg.clone();
+        dst_extra.sse_c_key_md5 = sse_c_key_md5.clone();
+        dst_extra.retention_mode = dst_hdrs.retention_mode;
+        dst_extra.retain_until_ms = dst_hdrs.retain_until_ms;
+        dst_extra.legal_hold = dst_hdrs.legal_hold;
+        dst_extra.size_byte = final_size;
+        dst_extra.updated_ms = now;
+        if replace_tags {
+          dst_extra.tags = match ctx.header("x-amz-tagging") {
+            Some(raw) => parse_tagging_header(raw)?,
+            None => Vec::new(),
+          };
+        }
+
+        let final_etag_str = format_etag_str(
+          dst_extra.etag_hi,
+          dst_extra.etag_lo,
+          dst_extra.multipart_parts,
+        );
+        let (blob_ref, new_blob_for_write) = if needs_reencrypt {
+          let br = new_blob_entry.as_ref().map(|entry| anydb_obj_s3::BlobRef {
+            blob_id: entry.blob_id,
+            pack_id: 0,
+            offset: 0,
+            len: entry.size_byte,
+            packed: false,
+          });
+          (br, new_blob_entry.clone())
+        } else {
+          (src_cur.blob_ref.clone(), None)
+        };
+        let out = self
+          .write_object_records_in_txn(
+            &mut txn,
+            &mut fence_li,
+            WriteObjectSpec {
+              versioning: dst_ver_state,
+              bucket_id: dst_res.resource_id,
+              bucket: dst_bucket,
+              key: dst_key,
+              now,
+              size_byte: final_size,
+              etag_hi: final_etag_hi,
+              placement: final_placement,
+              inline_data: new_inline.clone(),
+              blob_ref,
+              new_blob_entry: new_blob_for_write,
+              extra_rec: dst_extra,
+              prev_cur: prev_dst.as_ref(),
+              write_cur_cond: WriteCond::None,
+              session,
+              event_kind: "put",
+              etag_str: &final_etag_str,
+            },
+          )
+          .await?;
+        match txn.commit(&fence_li, None).await {
+          Ok(commit) => {
+            out_commit = Some((out, KeyVersion::new(commit.commit_ts)));
+            break;
+          }
+          Err(KvErr::Conflict) if attempt + 1 < 16 => continue,
+          Err(err) => return Err(S3Error::from(err)),
+        }
+      }
+      out_commit.ok_or_else(|| {
+        S3Error::new(
+          S3ErrCode::ServiceUnavailable,
+          "concurrent copy destination conflict",
         )
-        .await?;
-      let commit = txn.commit(&fence_li, None).await?;
-      Ok((out, KeyVersion::new(commit.commit_ts)))
+      })
     }
     .await;
 

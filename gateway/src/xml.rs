@@ -420,202 +420,13 @@ pub fn render_delete_objects(
   out
 }
 
-/// Renders `InitiateMultipartUploadResult` XML.
-#[must_use]
-pub fn render_create_multipart(bucket: &str, key: &str, upload_id: &str) -> String {
-  format!(
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-     <InitiateMultipartUploadResult xmlns=\"{S3_XMLNS}\"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>",
-    escape_xml(bucket),
-    escape_xml(key),
-    escape_xml(upload_id),
-  )
-}
+pub use crate::xml_version::{
+  CompletePartReq, ListPartsXml, ListUploadsXml, PartXmlEntry, UploadXmlEntry,
+  parse_complete_multipart_xml, render_complete_multipart, render_create_multipart,
+  render_list_parts, render_list_uploads,
+};
 
-/// Renders `CompleteMultipartUploadResult` XML.
-#[must_use]
-pub fn render_complete_multipart(bucket: &str, key: &str, etag: &str) -> String {
-  format!(
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-     <CompleteMultipartUploadResult xmlns=\"{S3_XMLNS}\"><Location>/{}/{}</Location><Bucket>{}</Bucket><Key>{}</Key><ETag>&quot;{}&quot;</ETag></CompleteMultipartUploadResult>",
-    escape_xml(bucket),
-    escape_xml(key),
-    escape_xml(bucket),
-    escape_xml(key),
-    escape_xml(etag),
-  )
-}
-
-/// Listed part entry for `ListPartsResult`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartXmlEntry {
-  /// 1-based part number.
-  pub part_number: u32,
-  /// Last modified timestamp in epoch ms.
-  pub updated_ms: u64,
-  /// Formatted ETag without surrounding quotes.
-  pub etag: String,
-  /// Part payload size in bytes.
-  pub size_byte: u64,
-}
-
-/// Inputs for rendering `ListPartsResult` XML.
-pub struct ListPartsXml<'a> {
-  /// Bucket name.
-  pub bucket: &'a str,
-  /// Object key.
-  pub key: &'a str,
-  /// Multipart upload id.
-  pub upload_id: &'a str,
-  /// Requested part number marker.
-  pub part_number_marker: u32,
-  /// Maximum parts requested.
-  pub max_parts: usize,
-  /// Whether more parts remain.
-  pub is_truncated: bool,
-  /// Next part number marker when truncated.
-  pub next_marker: Option<u32>,
-  /// Uploaded part entries.
-  pub part_li: &'a [PartXmlEntry],
-}
-
-/// Renders `ListPartsResult` XML.
-#[must_use]
-pub fn render_list_parts(spec: &ListPartsXml<'_>) -> String {
-  let mut out = String::with_capacity(256 + spec.part_li.len() * 128);
-  let mut ibuf1 = Buffer::new();
-  let mut ibuf2 = Buffer::new();
-  let mut ibuf3 = Buffer::new();
-  out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-  let _ = write!(
-    out,
-    "<ListPartsResult xmlns=\"{S3_XMLNS}\"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId><StorageClass>STANDARD</StorageClass><PartNumberMarker>{}</PartNumberMarker><NextPartNumberMarker>{}</NextPartNumberMarker><MaxParts>{}</MaxParts><IsTruncated>{}</IsTruncated>",
-    escape_xml(spec.bucket),
-    escape_xml(spec.key),
-    escape_xml(spec.upload_id),
-    ibuf1.format(spec.part_number_marker),
-    ibuf2.format(spec.next_marker.unwrap_or(0)),
-    ibuf3.format(spec.max_parts),
-    if spec.is_truncated { "true" } else { "false" },
-  );
-  for p in spec.part_li {
-    let _ = write!(
-      out,
-      "<Part><PartNumber>{}</PartNumber><LastModified>{}</LastModified><ETag>&quot;{}&quot;</ETag><Size>{}</Size></Part>",
-      ibuf1.format(p.part_number),
-      format_iso8601_ms(p.updated_ms),
-      escape_xml(&p.etag),
-      ibuf2.format(p.size_byte),
-    );
-  }
-  out.push_str("</ListPartsResult>");
-  out
-}
-
-/// Listed multipart upload entry for `ListMultipartUploadsResult`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UploadXmlEntry {
-  /// Object key.
-  pub key: String,
-  /// Multipart upload identifier.
-  pub upload_id: String,
-  /// Creation timestamp in epoch ms.
-  pub created_ms: u64,
-}
-
-/// Inputs for rendering `ListMultipartUploadsResult` XML.
-pub struct ListUploadsXml<'a> {
-  /// Bucket name.
-  pub bucket: &'a str,
-  /// Prefix filter.
-  pub prefix: &'a str,
-  /// Optional delimiter.
-  pub delimiter: Option<&'a str>,
-  /// Key marker.
-  pub key_marker: Option<&'a str>,
-  /// UploadId marker.
-  pub upload_id_marker: Option<&'a str>,
-  /// Next key marker when truncated.
-  pub next_key_marker: Option<&'a str>,
-  /// Next uploadId marker when truncated.
-  pub next_upload_id_marker: Option<&'a str>,
-  /// Maximum uploads requested.
-  pub max_uploads: usize,
-  /// Whether results are truncated.
-  pub is_truncated: bool,
-  /// Whether `encoding-type=url` was requested.
-  pub url_encode: bool,
-  /// Upload entries.
-  pub upload_li: &'a [UploadXmlEntry],
-  /// Folded common prefixes.
-  pub common_prefix_li: &'a [String],
-}
-
-/// Renders `ListMultipartUploadsResult` XML.
-#[must_use]
-pub fn render_list_uploads(spec: &ListUploadsXml<'_>) -> String {
-  let mut out = String::with_capacity(256 + spec.upload_li.len() * 128);
-  let mut ibuf = Buffer::new();
-  out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-  let _ = write!(
-    out,
-    "<ListMultipartUploadsResult xmlns=\"{S3_XMLNS}\"><Bucket>{}</Bucket><KeyMarker>{}</KeyMarker><UploadIdMarker>{}</UploadIdMarker><Prefix>{}</Prefix>",
-    escape_xml(spec.bucket),
-    fmt_xml_val(spec.key_marker.unwrap_or(""), spec.url_encode),
-    escape_xml(spec.upload_id_marker.unwrap_or("")),
-    fmt_xml_val(spec.prefix, spec.url_encode),
-  );
-  if spec.url_encode {
-    out.push_str("<EncodingType>url</EncodingType>");
-  }
-  if let Some(delim) = spec.delimiter {
-    let _ = write!(
-      out,
-      "<Delimiter>{}</Delimiter>",
-      fmt_xml_val(delim, spec.url_encode)
-    );
-  }
-  if spec.is_truncated {
-    if let Some(nkm) = spec.next_key_marker {
-      let _ = write!(
-        out,
-        "<NextKeyMarker>{}</NextKeyMarker>",
-        fmt_xml_val(nkm, spec.url_encode)
-      );
-    }
-    if let Some(num) = spec.next_upload_id_marker {
-      let _ = write!(
-        out,
-        "<NextUploadIdMarker>{}</NextUploadIdMarker>",
-        escape_xml(num)
-      );
-    }
-  }
-  let _ = write!(
-    out,
-    "<MaxUploads>{}</MaxUploads><IsTruncated>{}</IsTruncated>",
-    ibuf.format(spec.max_uploads),
-    if spec.is_truncated { "true" } else { "false" },
-  );
-  for u in spec.upload_li {
-    let _ = write!(
-      out,
-      "<Upload><Key>{}</Key><UploadId>{}</UploadId><StorageClass>STANDARD</StorageClass><Initiated>{}</Initiated></Upload>",
-      fmt_xml_val(&u.key, spec.url_encode),
-      escape_xml(&u.upload_id),
-      format_iso8601_ms(u.created_ms),
-    );
-  }
-  for cp in spec.common_prefix_li {
-    let _ = write!(
-      out,
-      "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
-      fmt_xml_val(cp, spec.url_encode)
-    );
-  }
-  out.push_str("</ListMultipartUploadsResult>");
-  out
-}
+/// Renders `DeleteResult` XML (`POST /{bucket}?delete`).
 
 /// One target object inside `DeleteObjects`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -818,50 +629,88 @@ pub fn parse_delete_xml(raw: &[u8]) -> S3Result<DeleteObjectsReq> {
   Ok(DeleteObjectsReq { quiet, target_li })
 }
 
-/// One part reference inside `CompleteMultipartUpload` XML.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompletePartReq {
-  /// 1-based part number.
-  pub part_number: u32,
-  /// Quoted or unquoted ETag returned by `UploadPart`.
-  pub etag: String,
+/// Parses an HTTP-date (`IMF-fixdate`, `RFC 850`, `asctime`) or ISO-8601 UTC timestamp into Unix seconds.
+pub fn parse_http_or_iso_secs(raw: &str) -> Option<i64> {
+  let s = raw.trim();
+  if s.is_empty() {
+    return None;
+  }
+  if let Some(iso) = parse_iso8601_utc_secs(s) {
+    return Some(iso);
+  }
+  if let Some((_, rest)) = s.split_once(',') {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() == 5 && parts[4].eq_ignore_ascii_case("GMT") {
+      let day = parts[0].parse::<u8>().ok()?;
+      let month = parse_month_abbr(parts[1])?;
+      let year = parts[2].parse::<i64>().ok()?;
+      let (h, m, sec) = parse_hms(parts[3])?;
+      return unix_secs_from_utc(year, month, day, h, m, sec);
+    }
+    if parts.len() == 3 && parts[2].eq_ignore_ascii_case("GMT") {
+      let d_parts: Vec<&str> = parts[0].split('-').collect();
+      if d_parts.len() == 3 {
+        let day = d_parts[0].parse::<u8>().ok()?;
+        let month = parse_month_abbr(d_parts[1])?;
+        let y_short = d_parts[2].parse::<i64>().ok()?;
+        let year = if y_short < 70 { 2000 + y_short } else { 1900 + y_short };
+        let (h, m, sec) = parse_hms(parts[1])?;
+        return unix_secs_from_utc(year, month, day, h, m, sec);
+      }
+    }
+  }
+  let parts: Vec<&str> = s.split_whitespace().collect();
+  if parts.len() == 5 {
+    let month = parse_month_abbr(parts[1])?;
+    let day = parts[2].parse::<u8>().ok()?;
+    let (h, m, sec) = parse_hms(parts[3])?;
+    let year = parts[4].parse::<i64>().ok()?;
+    return unix_secs_from_utc(year, month, day, h, m, sec);
+  }
+  None
 }
 
-/// Parses `<CompleteMultipartUpload>` XML payload.
-pub fn parse_complete_multipart_xml(raw: &[u8]) -> S3Result<Vec<CompletePartReq>> {
-  let text = from_utf8(raw)
-    .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "XML payload must be UTF-8"))?;
-  if !text.contains("<CompleteMultipartUpload") {
-    return Err(S3Error::new(
-      S3ErrCode::MalformedXml,
-      "missing <CompleteMultipartUpload> root",
-    ));
+fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
+  if s.len() < 20 || !s.ends_with('Z') || s.as_bytes()[10] != b'T' {
+    return None;
   }
-  let part_blocks = iter_tag_blocks(text, "Part")?;
-  if part_blocks.is_empty() {
-    return Err(S3Error::new(
-      S3ErrCode::MalformedXml,
-      "CompleteMultipartUpload requires at least one <Part>",
-    ));
+  let year = s[0..4].parse::<i64>().ok()?;
+  if s.as_bytes()[4] != b'-' || s.as_bytes()[7] != b'-' {
+    return None;
   }
-  let mut out = Vec::with_capacity(part_blocks.len());
-  for block in part_blocks {
-    let Some(num_str) = first_tag_text(block, "PartNumber")? else {
-      return Err(S3Error::new(
-        S3ErrCode::MalformedXml,
-        "missing <PartNumber>",
-      ));
-    };
-    let part_number = num_str
-      .parse::<u32>()
-      .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "invalid <PartNumber>"))?;
-    let Some(etag) = first_tag_text(block, "ETag")? else {
-      return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <ETag>"));
-    };
-    out.push(CompletePartReq {
-      part_number,
-      etag: etag.trim_matches('"').to_owned(),
-    });
+  let month = s[5..7].parse::<u8>().ok()?;
+  let day = s[8..10].parse::<u8>().ok()?;
+  let time_part = &s[11..s.len() - 1];
+  let hms_part = time_part.split('.').next()?;
+  let (h, m, sec) = parse_hms(hms_part)?;
+  unix_secs_from_utc(year, month, day, h, m, sec)
+}
+
+fn parse_hms(raw: &str) -> Option<(u8, u8, u8)> {
+  let mut it = raw.split(':');
+  let h = it.next()?.parse::<u8>().ok()?;
+  let m = it.next()?.parse::<u8>().ok()?;
+  let s = it.next()?.parse::<u8>().ok()?;
+  if it.next().is_some() {
+    return None;
   }
-  Ok(out)
+  Some((h, m, s))
+}
+
+fn parse_month_abbr(raw: &str) -> Option<u8> {
+  match raw.to_ascii_lowercase().as_str() {
+    "jan" => Some(1),
+    "feb" => Some(2),
+    "mar" => Some(3),
+    "apr" => Some(4),
+    "may" => Some(5),
+    "jun" => Some(6),
+    "jul" => Some(7),
+    "aug" => Some(8),
+    "sep" => Some(9),
+    "oct" => Some(10),
+    "nov" => Some(11),
+    "dec" => Some(12),
+    _ => None,
+  }
 }

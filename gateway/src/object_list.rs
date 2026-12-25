@@ -1,12 +1,5 @@
 //! S3 object listing (`ListObjects`, `ListObjectsV2`, `ListObjectVersions`) with `O(K log N)` delimiter skip-scan.
 
-use anydb_obj_s3::{
-  ObjectCurrentRecord, ObjectVersionRecord,
-  key::{
-    ObjKey as S3MetaKey, bucket_object_range, decode_obj_key, object_current_key,
-    object_prefix_bounds,
-  },
-};
 use anydb_spi_kv::{CdcSource, KeyRange, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
@@ -17,10 +10,10 @@ use crate::{
   auth::{CAP_S3_READ, QueryParams, percent_decode},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    ObjectExtraMeta, ObjectVersionMeta, S3Store, bucket_version_range, extra_meta_key,
-    object_version_range, version_meta_key, version_prefix_bounds,
+    ObjectExtraMeta, S3Store, VersionListEntry, decode_extra_meta_key, decode_version_list_key,
+    extra_meta_bucket_range, extra_meta_key, extra_meta_prefix_bounds, version_list_bucket_range,
+    version_list_object_range, version_list_prefix_bounds,
   },
-  object_version::format_version_id,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{ListObjectsXml, ObjectXmlEntry, render_list_objects},
   xml_version::{ListVersionsXml, VersionXmlEntry, render_list_object_versions},
@@ -102,22 +95,22 @@ impl<
 
     if max_keys > 0 {
       let kv = self.plane.store();
-      let (bucket_start, bucket_end) = bucket_object_range(bucket_id);
+      let (bucket_start, bucket_end) = extra_meta_bucket_range(bucket_id);
       let mut lower = match cursor_decoded.as_deref() {
         Some(cur) => {
           if let Some(delim) = delimiter
             && cur.ends_with(delim)
-            && let Some((_, end)) = object_prefix_bounds(bucket_id, cur)
+            && let Some((_, end)) = extra_meta_prefix_bounds(bucket_id, cur)
           {
             end
           } else {
-            let mut next = object_current_key(bucket_id, cur);
+            let mut next = extra_meta_key(bucket_id, cur);
             next.push(0);
             next
           }
         }
-        None if !prefix.is_empty() => object_prefix_bounds(bucket_id, prefix)
-          .map_or_else(|| object_current_key(bucket_id, prefix), |(s, _)| s),
+        None if !prefix.is_empty() => extra_meta_prefix_bounds(bucket_id, prefix)
+          .map_or_else(|| extra_meta_key(bucket_id, prefix), |(s, _)| s),
         None => bucket_start.clone(),
       };
       if lower < bucket_start {
@@ -147,12 +140,11 @@ impl<
         let mut last_raw_key = Vec::new();
         for pair in batch {
           last_raw_key = pair.key.clone();
-          let Ok(S3MetaKey::ObjectCurrent {
-            bucket_id: row_bid,
-            key,
-          }) = decode_obj_key(&pair.key)
-          else {
-            continue;
+          let Some((row_bid, key)) = decode_extra_meta_key(&pair.key) else {
+            return Err(S3Error::new(
+              S3ErrCode::InternalError,
+              "corrupt ObjectExtraMeta key",
+            ));
           };
           if row_bid != bucket_id || !key.starts_with(prefix) {
             break 'outer;
@@ -173,8 +165,8 @@ impl<
                 common_li.push(common.clone());
                 last_cursor = Some(common.clone());
               }
-              let skip =
-                object_prefix_bounds(bucket_id, &common).map_or_else(Vec::new, |(_, end)| end);
+              let skip = extra_meta_prefix_bounds(bucket_id, &common)
+                .map_or_else(Vec::new, |(_, end)| end);
               if skip.is_empty() || skip >= bucket_end {
                 break 'outer;
               }
@@ -184,9 +176,8 @@ impl<
                   .await?;
                 is_truncated = probe.into_iter().any(|p| {
                   matches!(
-                    decode_obj_key(&p.key),
-                    Ok(S3MetaKey::ObjectCurrent { bucket_id: b, key: k })
-                      if b == bucket_id && k.starts_with(prefix)
+                    decode_extra_meta_key(&p.key),
+                    Some((b, k)) if b == bucket_id && k.starts_with(prefix)
                   )
                 });
                 break 'outer;
@@ -200,20 +191,15 @@ impl<
             is_truncated = true;
             break 'outer;
           }
-          let cur: ObjectCurrentRecord = icode::decode(&pair.val)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
-          let etag = match kv.get(&extra_meta_key(bucket_id, &key), None, None).await? {
-            Some(ex_raw) => icode::decode::<ObjectExtraMeta>(&ex_raw)
-              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?
-              .etag_str(),
-            None => format!("{:016x}", cur.etag),
-          };
+          let ex: ObjectExtraMeta = icode::decode(&pair.val)
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
+          let etag = ex.etag_str();
           last_cursor = Some(key.clone());
           item_li.push(ObjectXmlEntry {
             key,
-            updated_ms: cur.updated_ms,
+            updated_ms: ex.updated_ms,
             etag,
-            size_byte: cur.size_byte,
+            size_byte: ex.size_byte,
           });
         }
         if !advanced_by_skip {
@@ -276,20 +262,20 @@ impl<
 
     if max_keys > 0 {
       let kv = self.plane.store();
-      let (bucket_start, bucket_end) = bucket_version_range(bucket_id);
+      let (bucket_start, bucket_end) = version_list_bucket_range(bucket_id);
       let mut lower = match key_marker.filter(|s| !s.is_empty()) {
         Some(km) => {
           if let Some(delim) = delimiter
             && km.ends_with(delim)
-            && let Some((_, end)) = version_prefix_bounds(bucket_id, km)
+            && let Some((_, end)) = version_list_prefix_bounds(bucket_id, km)
           {
             end
           } else {
-            object_version_range(bucket_id, km).0
+            version_list_object_range(bucket_id, km).0
           }
         }
-        None if !prefix.is_empty() => version_prefix_bounds(bucket_id, prefix)
-          .map_or_else(|| object_version_range(bucket_id, prefix).0, |(s, _)| s),
+        None if !prefix.is_empty() => version_list_prefix_bounds(bucket_id, prefix)
+          .map_or_else(|| version_list_object_range(bucket_id, prefix).0, |(s, _)| s),
         None => bucket_start.clone(),
       };
       if lower < bucket_start {
@@ -322,15 +308,11 @@ impl<
         let mut last_raw_key = Vec::new();
         for pair in batch {
           last_raw_key = pair.key.clone();
-          let Ok(S3MetaKey::ObjectVersion {
-            bucket_id: row_bid,
-            key,
-            hlc_physical_ms,
-            seq,
-            ..
-          }) = decode_obj_key(&pair.key)
-          else {
-            continue;
+          let Some((row_bid, key)) = decode_version_list_key(&pair.key) else {
+            return Err(S3Error::new(
+              S3ErrCode::InternalError,
+              "corrupt VersionList key",
+            ));
           };
           if row_bid != bucket_id || !key.starts_with(prefix) {
             break 'outer;
@@ -353,29 +335,14 @@ impl<
             false
           };
 
-          let cand_vid = format_version_id(hlc_physical_ms, seq);
-          let mut vm_opt = None;
-          for vid in [cand_vid.as_str(), "null"] {
-            if let Some(raw_vm) = kv
-              .get(&version_meta_key(bucket_id, &key, vid), None, None)
-              .await?
-              && let Ok(vm) = icode::decode::<ObjectVersionMeta>(&raw_vm)
-              && vm.hlc_ms == hlc_physical_ms
-              && vm.seq == seq
-            {
-              vm_opt = Some(vm);
-              break;
-            }
-          }
-          let Some(vm) = vm_opt else {
-            continue;
-          };
+          let entry: VersionListEntry = icode::decode(&pair.val)
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
 
           if !passed_vim
             && let Some(km) = key_marker
             && key.as_str() == km
           {
-            if version_id_marker == Some(vm.version_id.as_str()) {
+            if version_id_marker == Some(entry.version_id.as_str()) {
               passed_vim = true;
             }
             continue;
@@ -398,8 +365,8 @@ impl<
                 next_key_marker = Some(common.clone());
                 next_vid_marker = None;
               }
-              let skip =
-                version_prefix_bounds(bucket_id, &common).map_or_else(Vec::new, |(_, end)| end);
+              let skip = version_list_prefix_bounds(bucket_id, &common)
+                .map_or_else(Vec::new, |(_, end)| end);
               if skip.is_empty() || skip >= bucket_end {
                 break 'outer;
               }
@@ -409,9 +376,8 @@ impl<
                   .await?;
                 is_truncated = probe.into_iter().any(|p| {
                   matches!(
-                    decode_obj_key(&p.key),
-                    Ok(S3MetaKey::ObjectVersion { bucket_id: b, key: k, .. })
-                      if b == bucket_id && k.starts_with(prefix)
+                    decode_version_list_key(&p.key),
+                    Some((b, k)) if b == bucket_id && k.starts_with(prefix)
                   )
                 });
                 break 'outer;
@@ -426,25 +392,21 @@ impl<
             is_truncated = true;
             break 'outer;
           }
-          let etag = if vm.is_delete_marker {
+          let etag = if entry.is_delete_marker {
             String::new()
-          } else if vm.extra.etag_hi != 0 || vm.extra.etag_lo != 0 {
-            vm.extra.etag_str()
           } else {
-            let ver: ObjectVersionRecord = icode::decode(&pair.val)
-              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
-            format!("{:016x}", ver.etag)
+            entry.etag_str()
           };
           next_key_marker = Some(key.clone());
-          next_vid_marker = Some(vm.version_id.clone());
+          next_vid_marker = Some(entry.version_id.clone());
           item_li.push(VersionXmlEntry {
             key,
-            version_id: vm.version_id,
+            version_id: entry.version_id,
             is_latest,
-            updated_ms: vm.updated_ms,
+            updated_ms: entry.updated_ms,
             etag,
-            size_byte: vm.size_byte,
-            is_delete_marker: vm.is_delete_marker,
+            size_byte: entry.size_byte,
+            is_delete_marker: entry.is_delete_marker,
           });
         }
         if !advanced_by_skip {

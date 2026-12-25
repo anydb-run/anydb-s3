@@ -96,10 +96,15 @@ impl<
           let mut last = Vec::new();
           for pair in batch {
             last = pair.key.clone();
-            if let Ok(S3MetaKey::ObjectCurrent { bucket_id: bid, .. }) = decode_obj_key(&pair.key)
-              && bid == bucket_id
-              && let Ok(cur) = icode::decode::<ObjectCurrentRecord>(&pair.val)
-            {
+            let S3MetaKey::ObjectCurrent { bucket_id: bid, .. } = decode_obj_key(&pair.key)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrent key"))?
+            else {
+              continue;
+            };
+            if bid == bucket_id {
+              let cur: ObjectCurrentRecord = icode::decode(&pair.val).map_err(|_| {
+                S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord")
+              })?;
               bytes = bytes.saturating_add(cur.size_byte);
               objs = objs.saturating_add(1);
             }
@@ -126,9 +131,9 @@ impl<
           let mut last = Vec::new();
           for pair in batch {
             last = pair.key.clone();
-            if let Ok(vm) = icode::decode::<ObjectVersionMeta>(&pair.val)
-              && !vm.is_delete_marker
-            {
+            let vm: ObjectVersionMeta = icode::decode(&pair.val)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
+            if !vm.is_delete_marker {
               bytes = bytes.saturating_add(vm.size_byte);
               objs = objs.saturating_add(1);
             }
