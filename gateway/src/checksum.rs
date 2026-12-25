@@ -5,11 +5,11 @@ use anydb_spi_obj::Checksum;
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response};
 
-pub use crate::xml::parse_http_or_iso_secs;
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   ssec_mp::{SSEC_MP_MAGIC, open_ssec_mp_inline},
 };
+pub use crate::{ssec_mp::SsecChunkCoalescer, xml::parse_http_or_iso_secs};
 
 const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -666,21 +666,28 @@ pub(crate) fn open_sse_c_chunked_slice(
   req: &SsecChunkSliceReq,
   sealed_slice: &[u8],
 ) -> S3Result<Vec<u8>> {
+  if req.plain_len == 0 || req.start > req.end {
+    return Ok(Vec::new());
+  }
   let c = u64::from(req.chunk_plain_len);
+  let cap = usize::try_from(req.end - req.start + 1)
+    .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "SSECCK01 slice too large"))?;
   let mut off = 0usize;
   let mut idx = req.first_chunk;
-  let mut out = Vec::with_capacity((req.end - req.start + 1) as usize);
+  let mut out = Vec::with_capacity(cap);
   let last_chunk = req.end / c;
   while idx <= last_chunk {
     let expect_plain = req.plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
-    let need = SSEC_SEALED_OVERHEAD + expect_plain;
-    if sealed_slice.len() < off + need {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "truncated SSECCK01 chunk slice",
-      ));
-    }
-    let plain_chunk = open_sse_c_chunk(key, base_aad, idx, &sealed_slice[off..off + need])?;
+    let need = SSEC_SEALED_OVERHEAD
+      .checked_add(expect_plain)
+      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECCK01 chunk size overflow"))?;
+    let end_off = off
+      .checked_add(need)
+      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECCK01 slice offset overflow"))?;
+    let sealed_chunk = sealed_slice
+      .get(off..end_off)
+      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "truncated SSECCK01 chunk slice"))?;
+    let plain_chunk = open_sse_c_chunk(key, base_aad, idx, sealed_chunk)?;
     let chunk_base = idx.saturating_mul(c);
     let lo = req.start.saturating_sub(chunk_base) as usize;
     let hi = (req.end + 1)
@@ -689,10 +696,86 @@ pub(crate) fn open_sse_c_chunked_slice(
     if lo < hi {
       out.extend_from_slice(&plain_chunk[lo..hi]);
     }
-    off += need;
+    off = end_off;
     idx += 1;
   }
   Ok(out)
+}
+
+fn open_sse_c_stored_inner(
+  key: &[u8; 32],
+  bucket_id: u64,
+  obj_key: &str,
+  multipart_parts: u32,
+  expected_plain_len: Option<u64>,
+  raw: &[u8],
+) -> S3Result<Vec<u8>> {
+  let plain = if raw.starts_with(SSEC_CHUNK_MAGIC) {
+    let (chunk_plain_len, plain_len) = decode_ssec_chunk_header(raw)?;
+    if let Some(exp) = expected_plain_len
+      && plain_len != exp
+    {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "inline SSECCK01 header plain_len mismatch against ObjectCurrentRecord.size_byte",
+      ));
+    }
+    let expected_stored = ssec_chunked_total_len(plain_len, chunk_plain_len as usize);
+    if raw.len() as u64 != expected_stored {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "SSECCK01 stored payload length mismatch against header plain_len",
+      ));
+    }
+    if plain_len == 0 {
+      Vec::new()
+    } else {
+      let aad = ssec_object_aad(bucket_id, obj_key);
+      open_sse_c_chunked_slice(
+        key,
+        &aad,
+        &SsecChunkSliceReq {
+          chunk_plain_len,
+          plain_len,
+          first_chunk: 0,
+          start: 0,
+          end: plain_len - 1,
+        },
+        &raw[SSEC_CHUNK_HDR_LEN..],
+      )?
+    }
+  } else if multipart_parts > 0 && raw.starts_with(SSEC_MP_MAGIC) {
+    open_ssec_mp_inline(key, bucket_id, raw)?
+  } else {
+    open_sse_c(key, &ssec_object_aad(bucket_id, obj_key), raw)?
+  };
+  if let Some(exp) = expected_plain_len
+    && plain.len() as u64 != exp
+  {
+    return Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "SSE-C plaintext length mismatch against ObjectCurrentRecord.size_byte",
+    ));
+  }
+  Ok(plain)
+}
+
+pub(crate) fn open_sse_c_stored_checked(
+  key: &[u8; 32],
+  bucket_id: u64,
+  obj_key: &str,
+  multipart_parts: u32,
+  expected_plain_len: u64,
+  raw: &[u8],
+) -> S3Result<Vec<u8>> {
+  open_sse_c_stored_inner(
+    key,
+    bucket_id,
+    obj_key,
+    multipart_parts,
+    Some(expected_plain_len),
+    raw,
+  )
 }
 
 /// Decrypts either a chunked `SSECCK01` blob, a packed `SSECMP01` container, or a legacy SSE-C blob.
@@ -703,27 +786,5 @@ pub fn open_sse_c_stored(
   multipart_parts: u32,
   raw: &[u8],
 ) -> S3Result<Vec<u8>> {
-  if raw.starts_with(SSEC_CHUNK_MAGIC) {
-    let (chunk_plain_len, plain_len) = decode_ssec_chunk_header(raw)?;
-    if plain_len == 0 {
-      return Ok(Vec::new());
-    }
-    let aad = ssec_object_aad(bucket_id, obj_key);
-    return open_sse_c_chunked_slice(
-      key,
-      &aad,
-      &SsecChunkSliceReq {
-        chunk_plain_len,
-        plain_len,
-        first_chunk: 0,
-        start: 0,
-        end: plain_len - 1,
-      },
-      &raw[SSEC_CHUNK_HDR_LEN..],
-    );
-  }
-  if multipart_parts > 0 && raw.starts_with(SSEC_MP_MAGIC) {
-    return open_ssec_mp_inline(key, bucket_id, raw);
-  }
-  open_sse_c(key, &ssec_object_aad(bucket_id, obj_key), raw)
+  open_sse_c_stored_inner(key, bucket_id, obj_key, multipart_parts, None, raw)
 }

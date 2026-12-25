@@ -17,7 +17,7 @@ use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
   checksum::base64_encode,
   meta::{ObjectExtraMeta, extra_meta_key, mp_part_range, mp_upload_key},
-  xml::{utc_components_from_secs, xml_tag},
+  xml::utc_components_from_secs,
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{
@@ -26,7 +26,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{EngineId, EngineMask, Epoch};
 use anydb_tenant::TenantPlane;
-use common::{send_raw_http, send_signed, setup_tenant_owner};
+use common::{hex_lower, send_raw_http, send_signed, setup_tenant_owner, xml_tag};
 use hio::spawn_local;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -124,15 +124,6 @@ fn raw_sign_custom_headers(req: &CustomSignReq<'_>) -> String {
     canon_headers,
     amz_date,
   } = *req;
-  let hex_lower = |bytes: &[u8]| -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-      s.push(HEX[(b >> 4) as usize] as char);
-      s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
-  };
   let hmac_bytes = |key: &[u8], msg: &[u8]| -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac");
     mac.update(msg);

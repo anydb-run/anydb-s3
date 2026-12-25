@@ -10,12 +10,12 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
-  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, sign_sigv4_headers, sigv4::hex_lower,
+  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, sign_sigv4_headers,
 };
 use anydb_spi_type::EngineMask;
 use anydb_tenant::TenantPlane;
 use common::{
-  read_http_resp, send_raw_http as send_raw, send_signed, setup_tenant_owner, write_all,
+  hex_lower, read_http_resp, send_raw_http as send_raw, send_signed, setup_tenant_owner, write_all,
 };
 use hio::{current_net_core, spawn_local, tcp::TcpStream, time::sleep};
 use hio_trait::AsyncReadRent;

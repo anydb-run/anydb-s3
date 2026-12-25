@@ -17,7 +17,6 @@ use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, S3Store, bind_s3_gateway,
   checksum::base64_encode,
   meta::{ObjectExtraMeta, extra_meta_key, mp_part_range},
-  xml::xml_tag,
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{
@@ -26,7 +25,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
-use common::{send_signed, setup_tenant_owner};
+use common::{send_signed, setup_tenant_owner, xml_tag};
 use hio::{spawn_local, time::sleep};
 
 #[derive(Clone)]

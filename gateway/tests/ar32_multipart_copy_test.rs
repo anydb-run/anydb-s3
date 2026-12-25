@@ -11,16 +11,14 @@ use anydb_base::crypto::{md5, sha256};
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_s3_gateway::{
-  S3GatewayCfg, bind_s3_gateway, checksum::base64_encode, sigv4::hex_lower, xml::xml_tag,
-};
+use anydb_s3_gateway::{S3GatewayCfg, bind_s3_gateway, checksum::base64_encode};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
   RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{EngineMask, Epoch};
 use anydb_tenant::TenantPlane;
-use common::{send_signed, setup_tenant_owner};
+use common::{hex_lower, send_signed, setup_tenant_owner, xml_tag};
 use hio::spawn_local;
 
 #[derive(Clone)]

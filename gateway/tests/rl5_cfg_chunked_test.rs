@@ -19,13 +19,12 @@ use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, bind_s3_gateway,
   checksum::{S3ChecksumAlg, base64_encode},
   meta::{bucket_cfg_key, push_unique_fence},
-  sigv4::hex_lower,
   xml::utc_components_from_secs,
 };
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_spi_type::{EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
-use common::{send_raw_http, send_signed, setup_tenant_owner};
+use common::{hex_lower, send_raw_http, send_signed, setup_tenant_owner};
 use hio::{spawn_local, time::sleep};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};

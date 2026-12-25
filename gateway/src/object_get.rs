@@ -20,16 +20,15 @@ use hio::{
 use crate::{
   auth::{CAP_S3_READ, QueryParams, now_ms},
   checksum::{
-    SsecChunkSliceReq, open_sse_c, open_sse_c_chunked_slice, open_sse_c_stored, parse_byte_range,
-    parse_sse_c_headers, ssec_chunk_range_span, ssec_object_aad, ssec_part_aad,
-    verify_ssec_object_headers,
+    open_sse_c, open_sse_c_stored_checked, parse_byte_range, parse_sse_c_headers, ssec_object_aad,
+    ssec_part_aad, verify_ssec_object_headers,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ObjectExtraMeta, S3Store},
   object::{apply_object_headers, check_read_preconditions, validate_object_key},
   ssec_mp::{
-    SsecChunkSpanReq, SsecMpPartSpan, SsecObjLayout, read_range_checked_with, read_ssec_chunk_span,
-    stream_ssec_chunk_span,
+    SsecChunkSpanReq, SsecMpPartSpan, SsecObjLayout, read_range_checked_with, read_range_vec,
+    read_ssec_chunk_span, stream_ssec_chunk_span,
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -73,17 +72,11 @@ impl<
 
   async fn read_legacy_ssec_mp_part_slice(obj: &O, req: &SsecMpRangeReq<'_>) -> S3Result<Vec<u8>> {
     let span = req.span;
-    let len = u32::try_from(span.stored_len).map_err(|_| {
-      S3Error::new(
-        S3ErrCode::InvalidRange,
-        "legacy SSE-C part exceeds u32 range_read limit",
-      )
-    })?;
-    let sealed = read_range_checked_with(
+    let sealed = read_range_vec(
       obj,
       req.obj_key,
       span.data_off,
-      len,
+      span.stored_len,
       "short read for legacy SSE-C part",
     )
     .await?;
@@ -341,7 +334,14 @@ impl<
     if let Some(ssec) = &req_ssec {
       let mut resp = if cur.placement == Placement::Inline {
         let mp_parts = ex.as_ref().map_or(0, |e| e.multipart_parts);
-        let plain = open_sse_c_stored(&ssec.key, res.resource_id, key, mp_parts, &cur.inline_data)?;
+        let plain = open_sse_c_stored_checked(
+          &ssec.key,
+          res.resource_id,
+          key,
+          mp_parts,
+          cur.size_byte,
+          &cur.inline_data,
+        )?;
         let payload = match range_bounds {
           Some((start, end)) => plain
             .get(start as usize..=end as usize)
@@ -371,23 +371,22 @@ impl<
             if plain_len == 0 {
               Response::from_vec(status, Vec::new())
             } else if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
-              let (first_chunk, _last_chunk, sealed_off, sealed_len) =
-                ssec_chunk_range_span(plain_len, chunk_plain_len, start, end);
-              let need = u32::try_from(sealed_len)
-                .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "SSE-C range too large"))?;
-              let sealed_slice = self.read_range_checked(&obj_key, sealed_off, need).await?;
-              let payload = open_sse_c_chunked_slice(
-                &ssec.key,
-                &base_aad,
-                &SsecChunkSliceReq {
+              let mut payload = Vec::new();
+              read_ssec_chunk_span(
+                &self.obj,
+                &SsecChunkSpanReq {
+                  obj_key: &obj_key,
+                  ssec_key: &ssec.key,
+                  aad: &base_aad,
+                  data_off: 0,
                   chunk_plain_len,
                   plain_len,
-                  first_chunk,
-                  start,
-                  end,
+                  p_start: start,
+                  p_end: end,
                 },
-                &sealed_slice,
-              )?;
+                &mut payload,
+              )
+              .await?;
               Response::from_vec(status, payload)
             } else {
               let (tx, stream_body) = StreamBody::channel(8);
@@ -436,11 +435,12 @@ impl<
           }
           SsecObjLayout::Legacy { .. } => {
             let sealed = self.obj.get(&obj_key).await?.data;
-            let plain = open_sse_c_stored(
+            let plain = open_sse_c_stored_checked(
               &ssec.key,
               res.resource_id,
               key,
               extra.multipart_parts,
+              cur.size_byte,
               &sealed,
             )?;
             let payload = match range_bounds {

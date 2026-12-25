@@ -13,7 +13,7 @@ use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{ListPageReq, ObjStore};
 use anydb_spi_type::{EngineId, EngineMask};
 use anydb_tenant::TenantPlane;
-use common::{SignedHttpReq, send_req, send_signed, setup_tenant_owner};
+use common::{SignedHttpReq, send_req, send_signed, setup_tenant_owner, xml_tag};
 use hio::spawn_local;
 
 struct TenantSetup {
@@ -347,9 +347,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
   )
   .await;
   assert_eq!(init_mp.status, 200);
-  let uid_s = init_mp.body_str().find("<UploadId>").unwrap() + "<UploadId>".len();
-  let uid_e = init_mp.body_str()[uid_s..].find("</UploadId>").unwrap() + uid_s;
-  let abort_uid = init_mp.body_str()[uid_s..uid_e].to_owned();
+  let abort_uid = xml_tag(init_mp.body_str(), "UploadId").expect("uid");
 
   let part_20k = vec![0x77u8; 20 * 1024];
   let up1 = send_signed(

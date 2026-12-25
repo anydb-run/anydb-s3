@@ -8,7 +8,10 @@
 
 mod common;
 
-use core::{cell::Cell, future::Future};
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+};
 use std::rc::Rc;
 
 use anydb_base::crypto::md5;
@@ -16,19 +19,21 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
-  S3GatewayCfg, bind_s3_gateway,
-  checksum::{base64_encode, seal_sse_c, ssec_part_aad},
+  BoundS3Server, S3GatewayCfg, bind_s3_gateway,
+  checksum::{
+    SsecChunkCoalescer, base64_encode, open_sse_c_stored, seal_sse_c, ssec_object_aad,
+    ssec_part_aad,
+  },
   meta::{DEFAULT_BUCKET_NS, MultipartPartRecord, mp_part_range, push_unique_fence},
-  xml::xml_tag,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamGetReq, StreamPutInit,
+  DEFAULT_CHUNK_BYTE, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
-use anydb_spi_type::{EngineId, EngineMask, Epoch};
+use anydb_spi_type::{EngineId, EngineMask, Epoch, TenantId};
 use anydb_tenant::TenantPlane;
-use common::{send_signed, setup_tenant_owner};
+use common::{send_signed, setup_tenant_owner, xml_tag};
 use hio::spawn_local;
 use icode::{decode as icode_decode, encode as icode_encode};
 
@@ -38,6 +43,7 @@ struct IntegrityFaultObjStore {
   short_peek_4_bytes: Rc<Cell<bool>>,
   short_read_by_one: Rc<Cell<bool>>,
   tamper_ssec_plain_len: Rc<Cell<Option<u64>>>,
+  put_stream_chunk_lens: Rc<RefCell<Vec<usize>>>,
 }
 
 impl IntegrityFaultObjStore {
@@ -47,6 +53,7 @@ impl IntegrityFaultObjStore {
       short_peek_4_bytes: Rc::new(Cell::new(false)),
       short_read_by_one: Rc::new(Cell::new(false)),
       tamper_ssec_plain_len: Rc::new(Cell::new(None)),
+      put_stream_chunk_lens: Rc::new(RefCell::new(Vec::new())),
     }
   }
 }
@@ -102,12 +109,27 @@ impl ObjStore for IntegrityFaultObjStore {
 }
 
 impl ObjStreamStore for IntegrityFaultObjStore {
-  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, mut next_chunk: F) -> ObjResult<ObjMeta>
   where
     F: FnMut() -> Fut,
     Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
   {
-    self.inner.put_stream(init, next_chunk).await
+    self.put_stream_chunk_lens.borrow_mut().clear();
+    let lens = self.put_stream_chunk_lens.clone();
+    self
+      .inner
+      .put_stream(init, move || {
+        let fut = next_chunk();
+        let lens_inner = lens.clone();
+        async move {
+          let chunk = fut.await?;
+          if let Some(buf) = &chunk {
+            lens_inner.borrow_mut().push(buf.len());
+          }
+          Ok(chunk)
+        }
+      })
+      .await
   }
 
   async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
@@ -119,14 +141,55 @@ impl ObjStreamStore for IntegrityFaultObjStore {
   }
 }
 
-#[hio::test]
-async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected() {
+fn ssec_dst_hdrs<'a>(key_b64: &'a str, md5_b64: &'a str) -> [(&'static str, &'a str); 3] {
+  [
+    ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+    ("x-amz-server-side-encryption-customer-key", key_b64),
+    ("x-amz-server-side-encryption-customer-key-md5", md5_b64),
+  ]
+}
+
+fn ssec_copy_src_hdrs<'a>(
+  src: &'a str,
+  key_b64: &'a str,
+  md5_b64: &'a str,
+) -> [(&'static str, &'a str); 4] {
+  [
+    ("x-amz-copy-source", src),
+    (
+      "x-amz-copy-source-server-side-encryption-customer-algorithm",
+      "AES256",
+    ),
+    (
+      "x-amz-copy-source-server-side-encryption-customer-key",
+      key_b64,
+    ),
+    (
+      "x-amz-copy-source-server-side-encryption-customer-key-md5",
+      md5_b64,
+    ),
+  ]
+}
+
+async fn setup_fault_gateway(
+  name: &str,
+  slug: &str,
+  secret: &[u8],
+) -> (
+  MemKvStore,
+  IntegrityFaultObjStore,
+  TenantPlane<MemKvStore>,
+  TenantId,
+  BoundS3Server<MemKvStore, IntegrityFaultObjStore>,
+  String,
+  Vec<u8>,
+  Shutdown,
+) {
   let kv = MemKvStore::new();
   let obj = IntegrityFaultObjStore::new();
   let plane = TenantPlane::new(kv.clone()).expect("plane");
   plane.bootstrap_root(EngineMask::ALL).await.expect("root");
-  let (tid, _owner, ak, sk) =
-    setup_tenant_owner(&plane, "ar42-02", "ar4202", b"ar42-02-secret").await;
+  let (tid, _owner, ak, sk) = setup_tenant_owner(&plane, name, slug, secret).await;
   let stop = Shutdown::new();
   let bound = bind_s3_gateway(
     "127.0.0.1:0".parse().expect("addr"),
@@ -140,6 +203,13 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
     stop.clone(),
   )
   .expect("bind");
+  (kv, obj, plane, tid, bound, ak, sk, stop)
+}
+
+#[hio::test]
+async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected() {
+  let (kv, obj, plane, tid, bound, ak, sk, stop) =
+    setup_fault_gateway("ar42-02", "ar4202", b"ar42-02-secret").await;
   let addr = bound.local_addr().expect("local_addr");
   let srv = spawn_local(async move {
     let _ = bound.serve().await;
@@ -158,17 +228,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   let ssec_key = [0x37_u8; 32];
   let ssec_b64 = base64_encode(&ssec_key);
   let ssec_md5 = base64_encode(&md5(&ssec_key));
-  let ssec_hdrs = [
-    ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
-    (
-      "x-amz-server-side-encryption-customer-key",
-      ssec_b64.as_str(),
-    ),
-    (
-      "x-amz-server-side-encryption-customer-key-md5",
-      ssec_md5.as_str(),
-    ),
-  ];
+  let ssec_hdrs = ssec_dst_hdrs(&ssec_b64, &ssec_md5);
 
   let init_ssec = send_signed(
     addr,
@@ -270,6 +330,40 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   )
   .await;
   assert_eq!(get_uncommitted.status, 404);
+
+  // AR52_03: tampered SSECCK01 part header `plain_len != size_byte` fails with 500 without commit.
+  obj.tamper_ssec_plain_len.set(Some(64 * 1024));
+  let bad_part_hdr_resp = send_signed(
+    addr,
+    &host,
+    "POST",
+    &format!("/ar42-bkt/ssec-mp.bin?uploadId={uid_ssec}"),
+    creds,
+    &[],
+    comp_ssec_xml.as_bytes(),
+  )
+  .await;
+  obj.tamper_ssec_plain_len.set(None);
+  assert_eq!(bad_part_hdr_resp.status, 500);
+  assert!(
+    bad_part_hdr_resp
+      .body_str()
+      .contains("<Code>InternalError</Code>")
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      "/ar42-bkt/ssec-mp.bin",
+      creds,
+      &ssec_hdrs,
+      b"",
+    )
+    .await
+    .status,
+    404
+  );
 
   let comp_ssec_ok = send_signed(
     addr,
@@ -387,21 +481,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   .await;
   assert_eq!(init_dst.status, 200);
   let uid_dst = xml_tag(init_dst.body_str(), "UploadId").expect("uid");
-  let copy_src_hdrs = [
-    (
-      "x-amz-copy-source-server-side-encryption-customer-algorithm",
-      "AES256",
-    ),
-    (
-      "x-amz-copy-source-server-side-encryption-customer-key",
-      ssec_b64.as_str(),
-    ),
-    (
-      "x-amz-copy-source-server-side-encryption-customer-key-md5",
-      ssec_md5.as_str(),
-    ),
-    ("x-amz-copy-source", "/ar42-bkt/tampered.bin"),
-  ];
+  let copy_src_hdrs = ssec_copy_src_hdrs("/ar42-bkt/tampered.bin", &ssec_b64, &ssec_md5);
 
   obj.tamper_ssec_plain_len.set(Some(64 * 1024));
   let get_tampered = send_signed(
@@ -439,25 +519,8 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
 
 #[hio::test]
 async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
-  let kv = MemKvStore::new();
-  let obj = IntegrityFaultObjStore::new();
-  let plane = TenantPlane::new(kv.clone()).expect("plane");
-  plane.bootstrap_root(EngineMask::ALL).await.expect("root");
-  let (_tid, _owner, ak, sk) =
-    setup_tenant_owner(&plane, "ar42-03", "ar4203", b"ar42-03-secret").await;
-  let stop = Shutdown::new();
-  let bound = bind_s3_gateway(
-    "127.0.0.1:0".parse().expect("addr"),
-    kv,
-    obj,
-    S3GatewayCfg {
-      max_skew_secs: None,
-      cleanup_sweep_interval: None,
-      ..S3GatewayCfg::default()
-    },
-    stop.clone(),
-  )
-  .expect("bind");
+  let (_kv, _obj, _plane, _tid, bound, ak, sk, stop) =
+    setup_fault_gateway("ar42-03", "ar4203", b"ar42-03-secret").await;
   let addr = bound.local_addr().expect("local_addr");
   let srv = spawn_local(async move {
     let _ = bound.serve().await;
@@ -490,14 +553,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
   let k1 = [0x11_u8; 32];
   let k1_b64 = base64_encode(&k1);
   let k1_md5 = base64_encode(&md5(&k1));
-  let ssec_dst = [
-    ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
-    ("x-amz-server-side-encryption-customer-key", k1_b64.as_str()),
-    (
-      "x-amz-server-side-encryption-customer-key-md5",
-      k1_md5.as_str(),
-    ),
-  ];
+  let ssec_dst = ssec_dst_hdrs(&k1_b64, &k1_md5);
   assert_eq!(
     send_signed(
       addr,
@@ -524,21 +580,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
     "PUT",
     "/ar42-hdr/plain-dst.txt",
     creds,
-    &[
-      ("x-amz-copy-source", "/ar42-hdr/plain.txt"),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-algorithm",
-        "AES256",
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key",
-        k1_b64.as_str(),
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key-md5",
-        k1_md5.as_str(),
-      ),
-    ],
+    &ssec_copy_src_hdrs("/ar42-hdr/plain.txt", &k1_b64, &k1_md5),
     b"",
   )
   .await;
@@ -568,21 +610,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
     "PUT",
     &format!("/ar42-hdr/mp-dst.txt?partNumber=1&uploadId={uid}"),
     creds,
-    &[
-      ("x-amz-copy-source", "/ar42-hdr/plain.txt"),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-algorithm",
-        "AES256",
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key",
-        k1_b64.as_str(),
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key-md5",
-        k1_md5.as_str(),
-      ),
-    ],
+    &ssec_copy_src_hdrs("/ar42-hdr/plain.txt", &k1_b64, &k1_md5),
     b"",
   )
   .await;
@@ -600,21 +628,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
     "PUT",
     &format!("/ar42-hdr/mp-dst.txt?partNumber=1&uploadId={uid}"),
     creds,
-    &[
-      ("x-amz-copy-source", "/ar42-hdr/enc.txt"),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-algorithm",
-        "AES256",
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key",
-        wrong_b64.as_str(),
-      ),
-      (
-        "x-amz-copy-source-server-side-encryption-customer-key-md5",
-        wrong_md5.as_str(),
-      ),
-    ],
+    &ssec_copy_src_hdrs("/ar42-hdr/enc.txt", &wrong_b64, &wrong_md5),
     b"",
   )
   .await;
@@ -624,6 +638,154 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
       .body_str()
       .contains("<Code>AccessDenied</Code>")
   );
+
+  stop.trigger();
+  let _ = srv.await;
+}
+
+#[hio::test]
+async fn ar52_02_coalescer_bounded_4mib_and_store_sse_c_stream_coalesced() {
+  // 1. Feed a single 4 MiB slice into `SsecChunkCoalescer` and verify bounded peak buffers.
+  let plain_4m: Vec<u8> = (0..(4 * 1024 * 1024_usize))
+    .map(|i| ((i * 17 + 9) & 0xff) as u8)
+    .collect();
+  let key = [0x5a_u8; 32];
+  let aad = ssec_object_aad(42, "bounded.bin");
+  let cap_limit = DEFAULT_CHUNK_BYTE + 64 * 1024 + 64;
+  let mut coalescer = SsecChunkCoalescer::new(Some((key, aad)), plain_4m.len() as u64);
+  let mut sealed_all = Vec::new();
+  let mut off = 0usize;
+  while off < plain_4m.len() {
+    let n = coalescer
+      .push_plain_step(&plain_4m[off..])
+      .expect("push_plain_step");
+    assert!(n > 0);
+    off += n;
+    assert!(coalescer.out_buf_len() <= cap_limit);
+    assert!(coalescer.out_buf_cap() <= cap_limit);
+    assert!(coalescer.plain_buf_len() <= 64 * 1024);
+    while let Some(chunk) = coalescer.pop_ready_chunk() {
+      assert!(chunk.len() <= DEFAULT_CHUNK_BYTE);
+      assert!(coalescer.out_buf_len() <= cap_limit);
+      assert!(coalescer.out_buf_cap() <= cap_limit);
+      sealed_all.extend_from_slice(&chunk);
+    }
+  }
+  coalescer.finish().expect("finish");
+  while let Some(chunk) = coalescer.pop_ready_chunk() {
+    sealed_all.extend_from_slice(&chunk);
+  }
+  let (_crc, p_tot, s_tot) = coalescer.into_stats();
+  assert_eq!(p_tot, plain_4m.len() as u64);
+  assert_eq!(s_tot, sealed_all.len() as u64);
+  assert_eq!(
+    open_sse_c_stored(&key, 42, "bounded.bin", 0, &sealed_all).expect("decrypt"),
+    plain_4m
+  );
+
+  // 2. UploadPartCopy > MAX_SMALL_OBJ_BYTE (5 MiB) triggers `store_sse_c_stream` coalescing.
+  let (_kv, obj, _plane, _tid, bound, ak, sk, stop) =
+    setup_fault_gateway("ar52-02", "ar5202", b"ar52-02-secret").await;
+  let addr = bound.local_addr().expect("local_addr");
+  let srv = spawn_local(async move {
+    let _ = bound.serve().await;
+  });
+  let host = format!("127.0.0.1:{}", addr.port());
+  let creds = (ak.as_str(), sk.as_slice());
+
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/ar52-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+  let src_5m: Vec<u8> = (0..(5 * 1024 * 1024_usize))
+    .map(|i| ((i * 31 + 3) & 0xff) as u8)
+    .collect();
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/ar52-bkt/src-5m.bin",
+      creds,
+      &[],
+      &src_5m
+    )
+    .await
+    .status,
+    200
+  );
+
+  let ssec_b64 = base64_encode(&key);
+  let ssec_md5 = base64_encode(&md5(&key));
+  let ssec_hdrs = ssec_dst_hdrs(&ssec_b64, &ssec_md5);
+  let init = send_signed(
+    addr,
+    &host,
+    "POST",
+    "/ar52-bkt/dst-5m.bin?uploads",
+    creds,
+    &ssec_hdrs,
+    b"",
+  )
+  .await;
+  assert_eq!(init.status, 200);
+  let uid = xml_tag(init.body_str(), "UploadId").expect("uid");
+  let copy_hdrs = [
+    ("x-amz-copy-source", "/ar52-bkt/src-5m.bin"),
+    ssec_hdrs[0],
+    ssec_hdrs[1],
+    ssec_hdrs[2],
+  ];
+  let copy_resp = send_signed(
+    addr,
+    &host,
+    "PUT",
+    &format!("/ar52-bkt/dst-5m.bin?partNumber=1&uploadId={uid}"),
+    creds,
+    &copy_hdrs,
+    b"",
+  )
+  .await;
+  assert_eq!(copy_resp.status, 200);
+  let chunk_lens = obj.put_stream_chunk_lens.borrow().clone();
+  assert!(
+    chunk_lens.len() <= 22,
+    "expected 256 KiB coalesced put_stream chunks <= 22, got {:?}",
+    chunk_lens
+  );
+  assert_eq!(chunk_lens[0], DEFAULT_CHUNK_BYTE);
+  let etag = xml_tag(copy_resp.body_str(), "ETag").expect("etag");
+  let comp_xml = format!(
+    "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "POST",
+      &format!("/ar52-bkt/dst-5m.bin?uploadId={uid}"),
+      creds,
+      &[],
+      comp_xml.as_bytes(),
+    )
+    .await
+    .status,
+    200
+  );
+  let got = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/ar52-bkt/dst-5m.bin",
+    creds,
+    &ssec_hdrs,
+    b"",
+  )
+  .await;
+  assert_eq!(got.status, 200);
+  assert_eq!(got.body, src_5m);
 
   stop.trigger();
   let _ = srv.await;

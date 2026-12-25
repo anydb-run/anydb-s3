@@ -10,7 +10,7 @@ use anydb_spi_kv::{CdcSource, KeyRange, KvPair, KvStore, KvTxn};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, ObjStreamStore};
 
 use crate::{
-  error::{S3ErrCode, S3Error, S3Result},
+  error::{S3Error, S3Result},
   meta::{
     MultipartPartRecord, MultipartUploadRecord, S3Store, bucket_cfg_range,
     cleanup_bucket_all_range, cleanup_bucket_key, cleanup_upload_all_range,
@@ -75,6 +75,7 @@ impl<
     (mut start, end): (Vec<u8>, Vec<u8>),
     should_stop: &SFn,
     rem_pages: &Cell<Option<usize>>,
+    cursor_idx: Option<usize>,
     mut on_pair: F,
   ) -> S3Result<(Option<Vec<u8>>, bool)>
   where
@@ -83,13 +84,21 @@ impl<
     SFn: Fn() -> bool,
   {
     let kv = self.plane.store();
+    let set_cur = |next: Option<Vec<u8>>| {
+      if let Some(idx) = cursor_idx {
+        self.save_cursor(idx, next);
+      }
+    };
     while start < end {
       if should_stop() {
+        set_cur(Some(start.clone()));
         return Ok((Some(start), true));
       }
       if !has_page_budget(rem_pages) {
+        set_cur(Some(start.clone()));
         return Ok((Some(start), false));
       }
+      set_cur(Some(start.clone()));
       let pairs = kv
         .scan(
           &KeyRange::forward(start, end.clone(), DELETE_BATCH_LIMIT),
@@ -105,14 +114,17 @@ impl<
       let mut last_key = Vec::new();
       for pair in pairs {
         if should_stop() {
+          set_cur(Some(pair.key.clone()));
           return Ok((Some(pair.key), true));
         }
         if !has_page_budget(rem_pages) {
+          set_cur(Some(pair.key.clone()));
           return Ok((Some(pair.key), false));
         }
         last_key = pair.key.clone();
         if !on_pair(pair).await? {
-          return Ok((Some(last_key), true));
+          set_cur(Some(last_key.clone()));
+          return Ok((Some(last_key), should_stop()));
         }
       }
       if batch_len < DELETE_BATCH_LIMIT {
@@ -121,6 +133,7 @@ impl<
       last_key.push(0);
       start = last_key;
     }
+    set_cur(None);
     Ok((None, false))
   }
 
@@ -130,9 +143,10 @@ impl<
     bid: u64,
     uid: &str,
     should_stop: &SFn,
+    rem_pages: &Cell<Option<usize>>,
   ) -> S3Result<bool> {
     if !self
-      .drain_multipart_parts_in_batches_with_stop(bid, uid, should_stop)
+      .drain_multipart_parts_in_batches_with_stop(bid, uid, should_stop, rem_pages)
       .await?
     {
       return Ok(false);
@@ -179,7 +193,12 @@ impl<
           continue;
         };
         if !self
-          .drain_multipart_parts_in_batches_with_stop(bucket_id, &up.upload_id, should_stop)
+          .drain_multipart_parts_in_batches_with_stop(
+            bucket_id,
+            &up.upload_id,
+            should_stop,
+            rem_pages,
+          )
           .await?
         {
           return Ok(false);
@@ -209,6 +228,7 @@ impl<
         cleanup_upload_bucket_range(bucket_id),
         should_stop,
         rem_pages,
+        None,
         |pair| async move {
           let Some((_, uid)) = decode_cleanup_upload_key(&pair.key) else {
             log::warn!(
@@ -220,7 +240,7 @@ impl<
             return Ok(true);
           };
           self
-            .finish_upload_cleanup(&pair.key, bucket_id, &uid, should_stop)
+            .finish_upload_cleanup(&pair.key, bucket_id, &uid, should_stop, rem_pages)
             .await
         },
       )
@@ -283,35 +303,40 @@ impl<
     } else {
       up_start
     };
-    let (up_resume, _) = self
-      .paginate_cleanup_pages((eff_up_start, up_end), should_stop, &up_rem, |pair| {
-        let swept = &swept;
-        let record_err = &record_err;
-        let discard_corrupt = &discard_corrupt;
-        async move {
-          match decode_cleanup_upload_key(&pair.key) {
-            Some((bid, uid)) => {
-              match self
-                .finish_upload_cleanup(&pair.key, bid, &uid, should_stop)
-                .await
-              {
-                Ok(false) => return Ok(false),
-                Ok(true) => swept.set(swept.get() + 1),
-                Err(err) => record_err(
-                  format_args!("sweep upload cleanup failed for bucket={bid} upload={uid}"),
-                  err,
-                ),
+    let up_cursor = bucket_id.is_none().then_some(0);
+    let _ = self
+      .paginate_cleanup_pages(
+        (eff_up_start, up_end),
+        should_stop,
+        &up_rem,
+        up_cursor,
+        |pair| {
+          let swept = &swept;
+          let record_err = &record_err;
+          let discard_corrupt = &discard_corrupt;
+          let up_rem = &up_rem;
+          async move {
+            match decode_cleanup_upload_key(&pair.key) {
+              Some((bid, uid)) => {
+                match self
+                  .finish_upload_cleanup(&pair.key, bid, &uid, should_stop, up_rem)
+                  .await
+                {
+                  Ok(false) => return Ok(false),
+                  Ok(true) => swept.set(swept.get() + 1),
+                  Err(err) => record_err(
+                    format_args!("sweep upload cleanup failed for bucket={bid} upload={uid}"),
+                    err,
+                  ),
+                }
               }
+              None => discard_corrupt("upload", pair.key).await,
             }
-            None => discard_corrupt("upload", pair.key).await,
+            Ok(true)
           }
-          Ok(true)
-        }
-      })
+        },
+      )
       .await?;
-    if bucket_id.is_none() {
-      self.save_cursor(0, up_resume);
-    }
 
     if !should_stop() {
       let bkt_rem = Cell::new(Some(SWEEP_MAX_PAGES_PER_ROUND));
@@ -338,32 +363,37 @@ impl<
         None => {
           let (bkt_start, bkt_end) = cleanup_bucket_all_range();
           let eff_bkt_start = self.cursor_start(1, bkt_start, &bkt_end);
-          let (bkt_resume, _) = self
-            .paginate_cleanup_pages((eff_bkt_start, bkt_end), should_stop, &bkt_rem, |pair| {
-              let swept = &swept;
-              let record_err = &record_err;
-              let discard_corrupt = &discard_corrupt;
-              let bkt_rem = &bkt_rem;
-              async move {
-                match decode_cleanup_bucket_key(&pair.key) {
-                  Some(bid) => match self
-                    .cleanup_retired_bucket_with_stop(bid, should_stop, bkt_rem)
-                    .await
-                  {
-                    Ok(true) => swept.set(swept.get() + 1),
-                    Ok(false) => return Ok(!should_stop()),
-                    Err(err) => record_err(
-                      format_args!("sweep retired bucket cleanup failed for bucket={bid}"),
-                      err,
-                    ),
-                  },
-                  None => discard_corrupt("bucket", pair.key).await,
+          let _ = self
+            .paginate_cleanup_pages(
+              (eff_bkt_start, bkt_end),
+              should_stop,
+              &bkt_rem,
+              Some(1),
+              |pair| {
+                let swept = &swept;
+                let record_err = &record_err;
+                let discard_corrupt = &discard_corrupt;
+                let bkt_rem = &bkt_rem;
+                async move {
+                  match decode_cleanup_bucket_key(&pair.key) {
+                    Some(bid) => match self
+                      .cleanup_retired_bucket_with_stop(bid, should_stop, bkt_rem)
+                      .await
+                    {
+                      Ok(true) => swept.set(swept.get() + 1),
+                      Ok(false) => return Ok(!should_stop()),
+                      Err(err) => record_err(
+                        format_args!("sweep retired bucket cleanup failed for bucket={bid}"),
+                        err,
+                      ),
+                    },
+                    None => discard_corrupt("bucket", pair.key).await,
+                  }
+                  Ok(true)
                 }
-                Ok(true)
-              }
-            })
+              },
+            )
             .await?;
-          self.save_cursor(1, bkt_resume);
         }
       }
     }
@@ -384,7 +414,7 @@ impl<
     upload_id: &str,
   ) -> S3Result<()> {
     let _ = self
-      .drain_multipart_parts_in_batches_with_stop(bucket_id, upload_id, &|| false)
+      .drain_multipart_parts_in_batches_with_stop(bucket_id, upload_id, &|| false, &Cell::new(None))
       .await?;
     Ok(())
   }
@@ -394,11 +424,12 @@ impl<
     bucket_id: u64,
     upload_id: &str,
     should_stop: &SFn,
+    rem_pages: &Cell<Option<usize>>,
   ) -> S3Result<bool> {
     let kv = self.plane.store();
     let (ps, pe) = mp_part_range(bucket_id, upload_id);
     loop {
-      if should_stop() {
+      if should_stop() || !has_page_budget(rem_pages) {
         return Ok(false);
       }
       let parts = kv
@@ -412,16 +443,38 @@ impl<
         return Ok(true);
       }
       let batch_len = parts.len();
+      // Count full 256-row part pages against the shared round budget without starving single-part upload sweeps.
+      if batch_len == DELETE_BATCH_LIMIT {
+        consume_page_budget(rem_pages);
+      }
       // Delete part blobs before removing KV tracking rows so transient ObjStore errors keep cleanup recoverable.
       let mut del_keys = Vec::with_capacity(batch_len);
       for p in parts {
         if should_stop() {
           return Ok(false);
         }
-        let part: MultipartPartRecord = icode::decode(&p.val)
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
+        let Ok(part) = icode::decode::<MultipartPartRecord>(&p.val) else {
+          log::warn!(
+            "s3 discarding corrupt multipart part record: bucket={} upload={} key_len={}",
+            bucket_id,
+            upload_id,
+            p.key.len()
+          );
+          del_keys.push(p.key);
+          continue;
+        };
         if !part.obj_key.is_empty() {
-          let ok = ObjKey::parse(&part.obj_key)?;
+          let Ok(ok) = ObjKey::parse(&part.obj_key) else {
+            log::warn!(
+              "s3 discarding multipart part with invalid obj_key: bucket={} upload={} part={} key_len={}",
+              bucket_id,
+              upload_id,
+              part.part_number,
+              part.obj_key.len()
+            );
+            del_keys.push(p.key);
+            continue;
+          };
           if let Err(err) = self.obj.delete(&ok).await
             && !matches!(err, ObjErr::NotFound)
           {

@@ -22,7 +22,7 @@ use anydb_s3_gateway::{
   checksum::base64_encode,
   meta::{ObjectExtraMeta, extra_meta_key, mp_part_range},
   sign_sigv4_headers, uri_encode,
-  xml::{utc_components_from_secs, xml_tag},
+  xml::utc_components_from_secs,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{
@@ -31,7 +31,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{EngineMask, Epoch, TenantId};
 use anydb_tenant::TenantPlane;
-use common::{send_raw_http, send_signed, setup_tenant_owner, write_all};
+use common::{hex_lower, send_raw_http, send_signed, setup_tenant_owner, write_all, xml_tag};
 use hio::{current_net_core, spawn_local, tcp::TcpStream, time::sleep};
 use hio_trait::AsyncReadRent;
 use hmac::{Hmac, KeyInit, Mac};
@@ -183,15 +183,6 @@ fn presign_at_unix_sec(
     "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={cred_enc}&X-Amz-Date={amz_date}&X-Amz-Expires={expires_sec}&X-Amz-SignedHeaders=host"
   );
   let canon_req = format!("{method}\n{path}\n{qs}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
-  let hex_lower = |bytes: &[u8]| -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-      s.push(HEX[(b >> 4) as usize] as char);
-      s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
-  };
   let hmac_bytes = |key: &[u8], msg: &[u8]| -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac");
     mac.update(msg);

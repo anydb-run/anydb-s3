@@ -17,13 +17,12 @@ use anydb_s3_gateway::{
     extra_meta_key, mp_part_key, mp_upload_bucket_range, mp_upload_index_bucket_range,
     mp_upload_index_key, mp_upload_key, version_meta_key,
   },
-  xml::xml_tag,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{ListPageReq, ObjStore};
 use anydb_spi_type::{EngineId, EngineMask};
 use anydb_tenant::TenantPlane;
-use common::{send_signed, setup_tenant_owner};
+use common::{send_signed, setup_tenant_owner, xml_tag};
 use hio::spawn_local;
 
 #[hio::test]

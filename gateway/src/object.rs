@@ -14,14 +14,14 @@ use anydb_spi_obj::{
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::EngineId;
-use crc32c_simd::{Crc32cHasher, crc32c};
+use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_WRITE, QueryParams, now_ms, refresh_tenant_state},
   checksum::{
-    SSEC_CHUNK_BYTE, apply_checksum_header, encode_ssec_chunk_header, parse_http_or_iso_secs,
-    seal_sse_c_chunk, ssec_chunked_total_len, ssec_object_aad,
+    SSEC_CHUNK_BYTE, apply_checksum_header, parse_http_or_iso_secs, ssec_chunked_total_len,
+    ssec_object_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
@@ -31,6 +31,7 @@ use crate::{
   object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget, StreamQuotaCtx},
   object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
   sigv4_chunked::ReqPayloadStream,
+  ssec_mp::SsecChunkCoalescer,
   usage_ops::WriteUsageCommit,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{format_http_date_ms, format_iso8601_ms},
@@ -139,52 +140,40 @@ impl<
     let total_len = ssec_chunked_total_len(plain.len() as u64, SSEC_CHUNK_BYTE);
     let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
     let init = StreamPutInit::new(obj_key.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
-    let hdr = encode_ssec_chunk_header(SSEC_CHUNK_BYTE as u32, plain.len() as u64);
-    let hdr_sent = RefCell::new(false);
-    let chunk_idx = RefCell::new(0u64);
+    let coalescer = RefCell::new(SsecChunkCoalescer::new(
+      Some((*ssec_key, aad.to_vec())),
+      plain.len() as u64,
+    ));
     let plain_off = RefCell::new(0usize);
-    let pending = RefCell::new(Vec::<u8>::new());
-    let pending_off = RefCell::new(0usize);
-    let hasher = RefCell::new(Crc32cHasher::new());
 
     let meta = self
       .obj
       .put_stream(init, || async {
         loop {
-          {
-            let buf = pending.borrow();
-            let mut off = pending_off.borrow_mut();
-            if *off < buf.len() {
-              let end = (*off + DEFAULT_CHUNK_BYTE).min(buf.len());
-              let slice = buf[*off..end].to_vec();
-              *off = end;
-              hasher.borrow_mut().update(&slice);
-              return Ok(Some(slice));
-            }
+          if let Some(chunk) = coalescer.borrow_mut().pop_ready_chunk() {
+            return Ok(Some(chunk));
           }
-          if !*hdr_sent.borrow() {
-            *hdr_sent.borrow_mut() = true;
-            *pending.borrow_mut() = hdr.to_vec();
-            *pending_off.borrow_mut() = 0;
-            continue;
+          if coalescer.borrow().is_eof() {
+            return Ok(None);
           }
           let pos = *plain_off.borrow();
           if pos >= plain.len() {
-            return Ok(None);
+            coalescer
+              .borrow_mut()
+              .finish()
+              .map_err(|e| ObjErr::Backend(e.message().into()))?;
+          } else {
+            let n = coalescer
+              .borrow_mut()
+              .push_plain_step(&plain[pos..])
+              .map_err(|e| ObjErr::Backend(e.message().into()))?;
+            *plain_off.borrow_mut() = pos + n;
           }
-          let end = (pos + SSEC_CHUNK_BYTE).min(plain.len());
-          let idx = *chunk_idx.borrow();
-          *chunk_idx.borrow_mut() = idx + 1;
-          *plain_off.borrow_mut() = end;
-          let sealed = seal_sse_c_chunk(ssec_key, aad, idx, &plain[pos..end])
-            .map_err(|e| ObjErr::Backend(e.message().into()))?;
-          *pending.borrow_mut() = sealed;
-          *pending_off.borrow_mut() = 0;
         }
       })
       .await?;
 
-    let crc = hasher.into_inner().finalize();
+    let (crc, _plain_total, _stored_total) = coalescer.into_inner().into_stats();
     if meta.size_byte != total_len {
       return Err(S3Error::new(
         S3ErrCode::InternalError,

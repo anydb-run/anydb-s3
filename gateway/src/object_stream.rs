@@ -432,10 +432,15 @@ impl<
     let init = StreamPutInit::new(ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
 
     let mut coalescer_init = SsecChunkCoalescer::new(Some((sk.key, aad.to_vec())), plain_len);
+    let mut pending_init = (Vec::new(), 0usize);
     if !head_buf.is_empty() {
       digest_acc.update(&head_buf);
-      coalescer_init.push_plain(&head_buf)?;
+      let consumed = coalescer_init.push_plain_step(&head_buf)?;
+      if consumed < head_buf.len() {
+        pending_init = (head_buf, consumed);
+      }
     }
+    let pending_src = RefCell::new(pending_init);
     let payload_cell = RefCell::new(Some(payload));
     let digest_cell = RefCell::new(Some(digest_acc));
     let coalescer = RefCell::new(coalescer_init);
@@ -451,12 +456,21 @@ impl<
           if coalescer.borrow().is_eof() {
             return Ok(None);
           }
+          if let Some(err) = drain_pending_ssec_chunk(&pending_src, &coalescer) {
+            *err_cell.borrow_mut() = Some(err);
+            return Err(ObjErr::Cancelled);
+          }
+          if coalescer.borrow().out_buf_len() >= DEFAULT_CHUNK_BYTE {
+            continue;
+          }
           let Some(mut src) = payload_cell.borrow_mut().take() else {
             return Err(ObjErr::Cancelled);
           };
           let res = src.next_plain_chunk().await;
           *payload_cell.borrow_mut() = Some(src);
-          if let Err(err) = push_ssec_chunk_step(res, plain_len, &coalescer, &digest_cell) {
+          if let Err(err) =
+            push_ssec_chunk_step(res, plain_len, &pending_src, &coalescer, &digest_cell)
+          {
             *err_cell.borrow_mut() = Some(err);
             return Err(ObjErr::Cancelled);
           }
@@ -479,16 +493,45 @@ impl<
   }
 }
 
+fn drain_pending_ssec_chunk(
+  pending_src: &RefCell<(Vec<u8>, usize)>,
+  coalescer: &RefCell<SsecChunkCoalescer>,
+) -> Option<S3Error> {
+  let mut pending = pending_src.borrow_mut();
+  if pending.1 >= pending.0.len() {
+    return None;
+  }
+  match coalescer
+    .borrow_mut()
+    .push_plain_step(&pending.0[pending.1..])
+  {
+    Ok(n) => {
+      pending.1 += n;
+      if pending.1 >= pending.0.len() {
+        pending.0 = Vec::new();
+        pending.1 = 0;
+      }
+      None
+    }
+    Err(err) => Some(err),
+  }
+}
+
 fn push_ssec_chunk_step(
   res: S3Result<Option<Vec<u8>>>,
   plain_len: u64,
+  pending_src: &RefCell<(Vec<u8>, usize)>,
   coalescer: &RefCell<SsecChunkCoalescer>,
   digest_cell: &RefCell<Option<PayloadDigestAcc>>,
 ) -> S3Result<()> {
   match res? {
     Some(chunk) => {
       let mut co = coalescer.borrow_mut();
-      if co.plain_total() + chunk.len() as u64 > plain_len {
+      let pending_rem = {
+        let p = pending_src.borrow();
+        p.0.len().saturating_sub(p.1)
+      };
+      if co.plain_total() + (pending_rem as u64) + (chunk.len() as u64) > plain_len {
         return Err(S3Error::new(
           S3ErrCode::InvalidArgument,
           "SSE-C payload exceeds declared Content-Length",
@@ -497,7 +540,11 @@ fn push_ssec_chunk_step(
       if let Some(acc) = digest_cell.borrow_mut().as_mut() {
         acc.update(&chunk);
       }
-      co.push_plain(&chunk)
+      let n = co.push_plain_step(&chunk)?;
+      if n < chunk.len() {
+        *pending_src.borrow_mut() = (chunk, n);
+      }
+      Ok(())
     }
     None => coalescer.borrow_mut().finish(),
   }

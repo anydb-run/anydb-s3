@@ -17,7 +17,7 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
-  BoundS3Server, S3GatewayCfg, bind_s3_gateway, checksum::base64_encode, sigv4::hex_lower,
+  BoundS3Server, S3GatewayCfg, bind_s3_gateway, checksum::base64_encode,
   xml::utc_components_from_secs,
 };
 use anydb_spi_obj::{
@@ -26,7 +26,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{EngineMask, Epoch};
 use anydb_tenant::TenantPlane;
-use common::{send_signed, setup_tenant_owner, write_all};
+use common::{hex_lower, send_signed, setup_tenant_owner, write_all};
 use hio::{current_net_core, spawn_local, tcp::TcpStream, time::sleep};
 use hio_trait::AsyncReadRent;
 use hmac::{Hmac, KeyInit, Mac};

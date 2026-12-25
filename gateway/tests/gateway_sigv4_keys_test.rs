@@ -13,7 +13,7 @@ use anydb_s3_gateway::{
 };
 use anydb_spi_type::EngineMask;
 use anydb_tenant::TenantPlane;
-use common::{send_raw_http, send_signed, setup_tenant_owner};
+use common::{hex_lower, send_raw_http, send_signed, setup_tenant_owner};
 use hio::spawn_local;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -66,15 +66,6 @@ fn sign_at_unix_sec(spec: SignAtSpec<'_>) -> (String, String, String) {
   let (year, month, day, hour, minute, second, _) = utc_components_from_secs(unix_sec);
   let date = format!("{year:04}{month:02}{day:02}");
   let amz_date = format!("{date}T{hour:02}{minute:02}{second:02}Z");
-  let hex_lower = |bytes: &[u8]| -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-      s.push(HEX[(b >> 4) as usize] as char);
-      s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
-  };
   let hmac_bytes = |key: &[u8], msg: &[u8]| -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac");
     mac.update(msg);

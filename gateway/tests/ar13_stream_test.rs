@@ -12,7 +12,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, checksum::base64_encode,
-  sign_sigv4_headers, xml::xml_tag,
+  sign_sigv4_headers,
 };
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
@@ -20,7 +20,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{EngineMask, Epoch};
 use anydb_tenant::TenantPlane;
-use common::{send_signed, setup_tenant_owner, write_all};
+use common::{send_signed, setup_tenant_owner, write_all, xml_tag};
 use hio::{current_net_core, spawn_local, tcp::TcpStream};
 use hio_trait::AsyncReadRent;
 

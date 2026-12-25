@@ -107,7 +107,7 @@ impl CopyPlainSource {
         let c = u64::from(*chunk_plain_len);
         let p_start = idx.saturating_mul(c);
         let p_end = p_start.saturating_add(c).min(*plain_len).saturating_sub(1);
-        let mut plain_chunk = Vec::with_capacity(*chunk_plain_len as usize);
+        let mut plain_chunk = Vec::new();
         read_ssec_chunk_span(
           obj,
           &SsecChunkSpanReq {
@@ -169,7 +169,7 @@ impl CopyPlainSource {
             .saturating_add(c)
             .min(span.plain_len)
             .saturating_sub(1);
-          let mut plain_chunk = Vec::with_capacity(span.chunk_plain_len as usize);
+          let mut plain_chunk = Vec::new();
           read_ssec_chunk_span(
             obj,
             &SsecChunkSpanReq {
@@ -335,6 +335,7 @@ impl<
     let init = StreamPutInit::new(dst_obj_key.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
     let dst_ssec_cfg = dst_ssec.map(|dk| (dk.key, ssec_object_aad(dst_bucket_id, dst_key)));
     let coalescer = RefCell::new(SsecChunkCoalescer::new(dst_ssec_cfg, expected_plain_len));
+    let pending_src = RefCell::new((Vec::<u8>::new(), 0usize));
     let src_cell = RefCell::new(Some(source));
     let src_err: RefCell<Option<S3Error>> = RefCell::new(None);
     let etag_hasher = RefCell::new(Sha256Hasher::new());
@@ -349,14 +350,41 @@ impl<
           if coalescer.borrow().is_eof() {
             return Ok(None);
           }
-          let step_res = match poll_copy_chunk(&self.obj, &src_cell, &src_err).await? {
-            Some(chunk) => {
-              if !chunk.is_empty() {
-                etag_hasher.borrow_mut().update(&chunk);
+          let step_res = {
+            let mut pending = pending_src.borrow_mut();
+            if pending.1 < pending.0.len() {
+              let res = coalescer
+                .borrow_mut()
+                .push_plain_step(&pending.0[pending.1..]);
+              if let Ok(n) = res {
+                pending.1 += n;
+                if pending.1 >= pending.0.len() {
+                  pending.0 = Vec::new();
+                  pending.1 = 0;
+                }
               }
-              coalescer.borrow_mut().push_plain(&chunk)
+              Some(res.map(|_| ()))
+            } else {
+              None
             }
-            None => coalescer.borrow_mut().finish(),
+          };
+          let step_res = match step_res {
+            Some(res) => res,
+            None => match poll_copy_chunk(&self.obj, &src_cell, &src_err).await? {
+              Some(chunk) => {
+                if !chunk.is_empty() {
+                  etag_hasher.borrow_mut().update(&chunk);
+                }
+                let res = coalescer.borrow_mut().push_plain_step(&chunk);
+                if let Ok(n) = res
+                  && n < chunk.len()
+                {
+                  *pending_src.borrow_mut() = (chunk, n);
+                }
+                res.map(|_| ())
+              }
+              None => coalescer.borrow_mut().finish(),
+            },
           };
           if let Err(err) = step_res {
             let msg = err.message().to_owned();

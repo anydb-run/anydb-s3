@@ -84,7 +84,15 @@ impl<
     }
     if p.obj_key.is_empty() {
       return if p.inline_data.starts_with(SSEC_CHUNK_MAGIC) {
-        let (cpl, _) = decode_ssec_chunk_header(&p.inline_data)?;
+        let (cpl, plain_len) = decode_ssec_chunk_header(&p.inline_data)?;
+        if plain_len != p.size_byte
+          || stored_len != ssec_chunked_total_len(p.size_byte, cpl as usize)
+        {
+          return Err(S3Error::new(
+            S3ErrCode::InternalError,
+            "inline part SSECCK01 header length mismatch against MultipartPartRecord",
+          ));
+        }
         Ok(cpl)
       } else {
         Ok(0)
@@ -105,7 +113,14 @@ impl<
     )
     .await?;
     if hdr.starts_with(SSEC_CHUNK_MAGIC) {
-      let (cpl, _) = decode_ssec_chunk_header(&hdr)?;
+      let (cpl, plain_len) = decode_ssec_chunk_header(&hdr)?;
+      if plain_len != p.size_byte || stored_len != ssec_chunked_total_len(p.size_byte, cpl as usize)
+      {
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "part SSECCK01 header length mismatch against MultipartPartRecord",
+        ));
+      }
       Ok(cpl)
     } else {
       Ok(0)

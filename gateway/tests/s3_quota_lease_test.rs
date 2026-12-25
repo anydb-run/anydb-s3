@@ -14,11 +14,11 @@ use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   BoundS3Server, NoopQuotaLease, NoopUsageSink, QuotaLeaseGrant, QuotaScopeKey, S3BucketQuotaCfg,
   S3GatewayCfg, S3GatewayHooks, S3QuotaLeaseSpi, S3QuotaLedger, S3Result, S3UsageAccumulator,
-  S3UsageSink, bind_s3_gateway, bind_s3_gateway_with_hooks, xml::xml_tag,
+  S3UsageSink, bind_s3_gateway, bind_s3_gateway_with_hooks,
 };
 use anydb_spi_type::{EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
-use common::{send_signed, setup_tenant_owner};
+use common::{send_signed, setup_tenant_owner, xml_tag};
 use hio::{spawn_local, time::sleep};
 
 struct ActiveGrant {

@@ -3,6 +3,7 @@
 use core::str::from_utf8;
 use std::net::SocketAddr;
 
+use anydb_base::crypto::sha256;
 use anydb_mock_kv::MemKvStore;
 use anydb_s3_gateway::{SigV4SignReq, provision_s3_credential, sign_sigv4_headers};
 use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
@@ -98,11 +99,7 @@ pub async fn read_http_resp(stream: &mut TcpStream, is_head: bool) -> HttpResp {
       }
       let body_start = hdr_end + 4;
       if is_head || status == 204 || status == 304 {
-        return HttpResp {
-          status,
-          headers,
-          body: Vec::new(),
-        };
+        return finish_http_resp(status, true, headers, Vec::new());
       }
       if let Some(cl) = content_len {
         while raw.len() < body_start + cl {
@@ -111,20 +108,17 @@ pub async fn read_http_resp(stream: &mut TcpStream, is_head: bool) -> HttpResp {
           assert!(m > 0);
           raw.extend_from_slice(&b[..m]);
         }
-        return HttpResp {
+        return finish_http_resp(
           status,
+          false,
           headers,
-          body: raw[body_start..body_start + cl].to_vec(),
-        };
+          raw[body_start..body_start + cl].to_vec(),
+        );
       }
       if chunked {
         loop {
           if let Some(decoded) = try_decode_chunked(&raw[body_start..]) {
-            return HttpResp {
-              status,
-              headers,
-              body: decoded,
-            };
+            return finish_http_resp(status, false, headers, decoded);
           }
           let (r, b) = stream.read(vec![0u8; 64 * 1024]).await;
           let m = r.expect("read chunk");
@@ -140,11 +134,7 @@ pub async fn read_http_resp(stream: &mut TcpStream, is_head: bool) -> HttpResp {
         }
         raw.extend_from_slice(&b[..m]);
       }
-      return HttpResp {
-        status,
-        headers,
-        body: raw[body_start..].to_vec(),
-      };
+      return finish_http_resp(status, false, headers, raw[body_start..].to_vec());
     }
   }
   panic!("incomplete HTTP response");
@@ -184,6 +174,7 @@ pub async fn send_req(req: SignedHttpReq<'_>) -> HttpResp {
     body: req.body,
   })
   .expect("sign sigv4");
+  assert_eq!(payload_hash, hex_lower(&sha256(req.body)));
   let mut head = format!(
     "{} {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {auth}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: {payload_hash}\r\nContent-Length: {}\r\nConnection: close\r\n",
     req.method,
@@ -257,4 +248,47 @@ pub async fn setup_tenant_owner(
     is_system: false,
   };
   (tid, owner_session, ak, secret.to_vec())
+}
+
+fn finish_http_resp(
+  status: u16,
+  is_head: bool,
+  headers: Vec<(String, String)>,
+  body: Vec<u8>,
+) -> HttpResp {
+  if !is_head
+    && status >= 400
+    && headers
+      .iter()
+      .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "application/xml")
+    && let Ok(text) = from_utf8(&body)
+  {
+    assert!(
+      xml_tag(text, "Code").is_some(),
+      "S3 XML error status {status} missing <Code>: {text}"
+    );
+  }
+  HttpResp {
+    status,
+    headers,
+    body,
+  }
+}
+
+pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+  let open = format!("<{tag}>");
+  let close = format!("</{tag}>");
+  let s = xml.find(&open)? + open.len();
+  let e = xml[s..].find(&close)? + s;
+  Some(xml[s..e].to_owned())
+}
+
+pub fn hex_lower(bytes: &[u8]) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut out = String::with_capacity(bytes.len() * 2);
+  for &b in bytes {
+    out.push(HEX[(b >> 4) as usize] as char);
+    out.push(HEX[(b & 0x0f) as usize] as char);
+  }
+  out
 }
