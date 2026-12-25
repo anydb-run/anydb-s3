@@ -6,7 +6,7 @@ use anydb_spi_obj::ObjKey;
 use anydb_spi_type::TenantId;
 use ordkey::{KeyCursor, KeyEncoder, bytes_prefix_bounds, prefix_end};
 
-use crate::error::{S3ErrCode, S3Error, S3Result};
+use crate::error::{S3Error, S3Result};
 
 /// Gateway KV `b'o'` subdomain for per-object extended metadata (`(bucket_id, key)`).
 pub const OBJ_EXTRA_META: u8 = 0x30;

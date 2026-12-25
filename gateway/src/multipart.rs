@@ -4,7 +4,7 @@ use anydb_obj_s3::INLINE_MAX_BYTE;
 use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_spi_obj::{MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
-use anydb_spi_type::EngineId;
+use anydb_spi_type::{EngineId, TenantId};
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
 
@@ -44,20 +44,23 @@ pub(crate) fn apply_sse_headers(
   sse_c_key_md5: &str,
 ) -> Response {
   if !sse_alg.is_empty() {
-    resp = resp.header("x-amz-server-side-encryption", sse_alg);
+    resp = resp.header("x-amz-server-side-encryption", sse_alg.to_owned());
     if !sse_kms_key_id.is_empty() {
       resp = resp.header(
         "x-amz-server-side-encryption-aws-kms-key-id",
-        sse_kms_key_id,
+        sse_kms_key_id.to_owned(),
       );
     }
   }
   if !sse_c_alg.is_empty() {
     resp = resp
-      .header("x-amz-server-side-encryption-customer-algorithm", sse_c_alg)
+      .header(
+        "x-amz-server-side-encryption-customer-algorithm",
+        sse_c_alg.to_owned(),
+      )
       .header(
         "x-amz-server-side-encryption-customer-key-md5",
-        sse_c_key_md5,
+        sse_c_key_md5.to_owned(),
       );
   }
   resp
@@ -97,7 +100,7 @@ impl<
   /// Stores a single multipart part payload inline or into `ObjStore`, applying chunked SSE-C when requested.
   pub(crate) async fn store_part_payload(
     &self,
-    tenant_id: u64,
+    tenant_id: TenantId,
     bucket_id: u64,
     upload_id: &str,
     part_number: u32,
@@ -129,7 +132,13 @@ impl<
         self.store_sse_c_stream(&ok, &sk.key, &aad, data).await
       };
       return match res {
-        Ok((crc, stored_len)) => Ok((Vec::new(), ok.as_str().to_owned(), Some(ok), crc, stored_len)),
+        Ok((crc, stored_len)) => Ok((
+          Vec::new(),
+          ok.as_str().to_owned(),
+          Some(ok),
+          crc,
+          stored_len,
+        )),
         Err(err) => {
           self.delete_orphan_blobs(vec![ok]).await;
           Err(err)
@@ -151,9 +160,13 @@ impl<
       part_seq,
     )?;
     match self.store_large_payload(&ok, data).await {
-      Ok(verified) if verified == crc => {
-        Ok((Vec::new(), ok.as_str().to_owned(), Some(ok), crc, stored_len))
-      }
+      Ok(verified) if verified == crc => Ok((
+        Vec::new(),
+        ok.as_str().to_owned(),
+        Some(ok),
+        crc,
+        stored_len,
+      )),
       Ok(_) => {
         self.delete_orphan_blobs(vec![ok]).await;
         Err(S3Error::new(
@@ -185,7 +198,7 @@ impl<
         .lock_keys(
           &[ukey.as_slice()],
           LockMode::Shared,
-          LockWaitPolicy::Wait,
+          LockWaitPolicy::Block,
           None,
         )
         .await
@@ -287,13 +300,14 @@ impl<
     let idx_key = mp_upload_index_key(res.resource_id, key, &upload_id);
     let lock_key = bucket_lifecycle_lock_key(res.resource_id);
     let raw_rec = icode::encode(&rec);
+    let idx_val = now.to_be_bytes().to_vec();
     for attempt in 0..16_usize {
       let mut txn = kv.begin(None).await?;
       if let Err(err) = txn
         .lock_keys(
           &[lock_key.as_slice()],
           LockMode::Shared,
-          LockWaitPolicy::Wait,
+          LockWaitPolicy::Block,
           None,
         )
         .await
@@ -322,7 +336,7 @@ impl<
       push_unique_fence(kv, &mut fence_li, &ukey)?;
       push_unique_fence(kv, &mut fence_li, &idx_key)?;
       txn.put(ukey.clone(), raw_rec.clone())?;
-      txn.put(idx_key.clone(), Vec::new())?;
+      txn.put(idx_key.clone(), idx_val.clone())?;
       match txn.commit(&fence_li, None).await {
         Ok(_) => break,
         Err(KvErr::Conflict) if attempt < 15 => continue,
@@ -475,7 +489,7 @@ impl<
         .lock_keys(
           &[ukey.as_slice()],
           LockMode::Exclusive,
-          LockWaitPolicy::Wait,
+          LockWaitPolicy::Block,
           None,
         )
         .await

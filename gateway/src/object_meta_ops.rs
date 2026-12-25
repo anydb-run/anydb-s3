@@ -28,8 +28,6 @@ use crate::{
 struct TargetVersion {
   cur: ObjectCurrentRecord,
   extra: ObjectExtraMeta,
-  stored_vid: String,
-  is_current: bool,
 }
 
 impl<
@@ -57,26 +55,7 @@ impl<
           ));
         }
         let extra = ex_opt.unwrap_or_default();
-        let stored_vid = if let Some(vid) = version_id {
-          vid.to_owned()
-        } else if extra.version_id.is_empty() {
-          String::from("null")
-        } else {
-          extra.version_id.clone()
-        };
-        let is_current = match version_id {
-          None => true,
-          Some(_) => self
-            .load_current_object(bucket_id, key)
-            .await?
-            .is_some_and(|(c, _)| c.version_seq == cur.version_seq),
-        };
-        Ok(TargetVersion {
-          cur,
-          extra,
-          stored_vid,
-          is_current,
-        })
+        Ok(TargetVersion { cur, extra })
       }
       None => {
         if self
@@ -137,9 +116,8 @@ impl<
             }
             match txn.get(&ex_key, None).await? {
               Some(raw) => {
-                let ex: ObjectExtraMeta = icode::decode(&raw).map_err(|_| {
-                  S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta")
-                })?;
+                let ex: ObjectExtraMeta = icode::decode(&raw)
+                  .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
                 if ex.version_id.is_empty() {
                   String::from("null")
                 } else {

@@ -569,7 +569,9 @@ pub(crate) fn ssec_chunk_range_span(
   let first_chunk = start / c;
   let last_chunk = end / c;
   let sealed_off = (SSEC_CHUNK_HDR_LEN as u64).saturating_add(first_chunk.saturating_mul(stride));
-  let last_plain_len = plain_len.saturating_sub(last_chunk.saturating_mul(c)).min(c);
+  let last_plain_len = plain_len
+    .saturating_sub(last_chunk.saturating_mul(c))
+    .min(c);
   let sealed_end = (SSEC_CHUNK_HDR_LEN as u64)
     .saturating_add(last_chunk.saturating_mul(stride))
     .saturating_add(SSEC_SEALED_OVERHEAD as u64)
@@ -614,23 +616,27 @@ pub fn seal_sse_c_chunked(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> S3Result<
   Ok(out)
 }
 
+pub(crate) struct SsecChunkSliceReq {
+  pub chunk_plain_len: u32,
+  pub plain_len: u64,
+  pub first_chunk: u64,
+  pub start: u64,
+  pub end: u64,
+}
+
 pub(crate) fn open_sse_c_chunked_slice(
   key: &[u8; 32],
   base_aad: &[u8],
-  chunk_plain_len: u32,
-  plain_len: u64,
-  first_chunk: u64,
-  start: u64,
-  end: u64,
+  req: &SsecChunkSliceReq,
   sealed_slice: &[u8],
 ) -> S3Result<Vec<u8>> {
-  let c = u64::from(chunk_plain_len);
+  let c = u64::from(req.chunk_plain_len);
   let mut off = 0usize;
-  let mut idx = first_chunk;
-  let mut out = Vec::with_capacity((end - start + 1) as usize);
-  let last_chunk = end / c;
+  let mut idx = req.first_chunk;
+  let mut out = Vec::with_capacity((req.end - req.start + 1) as usize);
+  let last_chunk = req.end / c;
   while idx <= last_chunk {
-    let expect_plain = plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
+    let expect_plain = req.plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
     let need = SSEC_SEALED_OVERHEAD + expect_plain;
     if sealed_slice.len() < off + need {
       return Err(S3Error::new(
@@ -640,8 +646,10 @@ pub(crate) fn open_sse_c_chunked_slice(
     }
     let plain_chunk = open_sse_c_chunk(key, base_aad, idx, &sealed_slice[off..off + need])?;
     let chunk_base = idx.saturating_mul(c);
-    let lo = start.saturating_sub(chunk_base) as usize;
-    let hi = (end + 1).saturating_sub(chunk_base).min(plain_chunk.len() as u64) as usize;
+    let lo = req.start.saturating_sub(chunk_base) as usize;
+    let hi = (req.end + 1)
+      .saturating_sub(chunk_base)
+      .min(plain_chunk.len() as u64) as usize;
     if lo < hi {
       out.extend_from_slice(&plain_chunk[lo..hi]);
     }
@@ -668,11 +676,13 @@ pub fn open_sse_c_stored(
     return open_sse_c_chunked_slice(
       key,
       &aad,
-      chunk_plain_len,
-      plain_len,
-      0,
-      0,
-      plain_len - 1,
+      &SsecChunkSliceReq {
+        chunk_plain_len,
+        plain_len,
+        first_chunk: 0,
+        start: 0,
+        end: plain_len - 1,
+      },
       &raw[SSEC_CHUNK_HDR_LEN..],
     );
   }
@@ -731,11 +741,13 @@ pub fn open_sse_c_stored(
           open_sse_c_chunked_slice(
             key,
             &part_aad,
-            cpl,
-            ppl,
-            0,
-            0,
-            ppl - 1,
+            &SsecChunkSliceReq {
+              chunk_plain_len: cpl,
+              plain_len: ppl,
+              first_chunk: 0,
+              start: 0,
+              end: ppl - 1,
+            },
             &part_slice[SSEC_CHUNK_HDR_LEN..],
           )?
         }

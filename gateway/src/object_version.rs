@@ -462,10 +462,18 @@ impl<
   pub(crate) async fn load_bucket_write_cfgs(
     &self,
     bucket_id: u64,
-  ) -> S3Result<(BucketVersioningState, Option<ObjectLockConfig>, Option<BucketEncryptionConfig>)> {
+  ) -> S3Result<(
+    BucketVersioningState,
+    Option<ObjectLockConfig>,
+    Option<BucketEncryptionConfig>,
+  )> {
     let ver = self.load_versioning_state(bucket_id).await?;
-    let lock = self.load_bucket_cfg::<ObjectLockConfig>(bucket_id, CFG_OBJECT_LOCK).await?;
-    let enc = self.load_bucket_cfg::<BucketEncryptionConfig>(bucket_id, CFG_ENCRYPTION).await?;
+    let lock = self
+      .load_bucket_cfg::<ObjectLockConfig>(bucket_id, CFG_OBJECT_LOCK)
+      .await?;
+    let enc = self
+      .load_bucket_cfg::<BucketEncryptionConfig>(bucket_id, CFG_ENCRYPTION)
+      .await?;
     Ok((ver, lock, enc))
   }
 
@@ -643,13 +651,17 @@ impl<
             delta_logical_bytes = new_bytes.saturating_sub(old_b);
             delta_obj_cnt = 0;
           }
-          let old_vk =
-            object_version_key(bucket_id, key, old_vm.hlc_ms, old_vm.hlc_logical, old_vm.seq);
+          let old_vk = object_version_key(
+            bucket_id,
+            key,
+            old_vm.hlc_ms,
+            old_vm.hlc_logical,
+            old_vm.seq,
+          );
           push_unique_fence(kv, fence_li, &old_vk)?;
           if let Some(old_vraw) = txn.get(&old_vk, None).await? {
-            let old_ver: ObjectVersionRecord = icode::decode(&old_vraw).map_err(|_| {
-              S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord")
-            })?;
+            let old_ver: ObjectVersionRecord = icode::decode(&old_vraw)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
             if let Some(ok) = self
               .dec_blob_ref_in_txn(txn, fence_li, old_ver.blob_ref.as_ref())
               .await?
@@ -658,8 +670,13 @@ impl<
             }
           }
           txn.delete(old_vk)?;
-          let old_vlk =
-            version_list_key(bucket_id, key, old_vm.hlc_ms, old_vm.hlc_logical, old_vm.seq);
+          let old_vlk = version_list_key(
+            bucket_id,
+            key,
+            old_vm.hlc_ms,
+            old_vm.hlc_logical,
+            old_vm.seq,
+          );
           push_unique_fence(kv, fence_li, &old_vlk)?;
           txn.delete(old_vlk)?;
           push_unique_fence(kv, fence_li, &null_vm_key)?;

@@ -1,24 +1,23 @@
 //! E2E regression tests for RV18-02: orphan-blob cleanup on CopyObject/CompleteMultipartUpload
 //! failure paths and unversioned shrinking overwrites under tight bucket quota.
 
-use core::{cell::Cell, future::Future, str::from_utf8, time::Duration};
-use std::{net::SocketAddr, rc::Rc};
+mod common;
+
+use core::{cell::Cell, future::Future, time::Duration};
+use std::rc::Rc;
 
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_s3_gateway::{
-  S3GatewayCfg, SigV4SignReq, bind_s3_gateway, provision_s3_credential, sign_sigv4_headers,
-};
+use anydb_s3_gateway::{S3GatewayCfg, bind_s3_gateway};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
   RangeSpec, StreamGetReq, StreamPutInit,
 };
-use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
-use anydb_spi_type::{EngineId, EngineMask, Epoch, PrincipalId, TenantId};
+use anydb_spi_type::{EngineMask, Epoch};
 use anydb_tenant::TenantPlane;
-use hio::{buf::LocalBuf, current_net_core, spawn_local, tcp::TcpStream, time::sleep};
-use hio_trait::{AsyncReadRent, AsyncWriteRent};
+use common::{send_signed, setup_tenant_owner};
+use hio::{spawn_local, time::sleep};
 
 #[derive(Clone)]
 struct InspectObjStore {
@@ -87,25 +86,6 @@ impl ObjStreamStore for InspectObjStore {
   }
 }
 
-struct HttpResp {
-  status: u16,
-  headers: Vec<(String, String)>,
-  body: Vec<u8>,
-}
-
-impl HttpResp {
-  fn header(&self, name: &str) -> Option<&str> {
-    self
-      .headers
-      .iter()
-      .find(|(k, _)| k.eq_ignore_ascii_case(name))
-      .map(|(_, v)| v.as_str())
-  }
-  fn body_str(&self) -> &str {
-    from_utf8(&self.body).expect("utf8")
-  }
-}
-
 fn xml_tag(xml: &str, tag: &str) -> Option<String> {
   let open = format!("<{tag}>");
   let close = format!("</{tag}>");
@@ -114,132 +94,14 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
   Some(xml[s..e].to_owned())
 }
 
-async fn send_signed(
-  addr: SocketAddr,
-  host: &str,
-  method: &str,
-  target: &str,
-  creds: (&str, &[u8]),
-  extra: &[(&str, &str)],
-  body: &[u8],
-) -> HttpResp {
-  let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
-  let (auth, amz_date, payload_hash) = sign_sigv4_headers(&SigV4SignReq {
-    method,
-    host,
-    path,
-    raw_query,
-    access_key: creds.0,
-    secret: creds.1,
-    region: "us-east-1",
-    body,
-  })
-  .expect("sign");
-  let mut head = format!(
-    "{method} {target} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: {payload_hash}\r\nContent-Length: {}\r\nConnection: close\r\n",
-    body.len()
-  );
-  for (k, v) in extra {
-    head.push_str(&format!("{k}: {v}\r\n"));
-  }
-  head.push_str("\r\n");
-  let mut wire = head.into_bytes();
-  wire.extend_from_slice(body);
-
-  let mut stream = TcpStream::connect(current_net_core(), addr)
-    .await
-    .expect("connect");
-  let mut off = 0usize;
-  while off < wire.len() {
-    let chunk = LocalBuf::from_vec(wire[off..].to_vec());
-    let (res, _) = stream.write(chunk).await;
-    let n = res.expect("write");
-    assert!(n > 0);
-    off += n;
-  }
-
-  let mut raw = Vec::new();
-  let resp = loop {
-    let (res, buf) = stream.read(vec![0u8; 64 * 1024]).await;
-    let n = res.expect("read");
-    assert!(n > 0, "unexpected EOF");
-    raw.extend_from_slice(&buf[..n]);
-    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-      let head_str = from_utf8(&raw[..hdr_end]).expect("utf8 head");
-      let mut lines = head_str.split("\r\n");
-      let status = lines
-        .next()
-        .expect("status")
-        .split_whitespace()
-        .nth(1)
-        .expect("code")
-        .parse::<u16>()
-        .expect("u16");
-      let mut headers = Vec::new();
-      let mut content_len = None;
-      for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-          let kt = k.trim().to_owned();
-          let vt = v.trim().to_owned();
-          if kt.eq_ignore_ascii_case("content-length") {
-            content_len = vt.parse::<usize>().ok();
-          }
-          headers.push((kt, vt));
-        }
-      }
-      let body_start = hdr_end + 4;
-      if method == "HEAD" || status == 204 || status == 304 {
-        break HttpResp {
-          status,
-          headers,
-          body: Vec::new(),
-        };
-      }
-      let cl = content_len.unwrap_or(0);
-      while raw.len() < body_start + cl {
-        let (r, b) = stream.read(vec![0u8; 64 * 1024]).await;
-        let m = r.expect("read body");
-        assert!(m > 0);
-        raw.extend_from_slice(&b[..m]);
-      }
-      break HttpResp {
-        status,
-        headers,
-        body: raw[body_start..body_start + cl].to_vec(),
-      };
-    }
-  };
-  let _ = stream.close().await;
-  resp
-}
-
 #[hio::test]
 async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_overwrite() {
   let kv = MemKvStore::new();
   let obj = InspectObjStore::new();
   let plane = TenantPlane::new(kv.clone()).expect("plane");
   plane.bootstrap_root(EngineMask::ALL).await.expect("root");
-  let meta = plane
-    .create_tenant(TenantId::ROOT, TenantId::ROOT, "rv18-02", Some("rv1802"))
-    .await
-    .expect("tenant");
-  let tid = TenantId::new(meta.tenant_id).expect("tid");
-  let admin = AuthSession {
-    tenant_id: tid,
-    principal_id: PrincipalId::new(1).expect("p1"),
-    engine_id: EngineId::S3,
-    cap_mask: CapMask::ALL,
-    trigger_ctx: TriggerCtx::new(0),
-    is_system: false,
-  };
-  let p = plane
-    .create_principal(&admin, "owner", CapMask::ALL)
-    .await
-    .expect("principal");
-  let sk = b"test-secret-rv18-02".to_vec();
-  let (ak, _) = provision_s3_credential(&plane, &admin, p.principal_id, &sk)
-    .await
-    .expect("cred");
+  let (_tid, _owner_session, ak, sk) =
+    setup_tenant_owner(&plane, "rv18-02", "rv1802", b"test-secret-rv18-02").await;
 
   let stop = Shutdown::new();
   let cfg = S3GatewayCfg {

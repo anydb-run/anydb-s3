@@ -1,6 +1,8 @@
 //! E2E tests for S3 protocol completeness (`100-continue`, `501`, checksums, `aws-chunked`, CORS,
 //! Bucket Tagging/Policy/PAB, conditional headers, object metadata/tags, URL encoding).
 
+mod common;
+
 use core::{str::from_utf8, time::Duration};
 use std::net::SocketAddr;
 
@@ -8,147 +10,19 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
-  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, provision_s3_credential,
-  sign_sigv4_headers,
+  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, sign_sigv4_headers,
 };
-use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
-use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
+use anydb_spi_type::EngineMask;
 use anydb_tenant::TenantPlane;
-use hio::{buf::LocalBuf, current_net_core, spawn_local, tcp::TcpStream, time::sleep};
-use hio_trait::{AsyncReadRent, AsyncWriteRent};
+use common::{
+  read_http_resp, send_raw_http as send_raw, send_signed, setup_tenant_owner, write_all,
+};
+use hio::{current_net_core, spawn_local, tcp::TcpStream, time::sleep};
+use hio_trait::AsyncReadRent;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
-
-struct HttpResp {
-  status: u16,
-  headers: Vec<(String, String)>,
-  body: Vec<u8>,
-}
-
-impl HttpResp {
-  fn header(&self, name: &str) -> Option<&str> {
-    self
-      .headers
-      .iter()
-      .find(|(k, _)| k.eq_ignore_ascii_case(name))
-      .map(|(_, v)| v.as_str())
-  }
-
-  fn body_str(&self) -> &str {
-    from_utf8(&self.body).expect("utf8")
-  }
-}
-
-async fn write_all(stream: &mut TcpStream, data: &[u8]) {
-  let mut off = 0usize;
-  while off < data.len() {
-    let chunk = LocalBuf::from_vec(data[off..].to_vec());
-    let (res, _) = stream.write(chunk).await;
-    let n = res.expect("tcp write");
-    assert!(n > 0);
-    off += n;
-  }
-}
-
-async fn read_http_resp(stream: &mut TcpStream, is_head: bool) -> HttpResp {
-  let mut raw = Vec::new();
-  loop {
-    let (res, buf) = stream.read(vec![0u8; 64 * 1024]).await;
-    let n = res.expect("tcp read");
-    assert!(n > 0, "unexpected EOF reading HTTP response");
-    raw.extend_from_slice(&buf[..n]);
-    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-      let head_str = from_utf8(&raw[..hdr_end]).expect("utf8 head");
-      let mut lines = head_str.split("\r\n");
-      let status = lines
-        .next()
-        .expect("status")
-        .split_whitespace()
-        .nth(1)
-        .expect("code")
-        .parse::<u16>()
-        .expect("u16");
-      let mut headers = Vec::new();
-      let mut content_len = None;
-      for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-          let kt = k.trim().to_owned();
-          let vt = v.trim().to_owned();
-          if kt.eq_ignore_ascii_case("content-length") {
-            content_len = vt.parse::<usize>().ok();
-          }
-          headers.push((kt, vt));
-        }
-      }
-      let body_start = hdr_end + 4;
-      if is_head || status == 204 || status == 304 {
-        return HttpResp {
-          status,
-          headers,
-          body: Vec::new(),
-        };
-      }
-      let cl = content_len.unwrap_or(0);
-      while raw.len() < body_start + cl {
-        let (r, b) = stream.read(vec![0u8; 64 * 1024]).await;
-        let m = r.expect("read body");
-        assert!(m > 0);
-        raw.extend_from_slice(&b[..m]);
-      }
-      return HttpResp {
-        status,
-        headers,
-        body: raw[body_start..body_start + cl].to_vec(),
-      };
-    }
-  }
-}
-
-async fn send_raw(addr: SocketAddr, wire: &[u8], is_head: bool) -> HttpResp {
-  let mut stream = TcpStream::connect(current_net_core(), addr)
-    .await
-    .expect("connect");
-  write_all(&mut stream, wire).await;
-  let resp = read_http_resp(&mut stream, is_head).await;
-  let _ = stream.close().await;
-  resp
-}
-
-async fn send_signed(
-  addr: SocketAddr,
-  host: &str,
-  method: &str,
-  target: &str,
-  creds: (&str, &[u8]),
-  extra: &[(&str, &str)],
-  body: &[u8],
-) -> HttpResp {
-  let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
-  let (auth, amz_date, payload_hash) = sign_sigv4_headers(&SigV4SignReq {
-    method,
-    host,
-    path,
-    raw_query,
-    access_key: creds.0,
-    secret: creds.1,
-    region: "us-east-1",
-    body,
-  })
-  .expect("sign");
-  let mut head = format!(
-    "{method} {target} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: {payload_hash}\r\nContent-Length: {}\r\nConnection: close\r\n",
-    body.len()
-  );
-  for (k, v) in extra {
-    head.push_str(&format!("{k}: {v}\r\n"));
-  }
-  head.push_str("\r\n");
-  let mut wire = head.into_bytes();
-  wire.extend_from_slice(body);
-  send_raw(addr, &wire, method == "HEAD").await
-}
 
 fn hex_lower(bytes: &[u8]) -> String {
   let mut out = String::with_capacity(bytes.len() * 2);
@@ -184,27 +58,8 @@ async fn setup_gateway(
   let obj = MemObjStore::new();
   let plane = TenantPlane::new(kv.clone()).expect("plane");
   plane.bootstrap_root(EngineMask::ALL).await.expect("root");
-  let meta = plane
-    .create_tenant(TenantId::ROOT, TenantId::ROOT, "acme-org", Some("acme"))
-    .await
-    .expect("tenant");
-  let tid = TenantId::new(meta.tenant_id).expect("tid");
-  let admin = AuthSession {
-    tenant_id: tid,
-    principal_id: PrincipalId::new(1).expect("p1"),
-    engine_id: EngineId::S3,
-    cap_mask: CapMask::ALL,
-    trigger_ctx: TriggerCtx::new(0),
-    is_system: false,
-  };
-  let p = plane
-    .create_principal(&admin, "owner", CapMask::ALL)
-    .await
-    .expect("principal");
-  let sk = b"test-secret-key-s3-proto".to_vec();
-  let (ak, _) = provision_s3_credential(&plane, &admin, p.principal_id, &sk)
-    .await
-    .expect("cred");
+  let (_tid, _owner_session, ak, sk) =
+    setup_tenant_owner(&plane, "acme-org", "acme", b"test-secret-key-s3-proto").await;
 
   let stop = Shutdown::new();
   let cfg = S3GatewayCfg {

@@ -5,7 +5,9 @@ use core::cell::RefCell;
 use anydb_obj_s3::{
   BlobRef, ObjectCurrentRecord, Placement, key::object_current_key, placement_for,
 };
-use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
+use anydb_spi_kv::{
+  CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+};
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjStore,
   ObjStreamStore, PutCond, StreamPutInit,
@@ -304,7 +306,7 @@ impl<
           .lock_keys(
             &[lock_key.as_slice()],
             LockMode::Shared,
-            LockWaitPolicy::Wait,
+            LockWaitPolicy::Block,
             None,
           )
           .await?;

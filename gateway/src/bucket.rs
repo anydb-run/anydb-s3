@@ -218,7 +218,7 @@ impl<
       .lock_keys(
         &[lock_key.as_slice()],
         LockMode::Exclusive,
-        LockWaitPolicy::Wait,
+        LockWaitPolicy::Block,
         None,
       )
       .await?;
@@ -306,9 +306,8 @@ impl<
         break;
       }
       for pair in uploads {
-        let up: MultipartUploadRecord = icode::decode(&pair.val).map_err(|_| {
-          S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord")
-        })?;
+        let up: MultipartUploadRecord = icode::decode(&pair.val)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
         self
           .drain_multipart_parts_in_batches(res.resource_id, &up.upload_id, &mut orphan_blobs)
           .await?;

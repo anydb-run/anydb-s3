@@ -1,8 +1,9 @@
 //! S3 `GetObject` and `HeadObject` execution, byte ranges, and streaming SSE-C decryption.
 
+use core::str::from_utf8;
+
 use anydb_obj_s3::Placement;
-use anydb_spi_kv::CdcSource;
-use anydb_spi_kv::KvStore;
+use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{
   ChecksumAlg, DEFAULT_CHUNK_BYTE, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
   ObjStore, ObjStreamStore, RangeSpec, StreamGetReq,
@@ -12,15 +13,16 @@ use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::{
   buf::LocalBuf,
   spawn_local,
-  srv::{Ctx, Response, StatusCode, StreamBody},
+  srv::{ChunkTx, Ctx, Response, StatusCode, StreamBody},
 };
 
 use crate::{
   auth::{CAP_S3_READ, QueryParams, now_ms},
   checksum::{
-    SSEC_CHUNK_HDR_LEN, SSEC_CHUNK_MAGIC, SSEC_SEALED_OVERHEAD, decode_ssec_chunk_header,
-    open_sse_c, open_sse_c_chunk, open_sse_c_chunked_slice, open_sse_c_stored, parse_byte_range,
-    parse_sse_c_headers, ssec_chunk_range_span, ssec_object_aad, ssec_part_aad,
+    SSEC_CHUNK_HDR_LEN, SSEC_CHUNK_MAGIC, SSEC_SEALED_OVERHEAD, SsecChunkSliceReq,
+    decode_ssec_chunk_header, open_sse_c, open_sse_c_chunk, open_sse_c_chunked_slice,
+    open_sse_c_stored, parse_byte_range, parse_sse_c_headers, ssec_chunk_range_span,
+    ssec_object_aad, ssec_part_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ObjectExtraMeta, S3Store},
@@ -42,6 +44,25 @@ struct SsecMpPartSpan {
   is_chunked: bool,
 }
 
+struct SsecMpRangeReq<'a> {
+  obj_key: &'a ObjKey,
+  ssec_key: &'a [u8; 32],
+  part_aad: &'a [u8],
+  span: &'a SsecMpPartSpan,
+  p_start: u64,
+  p_end: u64,
+}
+
+struct SsecMpServeSpec {
+  obj_key: ObjKey,
+  bucket_id: u64,
+  ssec_key: [u8; 32],
+  status: StatusCode,
+  slice_len: u64,
+  range_bounds: Option<(u64, u64)>,
+  total_plain_len: u64,
+}
+
 impl<
   B: KvStore + CdcSource + Clone + 'static,
   O: ObjStore + ObjStreamStore + Clone + 'static,
@@ -51,23 +72,25 @@ impl<
 {
   async fn read_ssec_mp_part_chunk(
     obj: &O,
-    obj_key: &ObjKey,
-    ssec_key: &[u8; 32],
-    part_aad: &[u8],
-    span: &SsecMpPartSpan,
-    p_start: u64,
-    p_end: u64,
-    out_tx: Option<&hio::srv::StreamSender>,
+    req: &SsecMpRangeReq<'_>,
+    out_tx: Option<&ChunkTx>,
     out_buf: &mut Vec<u8>,
   ) -> S3Result<()> {
+    let span = req.span;
     if !span.is_chunked {
       let len = u32::try_from(span.stored_len)
         .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "legacy SSE-C part too large"))?;
       let sealed = obj
-        .range_read(obj_key, RangeSpec { off: span.data_off, len })
+        .range_read(
+          req.obj_key,
+          RangeSpec {
+            off: span.data_off,
+            len,
+          },
+        )
         .await?;
-      let plain = open_sse_c(ssec_key, part_aad, &sealed)?;
-      let slice = &plain[p_start as usize..=p_end as usize];
+      let plain = open_sse_c(req.ssec_key, req.part_aad, &sealed)?;
+      let slice = &plain[req.p_start as usize..=req.p_end as usize];
       if let Some(tx) = out_tx {
         let _ = tx.send(LocalBuf::from_vec(slice.to_vec())).await;
       } else {
@@ -77,8 +100,8 @@ impl<
     }
     let c = u64::from(span.chunk_plain_len);
     let stride = (SSEC_SEALED_OVERHEAD as u64).saturating_add(c);
-    let first_chunk = p_start / c;
-    let last_chunk = p_end / c;
+    let first_chunk = req.p_start / c;
+    let last_chunk = req.p_end / c;
     for idx in first_chunk..=last_chunk {
       let chunk_off = span
         .data_off
@@ -88,17 +111,17 @@ impl<
       let need = SSEC_SEALED_OVERHEAD + expect_plain;
       let sealed = obj
         .range_read(
-          obj_key,
+          req.obj_key,
           RangeSpec {
             off: chunk_off,
             len: need as u32,
           },
         )
         .await?;
-      let plain_chunk = open_sse_c_chunk(ssec_key, part_aad, idx, &sealed)?;
+      let plain_chunk = open_sse_c_chunk(req.ssec_key, req.part_aad, idx, &sealed)?;
       let chunk_base = idx.saturating_mul(c);
-      let lo = p_start.saturating_sub(chunk_base) as usize;
-      let hi = (p_end + 1)
+      let lo = req.p_start.saturating_sub(chunk_base) as usize;
+      let hi = (req.p_end + 1)
         .saturating_sub(chunk_base)
         .min(plain_chunk.len() as u64) as usize;
       if lo < hi {
@@ -118,16 +141,16 @@ impl<
     Ok(())
   }
 
-  async fn serve_ssec_multipart_object(
-    &self,
-    obj_key: ObjKey,
-    bucket_id: u64,
-    ssec_key: [u8; 32],
-    status: StatusCode,
-    slice_len: u64,
-    range_bounds: Option<(u64, u64)>,
-    total_plain_len: u64,
-  ) -> S3Result<Response> {
+  async fn serve_ssec_multipart_object(&self, spec: SsecMpServeSpec) -> S3Result<Response> {
+    let SsecMpServeSpec {
+      obj_key,
+      bucket_id,
+      ssec_key,
+      status,
+      slice_len,
+      range_bounds,
+      total_plain_len,
+    } = spec;
     let head14 = self
       .obj
       .range_read(&obj_key, RangeSpec { off: 0, len: 10 })
@@ -143,7 +166,7 @@ impl<
         },
       )
       .await?;
-    let upload_id = core::str::from_utf8(&uid_and_cnt[..uid_len])
+    let upload_id = from_utf8(&uid_and_cnt[..uid_len])
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "invalid UTF-8 upload id"))?
       .to_owned();
     let count = u32::from_be_bytes([
@@ -233,12 +256,14 @@ impl<
         let part_aad = ssec_part_aad(bucket_id, &upload_id, span.part_num);
         Self::read_ssec_mp_part_chunk(
           &self.obj,
-          &obj_key,
-          &ssec_key,
-          &part_aad,
-          span,
-          p_start,
-          p_end,
+          &SsecMpRangeReq {
+            obj_key: &obj_key,
+            ssec_key: &ssec_key,
+            part_aad: &part_aad,
+            span,
+            p_start,
+            p_end,
+          },
           None,
           &mut out,
         )
@@ -257,12 +282,14 @@ impl<
         let part_aad = ssec_part_aad(bucket_id, &upload_id, span.part_num);
         if let Err(err) = Self::read_ssec_mp_part_chunk(
           &obj,
-          &obj_key,
-          &ssec_key,
-          &part_aad,
-          span,
-          p_start,
-          p_end,
+          &SsecMpRangeReq {
+            obj_key: &obj_key,
+            ssec_key: &ssec_key,
+            part_aad: &part_aad,
+            span,
+            p_start,
+            p_end,
+          },
           Some(&tx),
           &mut unused,
         )
@@ -422,7 +449,13 @@ impl<
         let hdr = if peek_len > 0 {
           self
             .obj
-            .range_read(&obj_key, RangeSpec { off: 0, len: peek_len })
+            .range_read(
+              &obj_key,
+              RangeSpec {
+                off: 0,
+                len: peek_len,
+              },
+            )
             .await?
         } else {
           Vec::new()
@@ -450,11 +483,13 @@ impl<
             let payload = open_sse_c_chunked_slice(
               &ssec.key,
               &base_aad,
-              chunk_plain_len,
-              plain_len,
-              first_chunk,
-              start,
-              end,
+              &SsecChunkSliceReq {
+                chunk_plain_len,
+                plain_len,
+                first_chunk,
+                start,
+                end,
+              },
               &sealed_slice,
             )?;
             Response::from_vec(status, payload)
@@ -516,20 +551,25 @@ impl<
           }
         } else if extra.multipart_parts > 0 && hdr.starts_with(b"SSECMP01") {
           self
-            .serve_ssec_multipart_object(
+            .serve_ssec_multipart_object(SsecMpServeSpec {
               obj_key,
-              res.resource_id,
-              ssec.key,
+              bucket_id: res.resource_id,
+              ssec_key: ssec.key,
               status,
               slice_len,
               range_bounds,
-              cur.size_byte,
-            )
+              total_plain_len: cur.size_byte,
+            })
             .await?
         } else {
           let sealed = self.obj.get(&obj_key).await?.data;
-          let plain =
-            open_sse_c_stored(&ssec.key, res.resource_id, key, extra.multipart_parts, &sealed)?;
+          let plain = open_sse_c_stored(
+            &ssec.key,
+            res.resource_id,
+            key,
+            extra.multipart_parts,
+            &sealed,
+          )?;
           let payload = match range_bounds {
             Some((start, end)) => plain
               .get(start as usize..=end as usize)
@@ -638,8 +678,7 @@ impl<
     let expected_crc = if range_bounds.is_none() && extra.crc32c != 0 {
       let obj_meta = self.obj.head(&obj_key).await?;
       if obj_meta.size_byte != cur.size_byte
-        || (obj_meta.checksum.alg == ChecksumAlg::Crc32c
-          && obj_meta.checksum.value != extra.crc32c)
+        || (obj_meta.checksum.alg == ChecksumAlg::Crc32c && obj_meta.checksum.value != extra.crc32c)
       {
         return Err(S3Error::new(
           S3ErrCode::InternalError,

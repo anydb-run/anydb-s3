@@ -165,8 +165,8 @@ impl<
                 common_li.push(common.clone());
                 last_cursor = Some(common.clone());
               }
-              let skip = extra_meta_prefix_bounds(bucket_id, &common)
-                .map_or_else(Vec::new, |(_, end)| end);
+              let skip =
+                extra_meta_prefix_bounds(bucket_id, &common).map_or_else(Vec::new, |(_, end)| end);
               if skip.is_empty() || skip >= bucket_end {
                 break 'outer;
               }
@@ -274,8 +274,10 @@ impl<
             version_list_object_range(bucket_id, km).0
           }
         }
-        None if !prefix.is_empty() => version_list_prefix_bounds(bucket_id, prefix)
-          .map_or_else(|| version_list_object_range(bucket_id, prefix).0, |(s, _)| s),
+        None if !prefix.is_empty() => version_list_prefix_bounds(bucket_id, prefix).map_or_else(
+          || version_list_object_range(bucket_id, prefix).0,
+          |(s, _)| s,
+        ),
         None => bucket_start.clone(),
       };
       if lower < bucket_start {

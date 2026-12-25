@@ -1,7 +1,9 @@
 //! S3 server-side `CopyObject` operation with versionId, SSE-C, tagging directive, and conditionals.
 
 use anydb_obj_s3::{ObjectCurrentRecord, Placement, key::object_current_key, placement_for};
-use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
+use anydb_spi_kv::{
+  CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::EngineId;
@@ -220,7 +222,7 @@ impl<
           .lock_keys(
             &[lock_key.as_slice()],
             LockMode::Shared,
-            LockWaitPolicy::Wait,
+            LockWaitPolicy::Block,
             None,
           )
           .await?;
@@ -248,16 +250,16 @@ impl<
           })?),
           None => None,
         };
-        let prev_dst_ex = match txn
-          .get(&extra_meta_key(dst_res.resource_id, dst_key), None)
-          .await?
-        {
-          Some(raw) => Some(
-            icode::decode::<ObjectExtraMeta>(&raw)
-              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectExtraMeta"))?,
-          ),
-          None => None,
-        };
+        let prev_dst_ex =
+          match txn
+            .get(&extra_meta_key(dst_res.resource_id, dst_key), None)
+            .await?
+          {
+            Some(raw) => Some(icode::decode::<ObjectExtraMeta>(&raw).map_err(|_| {
+              S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectExtraMeta")
+            })?),
+            None => None,
+          };
         let prev_pair = prev_dst.as_ref().map(|c| (c.clone(), prev_dst_ex));
         if let Err(err) = check_write_preconditions(prev_pair.as_ref(), dst_if_match, dst_if_none) {
           let _ = txn.rollback().await;

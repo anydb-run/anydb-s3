@@ -141,7 +141,9 @@ impl<
             let ok = ObjKey::parse(&obj_key).map_err(|_| ObjErr::InvalidKey)?;
             let chunk = self.obj.range_read(&ok, RangeSpec { off, len }).await?;
             if chunk.is_empty() {
-              return Err(ObjErr::Backend("unexpected empty multipart part range".into()));
+              return Err(ObjErr::Backend(
+                "unexpected empty multipart part range".into(),
+              ));
             }
             state.borrow_mut().part_off += chunk.len() as u64;
             hasher.borrow_mut().update(&chunk);
@@ -259,9 +261,11 @@ impl<
       Vec::new()
     };
     let expected_stored_len = if is_ssec {
-      selected_parts.iter().fold(global_hdr.len() as u64, |acc, (_, sl)| {
-        acc.saturating_add(12).saturating_add(*sl)
-      })
+      selected_parts
+        .iter()
+        .fold(global_hdr.len() as u64, |acc, (_, sl)| {
+          acc.saturating_add(12).saturating_add(*sl)
+        })
     } else {
       total_size
     };
@@ -363,7 +367,7 @@ impl<
           .lock_keys(
             &[lock_key.as_slice(), ukey.as_slice()],
             LockMode::Exclusive,
-            LockWaitPolicy::Wait,
+            LockWaitPolicy::Block,
             None,
           )
           .await
@@ -426,7 +430,7 @@ impl<
               etag_hi,
               placement,
               inline_data: inline_data.clone(),
-              blob_ref,
+              blob_ref: blob_ref.clone(),
               new_blob_entry: blob_entry.clone(),
               extra_rec: extra_rec.clone(),
               prev_cur: prev_cur.as_ref(),

@@ -356,9 +356,8 @@ impl<
         );
         push_unique_fence(kv, fence_li, &old_vk)?;
         if let Some(vraw) = txn.get(&old_vk, None).await? {
-          let old_ver: ObjectVersionRecord = icode::decode(&vraw).map_err(|_| {
-            S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord")
-          })?;
+          let old_ver: ObjectVersionRecord = icode::decode(&vraw)
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
           if let Some(ok) = self
             .dec_blob_ref_in_txn(txn, fence_li, old_ver.blob_ref.as_ref())
             .await?

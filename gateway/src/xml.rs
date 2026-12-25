@@ -426,8 +426,6 @@ pub use crate::xml_version::{
   render_list_parts, render_list_uploads,
 };
 
-/// Renders `DeleteResult` XML (`POST /{bucket}?delete`).
-
 /// One target object inside `DeleteObjects`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteTarget {
@@ -447,7 +445,9 @@ pub struct DeleteObjectsReq {
 }
 
 fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-  haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+  haystack
+    .windows(needle.len())
+    .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn reject_unsafe_xml_decls(xml: &str) -> S3Result<()> {
@@ -463,14 +463,17 @@ fn reject_unsafe_xml_decls(xml: &str) -> S3Result<()> {
 
 fn skip_comment_or_cdata(xml: &str, pos: usize) -> S3Result<Option<usize>> {
   let rest = &xml[pos..];
-  if rest.starts_with("<!--") {
-    let Some(end) = rest[4..].find("-->") else {
-      return Err(S3Error::new(S3ErrCode::MalformedXml, "unclosed XML comment"));
+  if let Some(after) = rest.strip_prefix("<!--") {
+    let Some(end) = after.find("-->") else {
+      return Err(S3Error::new(
+        S3ErrCode::MalformedXml,
+        "unclosed XML comment",
+      ));
     };
     return Ok(Some(pos + 4 + end + 3));
   }
-  if rest.starts_with("<![CDATA[") {
-    let Some(end) = rest[9..].find("]]>") else {
+  if let Some(after) = rest.strip_prefix("<![CDATA[") {
+    let Some(end) = after.find("]]>") else {
       return Err(S3Error::new(
         S3ErrCode::MalformedXml,
         "unclosed XML CDATA section",
@@ -523,9 +526,7 @@ pub(crate) fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a s
       continue;
     }
     let after_lt = &bytes[lt + 1..];
-    if after_lt.starts_with(tag_bytes)
-      && is_tag_boundary(after_lt.get(tag_bytes.len()).copied())
-    {
+    if after_lt.starts_with(tag_bytes) && is_tag_boundary(after_lt.get(tag_bytes.len()).copied()) {
       let gt = find_tag_end(xml, lt + 1 + tag_bytes.len())?;
       if gt > lt && bytes[gt - 1] == b'/' {
         out.push("");
@@ -545,9 +546,7 @@ pub(crate) fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a s
           continue;
         }
         let after_inner = &bytes[inner_lt + 1..];
-        if after_inner.first().copied() == Some(b'/')
-          && after_inner[1..].starts_with(tag_bytes)
-        {
+        if after_inner.first().copied() == Some(b'/') && after_inner[1..].starts_with(tag_bytes) {
           let after_name = &xml[inner_lt + 2 + tag_bytes.len()..];
           let trimmed = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
           if trimmed.starts_with('>') {
@@ -653,7 +652,11 @@ pub fn parse_http_or_iso_secs(raw: &str) -> Option<i64> {
         let day = d_parts[0].parse::<u8>().ok()?;
         let month = parse_month_abbr(d_parts[1])?;
         let y_short = d_parts[2].parse::<i64>().ok()?;
-        let year = if y_short < 70 { 2000 + y_short } else { 1900 + y_short };
+        let year = if y_short < 70 {
+          2000 + y_short
+        } else {
+          1900 + y_short
+        };
         let (h, m, sec) = parse_hms(parts[1])?;
         return unix_secs_from_utc(year, month, day, h, m, sec);
       }
