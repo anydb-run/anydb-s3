@@ -9,7 +9,7 @@ use anydb_spi_kv::{CdcEvent, CdcOp, CdcSource, KvStore};
 use anydb_spi_rel::{IndexRange, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn};
 use anydb_spi_tenant::{AuthSession, sys_table_id};
 use anydb_spi_type::{Datum, EngineId, IndexId, TenantId, Tso};
-use anydb_store::encode_spi_key_col;
+use anydb_store::try_encode_spi_key_col;
 use anydb_tenant::{AccessKeyId, CAP_TENANT_ADMIN, CredentialRecord, PrincipalRecord, TenantPlane};
 
 use crate::error::{S3ErrCode, S3Error, S3Result};
@@ -477,14 +477,17 @@ pub(crate) async fn resolve_s3_credential<S: KvStore + CdcSource + Clone>(
     .await?;
   let shard = anydb_spi_rel::ShardKey::from_u64(tenant_id.get());
   let mut start = Vec::new();
-  encode_spi_key_col(
+  if let Err(err) = try_encode_spi_key_col(
     &[
       Datum::Uint8(tenant_id.get()),
       Datum::Uint2(EngineId::S3.get()),
       Datum::Text(lookup_key),
     ],
     &mut start,
-  );
+  ) {
+    let _ = txn.rollback().await;
+    return Err(err.into());
+  }
   let end = ordkey::prefix_end(&start)
     .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "unbounded credential index range"))?;
   let handle_li = RelIndex::range(
