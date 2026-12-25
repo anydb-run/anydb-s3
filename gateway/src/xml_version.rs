@@ -276,3 +276,30 @@ pub fn parse_notification_xml(bucket: &str, raw: &[u8]) -> S3Result<BucketNotifi
   cfg.validate()?;
   Ok(cfg)
 }
+
+/// Renders `<BucketUsageResult>` XML (`GET /{bucket}?usage`).
+#[must_use]
+pub fn render_bucket_usage_xml(
+  bucket: &str,
+  incarnation: u64,
+  logical_bytes: u64,
+  object_count: u64,
+  pending_delta_bytes: i64,
+  pending_delta_objects: i64,
+) -> String {
+  let mut b1 = Buffer::new();
+  let mut b2 = Buffer::new();
+  let mut b3 = Buffer::new();
+  let mut b4 = Buffer::new();
+  let mut b5 = Buffer::new();
+  format!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+     <BucketUsageResult xmlns=\"{S3_XMLNS}\"><Bucket>{}</Bucket><Incarnation>{}</Incarnation><LogicalBytes>{}</LogicalBytes><ObjectCount>{}</ObjectCount><PendingDeltaBytes>{}</PendingDeltaBytes><PendingDeltaObjects>{}</PendingDeltaObjects></BucketUsageResult>",
+    escape_xml(bucket),
+    b1.format(incarnation),
+    b2.format(logical_bytes),
+    b3.format(object_count),
+    b4.format(pending_delta_bytes),
+    b5.format(pending_delta_objects),
+  )
+}

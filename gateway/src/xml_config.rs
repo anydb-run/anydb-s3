@@ -606,3 +606,40 @@ pub fn render_legal_hold_xml(on: bool) -> String {
     if on { "ON" } else { "OFF" },
   )
 }
+
+/// Parses `<QuotaConfiguration>` XML into `(max_logical_bytes, max_object_count)`.
+pub fn parse_quota_xml(raw: &[u8]) -> S3Result<(u64, u64)> {
+  let text = from_utf8(raw)
+    .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "Quota XML must be UTF-8"))?;
+  if !text.contains("<QuotaConfiguration") {
+    return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <QuotaConfiguration>"));
+  }
+  let max_bytes = match first_tag_text(text, "MaxLogicalBytes")? {
+    Some(s) if !s.is_empty() => s
+      .parse::<u64>()
+      .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid MaxLogicalBytes"))?,
+    _ => 0,
+  };
+  let max_objs = match first_tag_text(text, "MaxObjectCount")? {
+    Some(s) if !s.is_empty() => s
+      .parse::<u64>()
+      .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid MaxObjectCount"))?,
+    _ => 0,
+  };
+  Ok((max_bytes, max_objs))
+}
+
+/// Renders `<QuotaConfiguration>` XML.
+#[must_use]
+pub fn render_quota_xml(max_logical_bytes: u64, max_object_count: u64, incarnation: u64) -> String {
+  let mut b1 = Buffer::new();
+  let mut b2 = Buffer::new();
+  let mut b3 = Buffer::new();
+  format!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+     <QuotaConfiguration xmlns=\"{S3_XMLNS}\"><MaxLogicalBytes>{}</MaxLogicalBytes><MaxObjectCount>{}</MaxObjectCount><Incarnation>{}</Incarnation></QuotaConfiguration>",
+    b1.format(max_logical_bytes),
+    b2.format(max_object_count),
+    b3.format(incarnation),
+  )
+}

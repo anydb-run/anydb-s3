@@ -1,6 +1,7 @@
 //! Shared S3 gateway store, `EngineAdapterSpi`, KV `b'o'` keys, and authorization helpers.
 
 use core::{fmt::Write as _, net::Ipv4Addr};
+use std::rc::Rc;
 
 use anydb_base::crypto::sha256;
 use anydb_obj_s3::{
@@ -26,8 +27,9 @@ use icode::{Decode, Encode};
 use ordkey::{KeyCursor, KeyEncoder, prefix_end};
 
 use crate::{
-  auth::{now_ms, refresh_tenant_state},
+  auth::{CAP_S3_WRITE, now_ms, refresh_tenant_state},
   error::{S3ErrCode, S3Error, S3Result},
+  usage_quota::{S3QuotaLedger, S3QuotaLeaseSpi, S3UsageAccumulator, S3UsageSink},
 };
 
 /// Default bucket resource namespace inside a tenant.
@@ -585,6 +587,8 @@ impl<K: KvStore + Clone> RelAutoId for TenantRel<'_, K> {
 pub struct S3Store<B, O> {
   pub(crate) plane: TenantPlane<B>,
   pub(crate) obj: O,
+  pub(crate) usage: Rc<S3UsageAccumulator>,
+  pub(crate) quota: Rc<S3QuotaLedger>,
 }
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
@@ -592,8 +596,50 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
 {
   /// Builds an `S3Store` backed by `kv` and `obj`.
   pub fn new(kv: B, obj: O) -> S3Result<Self> {
+    Self::new_with_hooks(
+      kv,
+      obj,
+      Rc::new(S3UsageAccumulator::default()),
+      Rc::new(S3QuotaLedger::default()),
+    )
+  }
+
+  /// Builds an `S3Store` with caller-supplied usage accumulator and quota ledger.
+  pub fn new_with_hooks(
+    kv: B,
+    obj: O,
+    usage: Rc<S3UsageAccumulator>,
+    quota: Rc<S3QuotaLedger>,
+  ) -> S3Result<Self> {
     let plane = TenantPlane::new(kv)?;
-    Ok(Self { plane, obj })
+    Ok(Self {
+      plane,
+      obj,
+      usage,
+      quota,
+    })
+  }
+
+  /// Borrows the per-core usage accumulator.
+  #[must_use]
+  pub fn usage(&self) -> &Rc<S3UsageAccumulator> {
+    &self.usage
+  }
+
+  /// Borrows the per-core hard quota ledger.
+  #[must_use]
+  pub fn quota(&self) -> &Rc<S3QuotaLedger> {
+    &self.quota
+  }
+
+  /// Attaches an external usage flush sink (e.g., `engine/usage` channel).
+  pub fn set_usage_sink(&self, sink: Rc<dyn S3UsageSink>) {
+    self.usage.set_sink(sink);
+  }
+
+  /// Attaches an external distributed quota credit lease coordinator.
+  pub fn set_quota_lease_spi(&self, spi: Option<Rc<dyn S3QuotaLeaseSpi>>) {
+    self.quota.set_lease_spi(spi);
   }
 
   /// Borrows the underlying tenant control plane.
@@ -629,6 +675,13 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       return Err(S3Error::new(S3ErrCode::InternalError, "zero bucket resource id"));
     };
     self.plane.sync_gate_cdc().await?;
+    let gate = self.plane.check_gate_fresh(session.tenant_id)?;
+    if (cap.raw() & CAP_S3_WRITE) != 0 && gate.quota_exceeded {
+      return Err(S3Error::new(
+        S3ErrCode::QuotaExceeded,
+        "tenant storage quota exceeded",
+      ));
+    }
     if !self.plane.authorize(session, rid, cap).await? {
       return Err(S3Error::new(
         S3ErrCode::AccessDenied,

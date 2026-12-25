@@ -30,6 +30,7 @@ pub(crate) const CFG_VERSIONING: u8 = 5;
 pub(crate) const CFG_LIFECYCLE: u8 = 6;
 pub(crate) const CFG_ENCRYPTION: u8 = 7;
 pub(crate) const CFG_OBJECT_LOCK: u8 = 8;
+pub(crate) const CFG_QUOTA: u8 = 9;
 
 /// Bucket versioning state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]

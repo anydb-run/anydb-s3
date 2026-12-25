@@ -36,6 +36,8 @@ const BUCKET_SUBRESOURCES: &[&str] = &[
   "lifecycle",
   "encryption",
   "object-lock",
+  "quota",
+  "usage",
 ];
 
 const BUCKET_LIST_PARAMS: &[&str] = &[
@@ -289,6 +291,18 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       (Method::Put, Some(b), None) if query.has("object-lock") => {
         self.store.put_object_lock(&session, b, body_slice).await
       }
+      (Method::Get, Some(b), None) if query.has("quota") => {
+        self.store.get_bucket_quota(&session, b).await
+      }
+      (Method::Put, Some(b), None) if query.has("quota") => {
+        self.store.put_bucket_quota(&session, b, body_slice).await
+      }
+      (Method::Delete, Some(b), None) if query.has("quota") => {
+        self.store.delete_bucket_quota(&session, b).await
+      }
+      (Method::Get, Some(b), None) if query.has("usage") => {
+        self.store.get_bucket_usage(&session, b).await
+      }
       (Method::Get, Some(b), None) if query.has("uploads") => {
         self.store.list_multipart_uploads(&session, b, &query).await
       }
@@ -458,6 +472,12 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
   /// Returns the bound socket address (useful when binding port `0`).
   pub fn local_addr(&self) -> IoResult<SocketAddr> {
     self.server.local_addr()
+  }
+
+  /// Borrows the underlying [`S3Store`] (for wiring usage sinks, quota lease SPIs, or explicit flush).
+  #[must_use]
+  pub fn store(&self) -> &S3Store<B, O> {
+    self.gateway.store()
   }
 
   /// Serves incoming S3 HTTP/1.1 connections until `stop` triggers.

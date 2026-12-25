@@ -23,6 +23,7 @@ use crate::{
     bucket_cfg_range, is_valid_bucket_name, mp_part_range, mp_upload_bucket_range,
     push_unique_fence, s3_hub, version_meta_bucket_range,
   },
+  usage_quota::QuotaScopeKey,
   xml::{BucketXmlEntry, render_list_buckets},
   xml_version::{parse_notification_xml, render_notification_config},
 };
@@ -272,6 +273,11 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       .plane
       .retire_resource(&hub, session, res.resource_id, false)
       .await?;
+    self.quota.evict_bucket(QuotaScopeKey {
+      tenant_id: session.tenant_id,
+      bucket_id: res.resource_id,
+      incarnation: res.incarnation,
+    });
     Ok(Response::new(StatusCode::NO_CONTENT))
   }
 

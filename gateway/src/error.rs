@@ -102,6 +102,8 @@ pub enum S3ErrCode {
   MethodNotAllowed,
   /// Operation not implemented (`501`).
   NotImplemented,
+  /// Bucket or tenant storage quota exceeded (`507`).
+  QuotaExceeded,
   /// Backend temporarily unavailable or conflicted (`503`).
   ServiceUnavailable,
   /// Internal gateway or storage failure (`500`).
@@ -154,6 +156,7 @@ impl S3ErrCode {
       Self::MissingSecurityHeader => "MissingSecurityHeader",
       Self::MethodNotAllowed => "MethodNotAllowed",
       Self::NotImplemented => "NotImplemented",
+      Self::QuotaExceeded => "QuotaExceeded",
       Self::ServiceUnavailable => "ServiceUnavailable",
       Self::InternalError => "InternalError",
     }
@@ -202,6 +205,7 @@ impl S3ErrCode {
       | Self::MissingSecurityHeader => StatusCode::BAD_REQUEST,
       Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
       Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
+      Self::QuotaExceeded => StatusCode::from_u16(507),
       Self::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
       Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
     }

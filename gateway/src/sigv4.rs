@@ -522,7 +522,8 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
       "zero principal id is invalid",
     ));
   };
-  if TenantAuthSpi::check_gate(plane, tenant_id).blocks_engine(EngineId::S3) {
+  let gate = TenantAuthSpi::check_gate(plane, tenant_id);
+  if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
     return Err(S3Error::new(
       S3ErrCode::AccessDenied,
       "S3 engine disabled or tenant suspended",

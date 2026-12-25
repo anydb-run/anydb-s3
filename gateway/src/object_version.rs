@@ -27,6 +27,7 @@ use crate::{
     object_version_range, push_unique_fence, version_meta_key,
   },
   object::build_event_payload,
+  usage_ops::UsageDeltaSummary,
   xml::{format_http_date_ms, format_iso8601_ms},
   xml_config::parse_tagging_header,
 };
@@ -428,6 +429,12 @@ pub(crate) struct WriteObjectSpec<'a> {
   pub etag_str: &'a str,
 }
 
+pub(crate) struct WriteObjectOutcome {
+  pub version_id: String,
+  pub orphan_blobs: Vec<ObjKey>,
+  pub delta: UsageDeltaSummary,
+}
+
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
   S3Store<B, O>
 {
@@ -548,7 +555,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     txn: &mut B::Txn,
     fence_li: &mut Vec<ShardFence>,
     spec: WriteObjectSpec<'_>,
-  ) -> S3Result<(String, Vec<ObjKey>)> {
+  ) -> S3Result<WriteObjectOutcome> {
     let WriteObjectSpec {
       versioning,
       bucket_id,
@@ -589,6 +596,11 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
 
     let hlc_ms = now.max(prev_hlc);
     let next_seq = prev_seq.saturating_add(1);
+    let new_bytes = i64::try_from(size_byte).unwrap_or(i64::MAX);
+    let meta_unit = i64::try_from(key.len()).unwrap_or(0).saturating_add(64);
+    let mut delta_logical_bytes = new_bytes;
+    let mut delta_obj_cnt = 1i64;
+
     let version_id = match versioning {
       BucketVersioningState::Unversioned | BucketVersioningState::Suspended => {
         // Replace any existing `"null"` version and release its blob if unreferenced.
@@ -596,6 +608,11 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         if let Some(raw_vm) = txn.get(&null_vm_key, None).await? {
           let old_vm: ObjectVersionMeta = icode::decode(&raw_vm)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
+          if !old_vm.is_delete_marker {
+            let old_b = i64::try_from(old_vm.size_byte).unwrap_or(i64::MAX);
+            delta_logical_bytes = new_bytes.saturating_sub(old_b);
+            delta_obj_cnt = 0;
+          }
           let old_vk = object_version_key(bucket_id, key, old_vm.hlc_ms, 0, old_vm.seq);
           push_unique_fence(kv, fence_li, &old_vk)?;
           if let Some(old_vraw) = txn.get(&old_vk, None).await?
@@ -611,11 +628,16 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           txn.delete(null_vm_key)?;
         } else if versioning == BucketVersioningState::Unversioned
           && let Some(pc) = prev_cur
-          && let Some(ok) = self
+        {
+          let old_b = i64::try_from(pc.size_byte).unwrap_or(i64::MAX);
+          delta_logical_bytes = new_bytes.saturating_sub(old_b);
+          delta_obj_cnt = 0;
+          if let Some(ok) = self
             .dec_blob_ref_in_txn(txn, fence_li, pc.blob_ref.as_ref())
             .await?
-        {
-          orphan_blobs.push(ok);
+          {
+            orphan_blobs.push(ok);
+          }
         }
         if versioning == BucketVersioningState::Suspended {
           String::from("null")
@@ -702,6 +724,14 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       },
     )?;
 
-    Ok((version_id, orphan_blobs))
+    Ok(WriteObjectOutcome {
+      version_id,
+      orphan_blobs,
+      delta: UsageDeltaSummary {
+        logical_bytes: delta_logical_bytes,
+        obj_cnt: delta_obj_cnt,
+        meta_bytes: delta_obj_cnt.saturating_mul(meta_unit),
+      },
+    })
   }
 }

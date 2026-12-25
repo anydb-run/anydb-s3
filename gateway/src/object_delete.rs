@@ -22,6 +22,7 @@ use crate::{
   },
   object::{build_event_payload, validate_object_key},
   object_version::{enforce_delete_lock, format_version_id},
+  usage_ops::UsageDeltaSummary,
   xml::{DeletedXmlEntry, parse_delete_xml, render_delete_objects},
 };
 
@@ -30,6 +31,7 @@ struct DeleteOutcome {
   deleted_version_id: Option<String>,
   delete_marker: bool,
   delete_marker_version_id: Option<String>,
+  delta: UsageDeltaSummary,
 }
 
 struct DeleteCtx<'a> {
@@ -192,14 +194,27 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         },
       )?;
 
+      let delta = if vm.is_delete_marker {
+        UsageDeltaSummary::default()
+      } else {
+        let meta_unit = i64::try_from(spec.key.len()).unwrap_or(0).saturating_add(64);
+        UsageDeltaSummary {
+          logical_bytes: -(i64::try_from(vm.size_byte).unwrap_or(i64::MAX)),
+          obj_cnt: -1,
+          meta_bytes: -meta_unit,
+        }
+      };
+
       return Ok(DeleteOutcome {
         deleted_version_id: Some(vm.version_id.clone()),
         delete_marker: vm.is_delete_marker,
         delete_marker_version_id: vm.is_delete_marker.then_some(vm.version_id),
+        delta,
       });
     }
 
     if spec.versioning == BucketVersioningState::Unversioned {
+      let mut delta = UsageDeltaSummary::default();
       if let Some(raw) = txn.get(&cur_key, None).await? {
         let cur: ObjectCurrentRecord = icode::decode(&raw)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
@@ -211,6 +226,12 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           None => None,
         };
         enforce_delete_lock(spec.bypass_governance, ex.as_ref(), spec.now)?;
+        let meta_unit = i64::try_from(spec.key.len()).unwrap_or(0).saturating_add(64);
+        delta = UsageDeltaSummary {
+          logical_bytes: -(i64::try_from(cur.size_byte).unwrap_or(i64::MAX)),
+          obj_cnt: -1,
+          meta_bytes: -meta_unit,
+        };
         if let Some(ok) = self
           .dec_blob_ref_in_txn(txn, fence_li, cur.blob_ref.as_ref())
           .await?
@@ -257,10 +278,14 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           },
         )?;
       }
-      return Ok(DeleteOutcome::default());
+      return Ok(DeleteOutcome {
+        delta,
+        ..DeleteOutcome::default()
+      });
     }
 
     // Enabled or Suspended versioning: insert a delete marker and clear `ObjectCurrent`.
+    let mut delta = UsageDeltaSummary::default();
     let mut prev_seq = 0u64;
     let mut prev_hlc = 0u64;
     if let Some((_, next_ver, _)) = self
@@ -288,6 +313,14 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       if let Some(vm_raw) = txn.get(&null_vm_key, None).await?
         && let Ok(old_vm) = icode::decode::<ObjectVersionMeta>(&vm_raw)
       {
+        if !old_vm.is_delete_marker {
+          let meta_unit = i64::try_from(spec.key.len()).unwrap_or(0).saturating_add(64);
+          delta = UsageDeltaSummary {
+            logical_bytes: -(i64::try_from(old_vm.size_byte).unwrap_or(i64::MAX)),
+            obj_cnt: -1,
+            meta_bytes: -meta_unit,
+          };
+        }
         let old_vk = object_version_key(spec.bucket_id, spec.key, old_vm.hlc_ms, 0, old_vm.seq);
         push_unique_fence(kv, fence_li, &old_vk)?;
         if let Some(vraw) = txn.get(&old_vk, None).await?
@@ -360,6 +393,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       deleted_version_id: None,
       delete_marker: true,
       delete_marker_version_id: Some(dm_vid),
+      delta,
     })
   }
 
@@ -415,6 +449,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     };
     if !fence_li.is_empty() {
       txn.commit(&fence_li, None).await?;
+      self.record_delete_usage(session.tenant_id, &res, outcome.delta, now);
     } else {
       txn.rollback().await?;
     }
@@ -461,6 +496,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let mut orphan_li = Vec::new();
     let mut deleted_li = Vec::with_capacity(req.target_li.len());
     let mut err_li = Vec::new();
+    let mut total_delta = UsageDeltaSummary::default();
 
     for target in &req.target_li {
       validate_object_key(&target.key)?;
@@ -483,17 +519,27 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         )
         .await
       {
-        Ok(outcome) => deleted_li.push(DeletedXmlEntry {
-          key: target.key.clone(),
-          version_id: outcome.deleted_version_id,
-          delete_marker: outcome.delete_marker,
-          delete_marker_version_id: outcome.delete_marker_version_id,
-        }),
+        Ok(outcome) => {
+          total_delta.logical_bytes = total_delta
+            .logical_bytes
+            .saturating_add(outcome.delta.logical_bytes);
+          total_delta.obj_cnt = total_delta.obj_cnt.saturating_add(outcome.delta.obj_cnt);
+          total_delta.meta_bytes = total_delta
+            .meta_bytes
+            .saturating_add(outcome.delta.meta_bytes);
+          deleted_li.push(DeletedXmlEntry {
+            key: target.key.clone(),
+            version_id: outcome.deleted_version_id,
+            delete_marker: outcome.delete_marker,
+            delete_marker_version_id: outcome.delete_marker_version_id,
+          });
+        }
         Err(err) => err_li.push((target.key.clone(), err.code(), err.message().to_owned())),
       }
     }
     if !fence_li.is_empty() {
       txn.commit(&fence_li, None).await?;
+      self.record_delete_usage(session.tenant_id, &res, total_delta, now);
     } else {
       txn.rollback().await?;
     }

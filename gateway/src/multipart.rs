@@ -28,7 +28,7 @@ use crate::{
     push_unique_fence, scoped_obj_key,
   },
   object::validate_object_key,
-  object_version::{WriteObjectSpec, extract_put_headers},
+  object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
   xml::{parse_complete_multipart_xml, render_complete_multipart, render_create_multipart},
 };
 
@@ -399,6 +399,11 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let part_cnt = u32::try_from(selected_parts.len()).unwrap_or(u32::MAX);
     let etag_str = format_etag_str(etag_hi, etag_lo, part_cnt);
 
+    let now = now_ms();
+    let quota_guard = self
+      .reserve_write_quota(session, &res, total_size, 1, now)
+      .await?;
+
     let (placement, inline_data, blob_entry, new_obj_key, crc) = if !upload.sse_c_alg.is_empty() {
       let mut sealed_parts = Vec::with_capacity(selected_parts.len());
       for p in &selected_parts {
@@ -525,9 +530,8 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
 
     let versioning = self.load_versioning_state(bucket_id).await?;
     let cur_key = object_current_key(bucket_id, key);
-    let now = now_ms();
 
-    let commit_res: S3Result<(String, Vec<ObjKey>)> = async {
+    let commit_res: S3Result<(WriteObjectOutcome, Vec<ObjKey>)> = async {
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
       let prev_cur = match txn.get(&cur_key, None).await? {
@@ -573,7 +577,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         version_id: String::new(),
       };
 
-      let (version_id, mut old_blobs) = self
+      let outcome = self
         .write_object_records_in_txn(
           &mut txn,
           &mut fence_li,
@@ -602,6 +606,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       let ukey = mp_upload_key(bucket_id, upload_id);
       push_unique_fence(kv, &mut fence_li, &ukey)?;
       txn.delete(ukey)?;
+      let mut part_blobs = Vec::new();
       for pair in all_part_pairs {
         push_unique_fence(kv, &mut fence_li, &pair.key)?;
         txn.delete(pair.key)?;
@@ -609,25 +614,30 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           && !rec.obj_key.is_empty()
           && let Ok(ok) = ObjKey::parse(&rec.obj_key)
         {
-          old_blobs.push(ok);
+          part_blobs.push(ok);
         }
       }
 
       txn.commit(&fence_li, None).await?;
-      Ok((version_id, old_blobs))
+      Ok((outcome, part_blobs))
     }
     .await;
 
     match commit_res {
-      Ok((version_id, part_blobs)) => {
+      Ok((mut outcome, mut part_blobs)) => {
+        if let Some(guard) = quota_guard {
+          guard.commit(outcome.delta.logical_bytes, outcome.delta.obj_cnt, now);
+        }
+        self.record_write_usage(session.tenant_id, &res, outcome.delta, 0, now);
+        part_blobs.append(&mut outcome.orphan_blobs);
         self.delete_orphan_blobs(part_blobs).await;
         let xml = render_complete_multipart(bucket, key, &etag_str);
         let mut resp = Response::new(StatusCode::OK)
           .header("content-type", "application/xml")
           .header("etag", format!("\"{etag_str}\""))
           .body(xml.into_bytes());
-        if !version_id.is_empty() {
-          resp = resp.header("x-amz-version-id", version_id);
+        if !outcome.version_id.is_empty() {
+          resp = resp.header("x-amz-version-id", outcome.version_id);
         }
         if !upload.sse_alg.is_empty() {
           resp = resp.header("x-amz-server-side-encryption", upload.sse_alg);

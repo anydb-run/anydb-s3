@@ -443,7 +443,7 @@ pub(crate) async fn resolve_s3_credential<S: KvStore + CdcSource + Clone>(
   }
   refresh_tenant_state(plane, tenant_id).await?;
   let gate = plane.check_gate_fresh(tenant_id)?;
-  if gate.blocks_engine(EngineId::S3) {
+  if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
     return Err(S3Error::new(
       S3ErrCode::AccessDenied,
       "S3 engine disabled or tenant suspended",

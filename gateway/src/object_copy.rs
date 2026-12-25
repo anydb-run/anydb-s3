@@ -18,7 +18,7 @@ use crate::{
     format_etag_str, push_unique_fence, scoped_obj_key,
   },
   object::{check_write_preconditions, validate_object_key},
-  object_version::{WriteObjectSpec, check_read_preconditions, extract_put_headers},
+  object_version::{WriteObjectOutcome, WriteObjectSpec, check_read_preconditions, extract_put_headers},
   xml::render_copy_object,
   xml_config::parse_tagging_header,
 };
@@ -163,9 +163,13 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         )
       };
 
+    let quota_guard = self
+      .reserve_write_quota(session, &dst_res, final_size, 1, now)
+      .await?;
+
     let kv = self.plane.store();
     let dst_cur_key = object_current_key(dst_res.resource_id, dst_key);
-    let commit_res: S3Result<(String, Vec<ObjKey>)> = async {
+    let commit_res: S3Result<WriteObjectOutcome> = async {
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
       let prev_dst = match txn.get(&dst_cur_key, None).await? {
@@ -299,9 +303,13 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     .await;
 
     match commit_res {
-      Ok((version_id, old_blobs)) => {
-        if !old_blobs.is_empty() {
-          self.delete_orphan_blobs(old_blobs).await;
+      Ok(outcome) => {
+        if let Some(guard) = quota_guard {
+          guard.commit(outcome.delta.logical_bytes, outcome.delta.obj_cnt, now);
+        }
+        self.record_write_usage(session.tenant_id, &dst_res, outcome.delta, 0, now);
+        if !outcome.orphan_blobs.is_empty() {
+          self.delete_orphan_blobs(outcome.orphan_blobs).await;
         }
         let etag_out = format_etag_str(
           final_etag_hi,
@@ -317,8 +325,8 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           .header("content-type", "application/xml")
           .header("etag", format!("\"{etag_out}\""))
           .body(xml.into_bytes());
-        if !version_id.is_empty() {
-          resp = resp.header("x-amz-version-id", version_id);
+        if !outcome.version_id.is_empty() {
+          resp = resp.header("x-amz-version-id", outcome.version_id);
         }
         if let Some(sv) = src_ex_opt.as_ref().filter(|e| !e.version_id.is_empty()) {
           resp = resp.header("x-amz-copy-source-version-id", sv.version_id.clone());
