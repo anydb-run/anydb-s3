@@ -7,7 +7,6 @@ use core::{
   task::{Context, Poll, Waker},
   time::Duration,
 };
-use std::net::SocketAddr;
 
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -19,7 +18,7 @@ use anydb_spi_rel::{RelRow, SpiRowCodec};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{EngineId, EngineMask, RowCodec, RowScratch, TenantId};
 use anydb_tenant::TenantPlane;
-use common::{HttpResp, setup_tenant_owner};
+use common::{send_signed, setup_tenant_owner};
 use hio::{spawn_local, time::sleep};
 
 struct TenantSetup {
@@ -32,17 +31,6 @@ impl TenantSetup {
   fn creds(&self) -> (&str, &[u8]) {
     (&self.ak, &self.sk)
   }
-}
-
-async fn send_signed(
-  addr: SocketAddr,
-  host: &str,
-  method: &str,
-  target: &str,
-  creds: (&str, &[u8]),
-  body: &[u8],
-) -> HttpResp {
-  common::send_signed(addr, host, method, target, creds, &[], body).await
 }
 
 async fn setup_tenant(
@@ -112,13 +100,13 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
   let host1 = addr1.to_string();
 
   assert_eq!(
-    send_signed(addr1, &host1, "PUT", "/shared", t1.creds(), b"")
+    send_signed(addr1, &host1, "PUT", "/shared", t1.creds(), &[], b"")
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(addr1, &host1, "PUT", "/shared", t2.creds(), b"")
+    send_signed(addr1, &host1, "PUT", "/shared", t2.creds(), &[], b"")
       .await
       .status,
     200
@@ -130,6 +118,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "PUT",
       "/shared/secret.txt",
       t2.creds(),
+      &[],
       b"tenant2-secret"
     )
     .await
@@ -137,7 +126,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     200
   );
   assert_eq!(
-    send_signed(addr1, &host1, "PUT", "/t1-only", t1.creds(), b"")
+    send_signed(addr1, &host1, "PUT", "/t1-only", t1.creds(), &[], b"")
       .await
       .status,
     200
@@ -149,6 +138,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "PUT",
       "/t1-only/doc.txt",
       t1.creds(),
+      &[],
       b"keep"
     )
     .await
@@ -165,6 +155,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "PUT",
       "/shared?notification",
       t1.creds(),
+      &[],
       notify_xml
     )
     .await
@@ -177,6 +168,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     "GET",
     "/shared?notification",
     t1.creds(),
+    &[],
     b"",
   )
   .await;
@@ -190,6 +182,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "PUT",
       "/shared/events/item.json",
       t1.creds(),
+      &[],
       b"{}"
     )
     .await
@@ -203,6 +196,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "DELETE",
       "/shared/events/item.json",
       t1.creds(),
+      &[],
       b""
     )
     .await
@@ -235,6 +229,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
         "PUT",
         &format!("/shared/{key}"),
         t1.creds(),
+        &[],
         b"x"
       )
       .await
@@ -248,6 +243,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     "GET",
     "/shared?list-type=2&prefix=logs%2F&delimiter=%2F&max-keys=2",
     t1.creds(),
+    &[],
     b"",
   )
   .await;
@@ -275,6 +271,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       uri_encode(tok, true)
     ),
     t1.creds(),
+    &[],
     b"",
   )
   .await;
@@ -293,6 +290,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     "POST",
     "/shared/events/mp.bin?uploads",
     t1.creds(),
+    &[],
     b"",
   )
   .await;
@@ -309,6 +307,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     "PUT",
     &format!("/shared/events/mp.bin?partNumber=1&uploadId={upload_id}"),
     t1.creds(),
+    &[],
     &p1_data,
   )
   .await;
@@ -320,6 +319,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     "PUT",
     &format!("/shared/events/mp.bin?partNumber=2&uploadId={upload_id}"),
     t1.creds(),
+    &[],
     &p2_data,
   )
   .await;
@@ -332,6 +332,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     "GET",
     &format!("/shared/events/mp.bin?uploadId={upload_id}"),
     t1.creds(),
+    &[],
     b"",
   )
   .await;
@@ -349,6 +350,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "POST",
       &format!("/shared/events/mp.bin?uploadId={upload_id}"),
       t1.creds(),
+      &[],
       comp_xml.as_bytes()
     )
     .await
@@ -369,6 +371,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     "POST",
     "/shared/aborted.bin?uploads",
     t1.creds(),
+    &[],
     b"",
   )
   .await;
@@ -382,6 +385,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "PUT",
       &format!("/shared/aborted.bin?partNumber=1&uploadId={abort_id}"),
       t1.creds(),
+      &[],
       &p1_data
     )
     .await
@@ -395,6 +399,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "DELETE",
       &format!("/shared/aborted.bin?uploadId={abort_id}"),
       t1.creds(),
+      &[],
       b""
     )
     .await
@@ -408,6 +413,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "GET",
       &format!("/shared/aborted.bin?uploadId={abort_id}"),
       t1.creds(),
+      &[],
       b""
     )
     .await
@@ -415,7 +421,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     404
   );
 
-  let del_nonempty = send_signed(addr1, &host1, "DELETE", "/shared", t1.creds(), b"").await;
+  let del_nonempty = send_signed(addr1, &host1, "DELETE", "/shared", t1.creds(), &[], b"").await;
   assert_eq!(del_nonempty.status, 409);
   assert!(
     del_nonempty
@@ -430,6 +436,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
       "POST",
       "/t1-only?delete",
       t1.creds(),
+      &[],
       b"<Delete><Object><Key>doc.txt</Key></Object></Delete>"
     )
     .await
@@ -437,7 +444,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     200
   );
   assert_eq!(
-    send_signed(addr1, &host1, "DELETE", "/t1-only", t1.creds(), b"")
+    send_signed(addr1, &host1, "DELETE", "/t1-only", t1.creds(), &[], b"")
       .await
       .status,
     204
@@ -469,6 +476,7 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     "GET",
     "/shared/events/mp.bin",
     t1.creds(),
+    &[],
     b"",
   )
   .await;
@@ -477,9 +485,17 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
   assert_eq!(&mp_get.body[..20 * 1024], p1_data.as_slice());
   assert_eq!(&mp_get.body[20 * 1024..], p2_data.as_slice());
   assert_eq!(
-    send_signed(addr2, &host2, "GET", "/shared/secret.txt", t2.creds(), b"")
-      .await
-      .body,
+    send_signed(
+      addr2,
+      &host2,
+      "GET",
+      "/shared/secret.txt",
+      t2.creds(),
+      &[],
+      b""
+    )
+    .await
+    .body,
     b"tenant2-secret"
   );
 
@@ -490,7 +506,16 @@ async fn s3_gateway_notifications_listing_multipart_and_restart_durability() {
     })
     .await
     .unwrap();
-  let t2_blocked = send_signed(addr2, &host2, "GET", "/shared/secret.txt", t2.creds(), b"").await;
+  let t2_blocked = send_signed(
+    addr2,
+    &host2,
+    "GET",
+    "/shared/secret.txt",
+    t2.creds(),
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(t2_blocked.status, 403);
   assert!(t2_blocked.body_str().contains("<Code>AccessDenied</Code>"));
 

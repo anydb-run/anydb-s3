@@ -2,8 +2,6 @@
 
 mod common;
 
-use std::net::SocketAddr;
-
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
@@ -15,7 +13,7 @@ use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{ListPageReq, ObjStore};
 use anydb_spi_type::{EngineId, EngineMask};
 use anydb_tenant::TenantPlane;
-use common::{HttpResp, SignedHttpReq, send_req, setup_tenant_owner};
+use common::{SignedHttpReq, send_req, send_signed, setup_tenant_owner};
 use hio::spawn_local;
 
 struct TenantSetup {
@@ -28,28 +26,6 @@ impl TenantSetup {
   fn creds(&self) -> (&str, &[u8]) {
     (&self.ak, &self.sk)
   }
-}
-
-async fn send_signed(
-  addr: SocketAddr,
-  host: &str,
-  method: &str,
-  target: &str,
-  creds: (&str, &[u8]),
-  body: &[u8],
-) -> HttpResp {
-  common::send_signed(addr, host, method, target, creds, &[], body).await
-}
-
-async fn send_signed_hdrs(
-  addr: SocketAddr,
-  host: &str,
-  method: &str,
-  target: &str,
-  creds: (&str, &[u8]),
-  extra_headers: &[(&str, &str)],
-) -> HttpResp {
-  common::send_signed(addr, host, method, target, creds, extra_headers, b"").await
 }
 
 #[hio::test]
@@ -86,7 +62,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
 
   // 3. Concurrent If-None-Match: * and If-Match race (inline <=16KiB AND out-of-line >16KiB).
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/race-bkt", t1.creds(), b"")
+    send_signed(addr, &host, "PUT", "/race-bkt", t1.creds(), &[], b"")
       .await
       .status,
     200
@@ -202,6 +178,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     "HEAD",
     "/race-bkt/inm-large.bin",
     t1.creds(),
+    &[],
     b"",
   )
   .await
@@ -276,6 +253,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     "GET",
     "/race-bkt/inm-large.bin",
     t1.creds(),
+    &[],
     b"",
   )
   .await;
@@ -284,18 +262,27 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
 
   // 4. Out-of-bounds Range 416 cases (0-byte object, start==len, start>end, -0, malformed).
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/race-bkt/empty.bin", t1.creds(), b"")
-      .await
-      .status,
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/race-bkt/empty.bin",
+      t1.creds(),
+      &[],
+      b""
+    )
+    .await
+    .status,
     200
   );
-  let r_empty = send_signed_hdrs(
+  let r_empty = send_signed(
     addr,
     &host,
     "GET",
     "/race-bkt/empty.bin",
     t1.creds(),
     &[("Range", "bytes=0-0")],
+    b"",
   )
   .await;
   assert_eq!(r_empty.status, 416);
@@ -308,6 +295,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
       "PUT",
       "/race-bkt/small.bin",
       t1.creds(),
+      &[],
       b"0123456789"
     )
     .await
@@ -315,25 +303,27 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     200
   );
   for bad_range in ["bytes=10-", "bytes=8-3", "bytes=-0", "bytes=abc-def"] {
-    let r = send_signed_hdrs(
+    let r = send_signed(
       addr,
       &host,
       "GET",
       "/race-bkt/small.bin",
       t1.creds(),
       &[("Range", bad_range)],
+      b"",
     )
     .await;
     assert_eq!(r.status, 416, "range {bad_range} must return 416");
     assert_eq!(r.header("content-range"), Some("bytes */10"));
   }
-  let r_big_oob = send_signed_hdrs(
+  let r_big_oob = send_signed(
     addr,
     &host,
     "GET",
     "/race-bkt/inm-large.bin",
     t1.creds(),
     &[("Range", "bytes=28672-")],
+    b"",
   )
   .await;
   assert_eq!(r_big_oob.status, 416);
@@ -352,6 +342,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     "POST",
     "/race-bkt/abort-release.bin?uploads",
     t1.creds(),
+    &[],
     b"",
   )
   .await;
@@ -367,6 +358,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     "PUT",
     &format!("/race-bkt/abort-release.bin?partNumber=1&uploadId={abort_uid}"),
     t1.creds(),
+    &[],
     &part_20k,
   )
   .await;
@@ -377,6 +369,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     "PUT",
     &format!("/race-bkt/abort-release.bin?partNumber=2&uploadId={abort_uid}"),
     t1.creds(),
+    &[],
     &part_20k,
   )
   .await;
@@ -400,6 +393,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
       "DELETE",
       &format!("/race-bkt/abort-release.bin?uploadId={abort_uid}"),
       t1.creds(),
+      &[],
       b""
     )
     .await
@@ -438,6 +432,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
       "GET",
       &format!("/race-bkt/abort-release.bin?uploadId={abort_uid}"),
       t1.creds(),
+      &[],
       b""
     )
     .await
@@ -451,6 +446,7 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
       "PUT",
       &format!("/race-bkt/abort-release.bin?partNumber=3&uploadId={abort_uid}"),
       t1.creds(),
+      &[],
       b"late"
     )
     .await

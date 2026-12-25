@@ -210,20 +210,18 @@ async fn checksums_md5_and_aws_chunked_streaming() {
   );
 
   // Content-MD5 verification against known RFC1321 digest of "hello": `XUFAKrxLKna5cZ2REBfFkg==`.
-  assert_eq!(
-    send_signed(
-      addr,
-      &host,
-      "PUT",
-      "/csum-bkt/bad-b64",
-      creds,
-      &[("Content-MD5", "not!base64")],
-      b"hello"
-    )
-    .await
-    .status,
-    400
-  );
+  let bad_b64 = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/csum-bkt/bad-b64",
+    creds,
+    &[("Content-MD5", "not!base64")],
+    b"hello",
+  )
+  .await;
+  assert_eq!(bad_b64.status, 400);
+  assert!(bad_b64.body_str().contains("<Code>InvalidDigest</Code>"));
   let bad_md5 = send_signed(
     addr,
     &host,
@@ -279,6 +277,7 @@ async fn checksums_md5_and_aws_chunked_streaming() {
     )
     .await;
     assert_eq!(bad.status, 400);
+    assert!(bad.body_str().contains("<Code>BadDigest</Code>"));
     let ok = send_signed(
       addr,
       &host,
@@ -378,7 +377,13 @@ async fn checksums_md5_and_aws_chunked_streaming() {
     bad_chunk,
   ]
   .concat();
-  assert_eq!(send_raw(addr, &bad_wire, false).await.status, 403);
+  let bad_chunk_resp = send_raw(addr, &bad_wire, false).await;
+  assert_eq!(bad_chunk_resp.status, 403);
+  assert!(
+    bad_chunk_resp
+      .body_str()
+      .contains("<Code>SignatureDoesNotMatch</Code>")
+  );
 
   // Unsigned trailer chunked (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`) decodes payload & checks trailer.
   let unsigned_body = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
@@ -453,12 +458,9 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
       .status,
     204
   );
-  assert_eq!(
-    send_signed(addr, &host, "GET", "/cfg-bkt?tagging", creds, &[], b"")
-      .await
-      .status,
-    404
-  );
+  let missing_tag = send_signed(addr, &host, "GET", "/cfg-bkt?tagging", creds, &[], b"").await;
+  assert_eq!(missing_tag.status, 404);
+  assert!(missing_tag.body_str().contains("<Code>NoSuchTagSet</Code>"));
 
   // Policy + PolicyStatus + PublicAccessBlock enforcement.
   let pab_xml = b"<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
@@ -477,20 +479,18 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
     200
   );
   let public_policy = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cfg-bkt/*"}]}"#;
-  assert_eq!(
-    send_signed(
-      addr,
-      &host,
-      "PUT",
-      "/cfg-bkt?policy",
-      creds,
-      &[],
-      public_policy
-    )
-    .await
-    .status,
-    403
-  );
+  let blocked_pol = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/cfg-bkt?policy",
+    creds,
+    &[],
+    public_policy,
+  )
+  .await;
+  assert_eq!(blocked_pol.status, 403);
+  assert!(blocked_pol.body_str().contains("<Code>AccessDenied</Code>"));
   assert_eq!(
     send_signed(
       addr,
@@ -554,6 +554,10 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
     false,
   ).await;
   assert_eq!(opt_vhost.status, 200);
+  assert_eq!(
+    opt_vhost.header("access-control-allow-origin"),
+    Some("https://app.example")
+  );
   let opt_bad = send_raw(
     addr,
     format!(
@@ -562,22 +566,25 @@ async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
     false,
   ).await;
   assert_eq!(opt_bad.status, 403);
+  assert!(opt_bad.body_str().contains("<Code>AccessDenied</Code>"));
 
   // Standard object headers, x-amz-meta 2KiB limit, object tagging, conditionals, response-* overrides.
   let huge_meta = "x".repeat(2100);
-  assert_eq!(
-    send_signed(
-      addr,
-      &host,
-      "PUT",
-      "/cfg-bkt/too-big",
-      creds,
-      &[("x-amz-meta-big", &huge_meta)],
-      b"v"
-    )
-    .await
-    .status,
-    400
+  let too_big_meta = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/cfg-bkt/too-big",
+    creds,
+    &[("x-amz-meta-big", &huge_meta)],
+    b"v",
+  )
+  .await;
+  assert_eq!(too_big_meta.status, 400);
+  assert!(
+    too_big_meta
+      .body_str()
+      .contains("<Code>MetadataTooLarge</Code>")
   );
   assert_eq!(
     send_signed(

@@ -2,10 +2,7 @@
 
 mod common;
 
-use std::{
-  net::SocketAddr,
-  time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -16,7 +13,7 @@ use anydb_s3_gateway::{
 };
 use anydb_spi_type::EngineMask;
 use anydb_tenant::TenantPlane;
-use common::{HttpResp, send_raw_http, setup_tenant_owner};
+use common::{send_raw_http, send_signed, setup_tenant_owner};
 use hio::spawn_local;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -30,17 +27,6 @@ impl TenantSetup {
   fn creds(&self) -> (&str, &[u8]) {
     (&self.ak, &self.sk)
   }
-}
-
-async fn send_signed(
-  addr: SocketAddr,
-  host: &str,
-  method: &str,
-  target: &str,
-  creds: (&str, &[u8]),
-  body: &[u8],
-) -> HttpResp {
-  common::send_signed(addr, host, method, target, creds, &[], body).await
 }
 
 async fn setup_tenant(
@@ -309,7 +295,7 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
 
   // Expired presigned URL (signed 120s ago with X-Amz-Expires=60).
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/b-sec", t1.creds(), b"")
+    send_signed(addr, &host, "PUT", "/b-sec", t1.creds(), &[], b"")
       .await
       .status,
     200
@@ -321,6 +307,7 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
       "PUT",
       "/b-sec/secret.bin",
       t1.creds(),
+      &[],
       b"confidential"
     )
     .await
@@ -388,50 +375,98 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
 
   // Cross-tenant rejection across PUT/GET/DELETE/List/Multipart/Notification on Tenant 1's bucket.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/b-sec/hijack.txt", t2.creds(), b"x")
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/b-sec/hijack.txt",
+      t2.creds(),
+      &[],
+      b"x"
+    )
+    .await
+    .status,
+    404
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      "/b-sec/secret.bin",
+      t2.creds(),
+      &[],
+      b""
+    )
+    .await
+    .status,
+    404
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "DELETE",
+      "/b-sec/secret.bin",
+      t2.creds(),
+      &[],
+      b""
+    )
+    .await
+    .status,
+    404
+  );
+  assert_eq!(
+    send_signed(addr, &host, "DELETE", "/b-sec", t2.creds(), &[], b"")
       .await
       .status,
     404
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/b-sec/secret.bin", t2.creds(), b"")
-      .await
-      .status,
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      "/b-sec?list-type=2",
+      t2.creds(),
+      &[],
+      b""
+    )
+    .await
+    .status,
     404
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/b-sec/secret.bin", t2.creds(), b"")
-      .await
-      .status,
+    send_signed(
+      addr,
+      &host,
+      "POST",
+      "/b-sec/mp?uploads",
+      t2.creds(),
+      &[],
+      b""
+    )
+    .await
+    .status,
     404
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/b-sec", t2.creds(), b"")
-      .await
-      .status,
-    404
-  );
-  assert_eq!(
-    send_signed(addr, &host, "GET", "/b-sec?list-type=2", t2.creds(), b"")
-      .await
-      .status,
-    404
-  );
-  assert_eq!(
-    send_signed(addr, &host, "POST", "/b-sec/mp?uploads", t2.creds(), b"")
-      .await
-      .status,
-    404
-  );
-  assert_eq!(
-    send_signed(addr, &host, "GET", "/b-sec?notification", t2.creds(), b"")
-      .await
-      .status,
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      "/b-sec?notification",
+      t2.creds(),
+      &[],
+      b""
+    )
+    .await
+    .status,
     404
   );
 
   // Non-empty bucket deletion blocked with 409 BucketNotEmpty, allowed after object deleted.
-  let del_nonempty = send_signed(addr, &host, "DELETE", "/b-sec", t1.creds(), b"").await;
+  let del_nonempty = send_signed(addr, &host, "DELETE", "/b-sec", t1.creds(), &[], b"").await;
   assert_eq!(del_nonempty.status, 409);
   assert!(
     del_nonempty
@@ -439,19 +474,35 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
       .contains("<Code>BucketNotEmpty</Code>")
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/b-sec/secret.bin", t1.creds(), b"")
-      .await
-      .body,
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      "/b-sec/secret.bin",
+      t1.creds(),
+      &[],
+      b""
+    )
+    .await
+    .body,
     b"confidential"
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/b-sec/secret.bin", t1.creds(), b"")
-      .await
-      .status,
+    send_signed(
+      addr,
+      &host,
+      "DELETE",
+      "/b-sec/secret.bin",
+      t1.creds(),
+      &[],
+      b""
+    )
+    .await
+    .status,
     204
   );
   assert_eq!(
-    send_signed(addr, &host, "DELETE", "/b-sec", t1.creds(), b"")
+    send_signed(addr, &host, "DELETE", "/b-sec", t1.creds(), &[], b"")
       .await
       .status,
     204
@@ -459,7 +510,7 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
 
   // 2. URL-escaped + consecutive-slash object keys in BOTH path-style and virtual-hosted-style.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/keys-bkt", t1.creds(), b"")
+    send_signed(addr, &host, "PUT", "/keys-bkt", t1.creds(), &[], b"")
       .await
       .status,
     200
@@ -476,16 +527,35 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
       "PUT",
       path_escaped_target,
       t1.creds(),
+      &[],
       b"path-double-slash"
     )
     .await
     .status,
     200
   );
-  let got_p = send_signed(addr, &host, "GET", path_escaped_target, t1.creds(), b"").await;
+  let got_p = send_signed(
+    addr,
+    &host,
+    "GET",
+    path_escaped_target,
+    t1.creds(),
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(got_p.status, 200);
   assert_eq!(got_p.body, b"path-double-slash");
-  let got_vh = send_signed(addr, &vhost, "GET", vhost_escaped_target, t1.creds(), b"").await;
+  let got_vh = send_signed(
+    addr,
+    &vhost,
+    "GET",
+    vhost_escaped_target,
+    t1.creds(),
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(got_vh.status, 200);
   assert_eq!(got_vh.body, b"path-double-slash");
 
@@ -497,6 +567,7 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
       "PUT",
       "//lead//double%20k.txt",
       t1.creds(),
+      &[],
       b"leading-slash-key"
     )
     .await
@@ -510,6 +581,7 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
       "GET",
       "/keys-bkt//lead//double%20k.txt",
       t1.creds(),
+      &[],
       b""
     )
     .await
@@ -523,6 +595,7 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
       "GET",
       "//lead//double%20k.txt",
       t1.creds(),
+      &[],
       b""
     )
     .await
@@ -532,13 +605,22 @@ async fn s3_gateway_adversarial_auth_keys_concurrency_range416_and_abort_release
 
   // Path-style leading double slash before bucket (`//keys-bkt/foo`) is rejected cleanly (400 InvalidBucketName).
   assert_eq!(
-    send_signed(addr, &host, "GET", "//keys-bkt/foo", t1.creds(), b"")
+    send_signed(addr, &host, "GET", "//keys-bkt/foo", t1.creds(), &[], b"")
       .await
       .status,
     400
   );
 
-  let listed_keys = send_signed(addr, &host, "GET", "/keys-bkt?list-type=2", t1.creds(), b"").await;
+  let listed_keys = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/keys-bkt?list-type=2",
+    t1.creds(),
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(listed_keys.status, 200);
   assert_eq!(listed_keys.header("content-type"), Some("application/xml"));
   assert!(
