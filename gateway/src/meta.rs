@@ -5,7 +5,7 @@ use core::{fmt::Write as _, net::Ipv4Addr};
 use anydb_base::crypto::sha256;
 use anydb_obj_s3::{
   BlobRef, BucketNotificationConfig, BucketRegisterCtx, ObjectCurrentRecord,
-  key::{OBJ_PREFIX, OBJ_UPPER, object_current_key},
+  key::{OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_UPPER, object_current_key},
 };
 use anydb_rel_sys::ResourceRow;
 use anydb_spi_kv::{CdcSource, KvStore, KvTxn, ShardFence};
@@ -41,6 +41,17 @@ pub const OBJ_MP_UPLOAD: u8 = 0x31;
 pub const OBJ_MP_PART: u8 = 0x32;
 /// Gateway KV `b'o'` subdomain for shared blob reference counts (`blob_id`).
 pub const OBJ_BLOB_ENTRY: u8 = 0x33;
+/// Gateway KV `b'o'` subdomain for bucket-level protocol configurations (`(bucket_id, kind)`).
+pub const OBJ_BUCKET_CFG: u8 = 0x34;
+/// Gateway KV `b'o'` subdomain for per-version object metadata (`(bucket_id, key, version_id)`).
+pub const OBJ_VERSION_META: u8 = 0x35;
+
+/// Retention lock mode persisted on objects and defaults.
+pub const RETENTION_NONE: u8 = 0;
+/// Governance retention mode (bypassable with header + permission).
+pub const RETENTION_GOVERNANCE: u8 = 1;
+/// Compliance retention mode (immutable until expiry).
+pub const RETENTION_COMPLIANCE: u8 = 2;
 
 /// `EngineAdapterSpi` for `EngineId::S3` validating bucket names and provisioning bucket resources.
 #[derive(Debug, Clone, Copy, Default)]
@@ -133,6 +144,38 @@ pub struct ObjectExtraMeta {
   pub content_type: String,
   /// Custom `x-amz-meta-*` user headers.
   pub user_meta: Vec<(String, String)>,
+  /// Standard `Cache-Control` response header.
+  pub cache_control: String,
+  /// Standard `Content-Disposition` response header.
+  pub content_disposition: String,
+  /// Standard `Content-Encoding` response header.
+  pub content_encoding: String,
+  /// Standard `Content-Language` response header.
+  pub content_language: String,
+  /// Standard `Expires` response header.
+  pub expires: String,
+  /// Optional S3 checksum algorithm (`0` = none, `1..=4` = `S3ChecksumAlg`).
+  pub checksum_alg: u8,
+  /// Base64-encoded checksum digest when `checksum_alg != 0`.
+  pub checksum_b64: String,
+  /// Server-side encryption algorithm (`""`, `"AES256"`, `"aws:kms"`).
+  pub sse_alg: String,
+  /// KMS key identifier for `aws:kms`.
+  pub sse_kms_key_id: String,
+  /// SSE-C customer algorithm (`"AES256"` when encrypted with customer key).
+  pub sse_c_alg: String,
+  /// Canonical base64 MD5 of customer SSE-C key.
+  pub sse_c_key_md5: String,
+  /// Object lock retention mode (`0` = none, `1` = GOVERNANCE, `2` = COMPLIANCE).
+  pub retention_mode: u8,
+  /// Object lock retain-until timestamp in epoch ms.
+  pub retain_until_ms: u64,
+  /// Object lock legal hold (`true` = ON).
+  pub legal_hold: bool,
+  /// Per-object key/value tags.
+  pub tags: Vec<(String, String)>,
+  /// Assigned S3 version id (empty when unversioned).
+  pub version_id: String,
 }
 
 impl ObjectExtraMeta {
@@ -141,6 +184,25 @@ impl ObjectExtraMeta {
   pub fn etag_str(&self) -> String {
     format_etag_str(self.etag_hi, self.etag_lo, self.multipart_parts)
   }
+}
+
+/// Per-version metadata row enabling `versionId` reads, delete markers, and version promotion.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+pub struct ObjectVersionMeta {
+  /// Version identifier (`"null"` when suspended, `"v..."` when enabled).
+  pub version_id: String,
+  /// HLC physical ms used in `object_version_key`.
+  pub hlc_ms: u64,
+  /// Monotonic sequence used in `object_version_key`.
+  pub seq: u64,
+  /// Whether this version represents a delete marker.
+  pub is_delete_marker: bool,
+  /// Creation/modification timestamp in epoch ms.
+  pub updated_ms: u64,
+  /// Plaintext logical size in bytes (`0` for delete markers).
+  pub size_byte: u64,
+  /// Extended object metadata (unused for delete markers).
+  pub extra: ObjectExtraMeta,
 }
 
 /// Active multipart upload metadata row.
@@ -156,6 +218,34 @@ pub struct MultipartUploadRecord {
   pub content_type: String,
   /// Custom `x-amz-meta-*` user headers supplied at initiation.
   pub user_meta: Vec<(String, String)>,
+  /// Standard `Cache-Control` header supplied at initiation.
+  pub cache_control: String,
+  /// Standard `Content-Disposition` header supplied at initiation.
+  pub content_disposition: String,
+  /// Standard `Content-Encoding` header supplied at initiation.
+  pub content_encoding: String,
+  /// Standard `Content-Language` header supplied at initiation.
+  pub content_language: String,
+  /// Standard `Expires` header supplied at initiation.
+  pub expires: String,
+  /// Requested checksum algorithm (`0` = none).
+  pub checksum_alg: u8,
+  /// Server-side encryption algorithm.
+  pub sse_alg: String,
+  /// KMS key identifier.
+  pub sse_kms_key_id: String,
+  /// SSE-C customer algorithm.
+  pub sse_c_alg: String,
+  /// SSE-C customer key MD5 base64.
+  pub sse_c_key_md5: String,
+  /// Initial object lock retention mode.
+  pub retention_mode: u8,
+  /// Initial object lock retain-until epoch ms.
+  pub retain_until_ms: u64,
+  /// Initial legal hold state.
+  pub legal_hold: bool,
+  /// Tags supplied at initiation via `x-amz-tagging`.
+  pub tags: Vec<(String, String)>,
   /// Creation timestamp in epoch ms.
   pub created_ms: u64,
 }
@@ -173,6 +263,10 @@ pub struct MultipartPartRecord {
   pub etag_lo: u64,
   /// Castagnoli CRC32C checksum of the part.
   pub crc32c: u32,
+  /// Optional S3 checksum algorithm (`0` = none).
+  pub checksum_alg: u8,
+  /// Base64-encoded checksum digest when `checksum_alg != 0`.
+  pub checksum_b64: String,
   /// `ObjStore` key for parts `> INLINE_MAX_BYTE`.
   pub obj_key: String,
   /// Inline payload for parts `<= INLINE_MAX_BYTE`.
@@ -295,6 +389,75 @@ pub fn blob_entry_key(blob_id: u64) -> Vec<u8> {
   KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_BLOB_ENTRY])
     .u64(blob_id)
     .finish()
+}
+
+/// Encodes a bucket configuration key under `OBJ_BUCKET_CFG`.
+#[must_use]
+pub fn bucket_cfg_key(bucket_id: u64, kind: u8) -> Vec<u8> {
+  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_BUCKET_CFG])
+    .u64(bucket_id)
+    .u8(kind)
+    .finish()
+}
+
+/// Half-open bounds covering all bucket configuration rows of `bucket_id`.
+#[must_use]
+pub fn bucket_cfg_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
+  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_BUCKET_CFG])
+    .u64(bucket_id)
+    .finish();
+  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
+  (start, end)
+}
+
+/// Encodes an `ObjectVersionMeta` key.
+#[must_use]
+pub fn version_meta_key(bucket_id: u64, key: &str, version_id: &str) -> Vec<u8> {
+  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_VERSION_META])
+    .u64(bucket_id)
+    .bytes(key.as_bytes())
+    .bytes(version_id.as_bytes())
+    .finish()
+}
+
+/// Half-open bounds covering all `ObjectVersionMeta` rows of `bucket_id`.
+#[must_use]
+pub fn version_meta_bucket_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
+  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_VERSION_META])
+    .u64(bucket_id)
+    .finish();
+  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
+  (start, end)
+}
+
+/// Half-open bounds covering all `ObjectVersionRecord` rows of `bucket_id`.
+#[must_use]
+pub fn bucket_version_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
+  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_OBJECT_VERSION])
+    .u64(bucket_id)
+    .finish();
+  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
+  (start, end)
+}
+
+/// Half-open bounds covering all `ObjectVersionRecord` rows for `(bucket_id, key)`, latest first.
+#[must_use]
+pub fn object_version_range(bucket_id: u64, key: &str) -> (Vec<u8>, Vec<u8>) {
+  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_OBJECT_VERSION])
+    .u64(bucket_id)
+    .bytes(key.as_bytes())
+    .finish();
+  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
+  (start, end)
+}
+
+/// Half-open bounds covering all `ObjectVersionRecord` rows of `(bucket_id, prefix*)`.
+#[must_use]
+pub fn version_prefix_bounds(bucket_id: u64, prefix: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+  let head = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_OBJECT_VERSION])
+    .u64(bucket_id)
+    .finish();
+  ordkey::bytes_prefix_bounds(&head, prefix.as_bytes())
 }
 
 /// Builds a strictly tenant- and bucket-scoped `ObjKey`.
@@ -562,66 +725,4 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
   }
 }
 
-/// Checks whether a comma-separated `If-Match` / `If-None-Match` header matches `etag`.
-#[must_use]
-pub fn etag_header_matches(header_val: &str, etag: &str) -> bool {
-  let clean_target = etag.trim().trim_matches('"');
-  for token in header_val.split(',') {
-    let t = token.trim();
-    if t == "*" {
-      return true;
-    }
-    let clean = t.strip_prefix("W/").unwrap_or(t).trim_matches('"');
-    if clean == clean_target {
-      return true;
-    }
-  }
-  false
-}
-
-/// Resolves an HTTP `Range: bytes=...` header into inclusive `(start, end)`.
-pub fn parse_byte_range(header_val: &str, total: u64) -> S3Result<(u64, u64)> {
-  let spec = header_val
-    .trim()
-    .strip_prefix("bytes=")
-    .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "unsupported Range unit"))?;
-  if spec.contains(',') {
-    return Err(S3Error::new(S3ErrCode::InvalidRange, "multi-range requests unsupported"));
-  }
-  let (start_s, end_s) = spec
-    .split_once('-')
-    .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "malformed Range header"))?;
-  let start_s = start_s.trim();
-  let end_s = end_s.trim();
-  if total == 0 {
-    return Err(S3Error::new(S3ErrCode::InvalidRange, "empty object cannot satisfy range"));
-  }
-  if start_s.is_empty() {
-    let suffix = end_s
-      .parse::<u64>()
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "invalid suffix byte range"))?;
-    if suffix == 0 {
-      return Err(S3Error::new(S3ErrCode::InvalidRange, "zero-byte suffix range"));
-    }
-    let start = total.saturating_sub(suffix);
-    return Ok((start, total - 1));
-  }
-  let start = start_s
-    .parse::<u64>()
-    .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "invalid range start"))?;
-  if start >= total {
-    return Err(S3Error::new(S3ErrCode::InvalidRange, "range start exceeds object size"));
-  }
-  let end = if end_s.is_empty() {
-    total - 1
-  } else {
-    let parsed_end = end_s
-      .parse::<u64>()
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "invalid range end"))?;
-    if parsed_end < start {
-      return Err(S3Error::new(S3ErrCode::InvalidRange, "range end precedes start"));
-    }
-    parsed_end.min(total - 1)
-  };
-  Ok((start, end))
-}
+pub use crate::checksum::{etag_header_matches, parse_byte_range};

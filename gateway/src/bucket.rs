@@ -14,14 +14,17 @@ use hio::srv::{Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, refresh_tenant_state},
+  bucket_cfg::{
+    BucketVersioningState, CFG_OBJECT_LOCK, CFG_VERSIONING, ObjectLockConfig,
+  },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, S3Store, is_valid_bucket_name,
-    mp_part_range, mp_upload_bucket_range, push_unique_fence, s3_hub,
+    DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, RETENTION_NONE, S3Store,
+    bucket_cfg_range, is_valid_bucket_name, mp_part_range, mp_upload_bucket_range,
+    push_unique_fence, s3_hub, version_meta_bucket_range,
   },
-  xml::{
-    BucketXmlEntry, parse_notification_xml, render_list_buckets, render_notification_config,
-  },
+  xml::{BucketXmlEntry, render_list_buckets},
+  xml_version::{parse_notification_xml, render_notification_config},
 };
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
@@ -84,7 +87,12 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
   }
 
   /// `PUT /{bucket}` — provisions a new S3 bucket inside `session.tenant_id`.
-  pub async fn create_bucket(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
+  pub async fn create_bucket(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    object_lock_enabled: bool,
+  ) -> S3Result<Response> {
     if !session.cap_mask.contains(CapMask::from_raw(CAP_S3_WRITE)) {
       return Err(S3Error::new(
         S3ErrCode::AccessDenied,
@@ -157,6 +165,28 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       )
       .await?;
 
+    if object_lock_enabled {
+      self
+        .save_bucket_cfg(
+          rec.resource_id,
+          CFG_VERSIONING,
+          &BucketVersioningState::Enabled,
+        )
+        .await?;
+      self
+        .save_bucket_cfg(
+          rec.resource_id,
+          CFG_OBJECT_LOCK,
+          &ObjectLockConfig {
+            enabled: true,
+            default_mode: RETENTION_NONE,
+            default_days: None,
+            default_years: None,
+          },
+        )
+        .await?;
+    }
+
     Ok(
       Response::new(StatusCode::OK)
         .header("location", format!("/{bucket}")),
@@ -187,16 +217,34 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         "the bucket you tried to delete is not empty",
       ));
     }
+    let (vm_start, vm_end) = version_meta_bucket_range(res.resource_id);
+    let existing_versions = kv
+      .scan(&KeyRange::forward(vm_start, vm_end, 1), None, None)
+      .await?;
+    if !existing_versions.is_empty() {
+      return Err(S3Error::new(
+        S3ErrCode::BucketNotEmpty,
+        "the bucket you tried to delete is not empty",
+      ));
+    }
 
-    // Clean up any abandoned multipart upload metadata inside this bucket.
+    // Clean up any abandoned multipart upload metadata and bucket configs inside this bucket.
     let (up_start, up_end) = mp_upload_bucket_range(res.resource_id);
     let uploads = kv
       .scan(&KeyRange::forward(up_start, up_end, 1024), None, None)
       .await?;
-    if !uploads.is_empty() {
+    let (cfg_start, cfg_end) = bucket_cfg_range(res.resource_id);
+    let cfgs = kv
+      .scan(&KeyRange::forward(cfg_start, cfg_end, 64), None, None)
+      .await?;
+    if !uploads.is_empty() || !cfgs.is_empty() {
       let mut orphan_blobs = Vec::new();
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
+      for pair in cfgs {
+        push_unique_fence(kv, &mut fence_li, &pair.key)?;
+        txn.delete(pair.key)?;
+      }
       for pair in uploads {
         push_unique_fence(kv, &mut fence_li, &pair.key)?;
         txn.delete(pair.key.clone())?;

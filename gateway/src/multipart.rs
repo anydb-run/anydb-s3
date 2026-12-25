@@ -4,11 +4,9 @@ use core::cell::RefCell;
 
 use anydb_base::crypto::sha256;
 use anydb_obj_s3::{
-  BlobRef, BucketEventReq, INLINE_MAX_BYTE, ObjectCurrentRecord, ObjectVersionRecord, Placement,
-  key::{object_current_key, object_version_key},
-  placement_for, stage_bucket_event,
+  BlobRef, INLINE_MAX_BYTE, ObjectCurrentRecord, Placement, key::object_current_key, placement_for,
 };
-use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
   StreamPutInit,
@@ -18,27 +16,36 @@ use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
-  auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms},
+  auth::{CAP_S3_WRITE, now_ms},
+  checksum::{
+    S3ChecksumAlg, apply_checksum_header, pack_sse_c_multipart, parse_sse_c_headers, seal_sse_c,
+    ssec_part_aad, verify_payload_checksums,
+  },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BlobEntry, GatewayTxnSink, MultipartPartRecord, MultipartUploadRecord, ObjectExtraMeta,
-    S3Store, blob_entry_key, compute_etag_128, decode_mp_part_num, extra_meta_key,
-    format_etag_str, mp_part_key, mp_part_range, mp_upload_bucket_range, mp_upload_key,
+    BlobEntry, MultipartPartRecord, MultipartUploadRecord, ObjectExtraMeta, S3Store,
+    compute_etag_128, format_etag_str, mp_part_key, mp_part_range, mp_upload_key,
     push_unique_fence, scoped_obj_key,
   },
-  object::{build_event_payload, extract_user_meta, validate_object_key},
-  xml::{
-    PartXmlEntry, UploadXmlEntry, parse_complete_multipart_xml, render_complete_multipart,
-    render_create_multipart, render_list_parts, render_list_uploads,
-  },
+  object::validate_object_key,
+  object_version::{WriteObjectSpec, extract_put_headers},
+  xml::{parse_complete_multipart_xml, render_complete_multipart, render_create_multipart},
 };
 
-const MAX_PART_NUMBER: u32 = 10_000;
+pub(crate) const MAX_PART_NUMBER: u32 = 10_000;
+
+/// Target coordinates for uploading or copying a single multipart part.
+pub struct PartTarget<'a> {
+  pub bucket: &'a str,
+  pub key: &'a str,
+  pub part_number: u32,
+  pub upload_id: &'a str,
+}
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
   S3Store<B, O>
 {
-  async fn load_upload(
+  pub(crate) async fn load_upload(
     &self,
     bucket_id: u64,
     upload_id: &str,
@@ -74,16 +81,41 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let res = self
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
       .await?;
+    let (_, lock_cfg, enc_cfg) = self.load_bucket_write_cfgs(res.resource_id).await?;
+    let now = now_ms();
+    let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
+    let checksum_alg = match ctx.header("x-amz-checksum-algorithm") {
+      Some(v) => S3ChecksumAlg::parse(v)? as u8,
+      None => 0,
+    };
+    let (sse_c_alg, sse_c_key_md5) = match &hdrs.sse_c {
+      Some(ssec) => (String::from("AES256"), ssec.key_md5_b64.clone()),
+      None => (String::new(), String::new()),
+    };
+
     let id = self.plane.alloc_global(b"s3_upload").await?;
     let upload_id = format!("{id:016x}");
-    let (content_type, user_meta) = extract_user_meta(ctx);
     let rec = MultipartUploadRecord {
       bucket_id: res.resource_id,
       upload_id: upload_id.clone(),
       key: key.to_owned(),
-      content_type,
-      user_meta,
-      created_ms: now_ms(),
+      content_type: hdrs.content_type,
+      user_meta: hdrs.user_meta,
+      cache_control: hdrs.cache_control,
+      content_disposition: hdrs.content_disposition,
+      content_encoding: hdrs.content_encoding,
+      content_language: hdrs.content_language,
+      expires: hdrs.expires,
+      checksum_alg,
+      sse_alg: hdrs.sse_alg.clone(),
+      sse_kms_key_id: hdrs.sse_kms_key_id.clone(),
+      sse_c_alg: sse_c_alg.clone(),
+      sse_c_key_md5: sse_c_key_md5.clone(),
+      retention_mode: hdrs.retention_mode,
+      retain_until_ms: hdrs.retain_until_ms,
+      legal_hold: hdrs.legal_hold,
+      tags: hdrs.tags,
+      created_ms: now,
     };
     let kv = self.plane.store();
     let ukey = mp_upload_key(res.resource_id, &upload_id);
@@ -93,11 +125,24 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     txn.commit(&[fence], None).await?;
 
     let xml = render_create_multipart(bucket, key, &upload_id);
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(xml.into_bytes()),
-    )
+    let mut resp = Response::new(StatusCode::OK)
+      .header("content-type", "application/xml")
+      .body(xml.into_bytes());
+    if !hdrs.sse_alg.is_empty() {
+      resp = resp.header("x-amz-server-side-encryption", hdrs.sse_alg);
+      if !hdrs.sse_kms_key_id.is_empty() {
+        resp = resp.header(
+          "x-amz-server-side-encryption-aws-kms-key-id",
+          hdrs.sse_kms_key_id,
+        );
+      }
+    }
+    if !sse_c_alg.is_empty() {
+      resp = resp
+        .header("x-amz-server-side-encryption-customer-algorithm", sse_c_alg)
+        .header("x-amz-server-side-encryption-customer-key-md5", sse_c_key_md5);
+    }
+    Ok(resp)
   }
 
   /// `PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` — uploads one multipart part.
@@ -105,11 +150,15 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     &self,
     ctx: &Ctx<G>,
     session: &AuthSession,
-    bucket: &str,
-    key: &str,
-    part_number: u32,
-    upload_id: &str,
+    target: PartTarget<'_>,
+    data: &[u8],
   ) -> S3Result<Response> {
+    let PartTarget {
+      bucket,
+      key,
+      part_number,
+      upload_id,
+    } = target;
     validate_object_key(key)?;
     if !(1..=MAX_PART_NUMBER).contains(&part_number) {
       return Err(S3Error::new(
@@ -121,17 +170,44 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
       .await?;
     let bucket_id = res.resource_id;
-    let _up = self.load_upload(bucket_id, upload_id, key).await?;
+    let up = self.load_upload(bucket_id, upload_id, key).await?;
 
-    let data = ctx.body();
+    let (csum_alg, csum_b64) = verify_payload_checksums(ctx, data)?;
+    let req_ssec = parse_sse_c_headers(ctx, false)?;
+    let sealed_buf;
+    let stored_bytes: &[u8] = if !up.sse_c_alg.is_empty() {
+      let ssec = req_ssec.as_ref().ok_or_else(|| {
+        S3Error::new(
+          S3ErrCode::InvalidRequest,
+          "SSE-C headers required for encrypted multipart upload",
+        )
+      })?;
+      if ssec.key_md5_b64 != up.sse_c_key_md5 {
+        return Err(S3Error::new(
+          S3ErrCode::InvalidArgument,
+          "SSE-C key does not match CreateMultipartUpload",
+        ));
+      }
+      sealed_buf = seal_sse_c(&ssec.key, &ssec_part_aad(bucket_id, upload_id, part_number), data)?;
+      &sealed_buf
+    } else {
+      if req_ssec.is_some() {
+        return Err(S3Error::new(
+          S3ErrCode::InvalidRequest,
+          "SSE-C headers cannot be added to an unencrypted multipart upload",
+        ));
+      }
+      data
+    };
+
     let size_byte = data.len() as u64;
     let (etag_hi, etag_lo) = compute_etag_128(data);
     let etag_str = format_etag_str(etag_hi, etag_lo, 0);
-    let crc = crc32c(data);
+    let crc = crc32c(stored_bytes);
     let now = now_ms();
 
-    let (inline_data, obj_key_str, new_ok) = if size_byte <= INLINE_MAX_BYTE {
-      (data.to_vec(), String::new(), None)
+    let (inline_data, obj_key_str, new_ok) = if stored_bytes.len() as u64 <= INLINE_MAX_BYTE {
+      (stored_bytes.to_vec(), String::new(), None)
     } else {
       let part_seq = self.plane.alloc_global(b"s3_blob").await?;
       let ok = scoped_obj_key(
@@ -141,7 +217,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         &format!("{upload_id}/{part_number}"),
         part_seq,
       )?;
-      let verified = self.store_large_payload(&ok, data).await?;
+      let verified = self.store_large_payload(&ok, stored_bytes).await?;
       if verified != crc {
         return Err(S3Error::new(
           S3ErrCode::InternalError,
@@ -157,6 +233,8 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       etag_hi,
       etag_lo,
       crc32c: crc,
+      checksum_alg: csum_alg,
+      checksum_b64: csum_b64.clone(),
       obj_key: obj_key_str,
       inline_data,
       updated_ms: now,
@@ -194,7 +272,17 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         if let Some(ok) = old_ok {
           self.delete_orphan_blobs(vec![ok]).await;
         }
-        Ok(Response::new(StatusCode::OK).header("etag", format!("\"{etag_str}\"")))
+        let mut resp = Response::new(StatusCode::OK).header("etag", format!("\"{etag_str}\""));
+        resp = apply_checksum_header(resp, csum_alg, &csum_b64);
+        if !up.sse_alg.is_empty() {
+          resp = resp.header("x-amz-server-side-encryption", up.sse_alg);
+        }
+        if !up.sse_c_alg.is_empty() {
+          resp = resp
+            .header("x-amz-server-side-encryption-customer-algorithm", up.sse_c_alg)
+            .header("x-amz-server-side-encryption-customer-key-md5", up.sse_c_key_md5);
+        }
+        Ok(resp)
       }
       Err(err) => {
         if let Some(ok) = new_ok {
@@ -203,125 +291,6 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         Err(err)
       }
     }
-  }
-
-  /// `GET /{bucket}/{key}?uploadId={id}` — lists uploaded parts for an active multipart upload.
-  pub async fn list_parts(
-    &self,
-    session: &AuthSession,
-    bucket: &str,
-    key: &str,
-    upload_id: &str,
-    query: &QueryParams,
-  ) -> S3Result<Response> {
-    validate_object_key(key)?;
-    let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
-      .await?;
-    let bucket_id = res.resource_id;
-    let _up = self.load_upload(bucket_id, upload_id, key).await?;
-
-    let marker = match query.get("part-number-marker") {
-      Some(v) => v
-        .parse::<u32>()
-        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid part-number-marker"))?,
-      None => 0,
-    };
-    let max_parts = match query.get("max-parts") {
-      Some(v) => v
-        .parse::<usize>()
-        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid max-parts"))?
-        .min(1_000),
-      None => 1_000,
-    };
-
-    let (start, end) = mp_part_range(bucket_id, upload_id);
-    let kv = self.plane.store();
-    let pairs = kv
-      .scan(&KeyRange::forward(start, end, 10_001), None, None)
-      .await?;
-    let mut part_li = Vec::new();
-    let mut is_truncated = false;
-    let mut next_marker = None;
-    for pair in pairs {
-      let Some(part_num) = decode_mp_part_num(&pair.key) else {
-        continue;
-      };
-      if part_num <= marker {
-        continue;
-      }
-      if part_li.len() >= max_parts {
-        is_truncated = true;
-        next_marker = part_li.last().map(|p: &PartXmlEntry| p.part_number);
-        break;
-      }
-      let rec: MultipartPartRecord = icode::decode(&pair.val)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
-      part_li.push(PartXmlEntry {
-        part_number: rec.part_number,
-        updated_ms: rec.updated_ms,
-        etag: rec.etag_str(),
-        size_byte: rec.size_byte,
-      });
-    }
-    let xml = render_list_parts(
-      bucket,
-      key,
-      upload_id,
-      max_parts,
-      is_truncated,
-      next_marker,
-      &part_li,
-    );
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(xml.into_bytes()),
-    )
-  }
-
-  /// `GET /{bucket}?uploads` — lists in-flight multipart uploads inside `bucket`.
-  pub async fn list_multipart_uploads(
-    &self,
-    session: &AuthSession,
-    bucket: &str,
-    query: &QueryParams,
-  ) -> S3Result<Response> {
-    let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
-      .await?;
-    let prefix = query.get("prefix").unwrap_or("");
-    let max_uploads = match query.get("max-uploads") {
-      Some(v) => v
-        .parse::<usize>()
-        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid max-uploads"))?
-        .min(1_000),
-      None => 1_000,
-    };
-    let (start, end) = mp_upload_bucket_range(res.resource_id);
-    let pairs = self
-      .plane
-      .store()
-      .scan(&KeyRange::forward(start, end, max_uploads), None, None)
-      .await?;
-    let mut upload_li = Vec::new();
-    for pair in pairs {
-      let rec: MultipartUploadRecord = icode::decode(&pair.val)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
-      if rec.key.starts_with(prefix) {
-        upload_li.push(UploadXmlEntry {
-          key: rec.key,
-          upload_id: rec.upload_id,
-          created_ms: rec.created_ms,
-        });
-      }
-    }
-    let xml = render_list_uploads(bucket, prefix, max_uploads, &upload_li);
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(xml.into_bytes()),
-    )
   }
 
   /// `DELETE /{bucket}/{key}?uploadId={id}` — aborts an active multipart upload and deletes part blobs.
@@ -430,7 +399,41 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let part_cnt = u32::try_from(selected_parts.len()).unwrap_or(u32::MAX);
     let etag_str = format_etag_str(etag_hi, etag_lo, part_cnt);
 
-    let (placement, inline_data, blob_entry, new_obj_key, crc) = if total_size <= INLINE_MAX_BYTE {
+    let (placement, inline_data, blob_entry, new_obj_key, crc) = if !upload.sse_c_alg.is_empty() {
+      let mut sealed_parts = Vec::with_capacity(selected_parts.len());
+      for p in &selected_parts {
+        let raw = if p.obj_key.is_empty() {
+          p.inline_data.clone()
+        } else {
+          let ok = ObjKey::parse(&p.obj_key)?;
+          self.obj.get(&ok).await?.data
+        };
+        sealed_parts.push((p.part_number, raw));
+      }
+      let packed = pack_sse_c_multipart(upload_id, &sealed_parts);
+      let c = crc32c(&packed);
+      if packed.len() as u64 <= INLINE_MAX_BYTE {
+        (Placement::Inline, packed, None, None, c)
+      } else {
+        let blob_id = self.plane.alloc_global(b"s3_blob").await?;
+        let final_ok = scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?;
+        let vcrc = self.store_large_payload(&final_ok, &packed).await?;
+        let entry = BlobEntry {
+          blob_id,
+          obj_key: final_ok.as_str().to_owned(),
+          ref_cnt: 1,
+          crc32c: vcrc,
+          size_byte: packed.len() as u64,
+        };
+        (
+          placement_for(packed.len() as u64, true),
+          Vec::new(),
+          Some(entry),
+          Some(final_ok),
+          vcrc,
+        )
+      }
+    } else if total_size <= INLINE_MAX_BYTE {
       let mut assembled = Vec::with_capacity(total_size as usize);
       for p in &selected_parts {
         if p.obj_key.is_empty() {
@@ -520,11 +523,11 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       .scan(&KeyRange::forward(all_ps, all_pe, 10_001), None, None)
       .await?;
 
+    let versioning = self.load_versioning_state(bucket_id).await?;
     let cur_key = object_current_key(bucket_id, key);
-    let ex_key = extra_meta_key(bucket_id, key);
     let now = now_ms();
 
-    let commit_res: S3Result<(Option<ObjKey>, Vec<ObjKey>)> = async {
+    let commit_res: S3Result<(String, Vec<ObjKey>)> = async {
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
       let prev_cur = match txn.get(&cur_key, None).await? {
@@ -534,14 +537,6 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         ),
         None => None,
       };
-      let next_seq = prev_cur.as_ref().map_or(1, |c| c.version_seq.saturating_add(1));
-      let old_blob = self
-        .dec_blob_ref_in_txn(
-          &mut txn,
-          &mut fence_li,
-          prev_cur.as_ref().and_then(|c| c.blob_ref.as_ref()),
-        )
-        .await?;
 
       let blob_ref = blob_entry.as_ref().map(|entry| BlobRef {
         blob_id: entry.blob_id,
@@ -550,31 +545,6 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         len: entry.size_byte,
         packed: false,
       });
-
-      let cur_rec = ObjectCurrentRecord {
-        bucket_id,
-        key: key.to_owned(),
-        version_seq: next_seq,
-        size_byte: total_size,
-        etag: etag_hi,
-        placement,
-        inline_data: inline_data.clone(),
-        blob_ref: blob_ref.clone(),
-        updated_ms: now,
-      };
-      let ver_rec = ObjectVersionRecord {
-        bucket_id,
-        key: key.to_owned(),
-        hlc_physical_ms: now,
-        hlc_logical: 0,
-        seq: next_seq,
-        size_byte: total_size,
-        etag: etag_hi,
-        is_current: true,
-        placement,
-        inline_data,
-        blob_ref,
-      };
       let extra_rec = ObjectExtraMeta {
         etag_hi,
         etag_lo,
@@ -585,25 +555,53 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           .map_or_else(String::new, |e| e.obj_key.clone()),
         content_type: upload.content_type,
         user_meta: upload.user_meta,
+        cache_control: upload.cache_control,
+        content_disposition: upload.content_disposition,
+        content_encoding: upload.content_encoding,
+        content_language: upload.content_language,
+        expires: upload.expires,
+        checksum_alg: upload.checksum_alg,
+        checksum_b64: String::new(),
+        sse_alg: upload.sse_alg.clone(),
+        sse_kms_key_id: upload.sse_kms_key_id.clone(),
+        sse_c_alg: upload.sse_c_alg.clone(),
+        sse_c_key_md5: upload.sse_c_key_md5.clone(),
+        retention_mode: upload.retention_mode,
+        retain_until_ms: upload.retain_until_ms,
+        legal_hold: upload.legal_hold,
+        tags: upload.tags,
+        version_id: String::new(),
       };
 
-      push_unique_fence(kv, &mut fence_li, &cur_key)?;
-      txn.put(cur_key, icode::encode(&cur_rec))?;
-      let ver_key = object_version_key(bucket_id, key, now, 0, next_seq);
-      push_unique_fence(kv, &mut fence_li, &ver_key)?;
-      txn.put(ver_key, icode::encode(&ver_rec))?;
-      push_unique_fence(kv, &mut fence_li, &ex_key)?;
-      txn.put(ex_key, icode::encode(&extra_rec))?;
-      if let Some(entry) = blob_entry {
-        let bkey = blob_entry_key(entry.blob_id);
-        push_unique_fence(kv, &mut fence_li, &bkey)?;
-        txn.put(bkey, icode::encode(&entry))?;
-      }
+      let (version_id, mut old_blobs) = self
+        .write_object_records_in_txn(
+          &mut txn,
+          &mut fence_li,
+          WriteObjectSpec {
+            versioning,
+            bucket_id,
+            bucket,
+            key,
+            now,
+            size_byte: total_size,
+            etag_hi,
+            placement,
+            inline_data,
+            blob_ref,
+            new_blob_entry: blob_entry,
+            extra_rec,
+            prev_cur: prev_cur.as_ref(),
+            write_cur_cond: WriteCond::None,
+            session,
+            event_kind: "complete_multipart",
+            etag_str: &etag_str,
+          },
+        )
+        .await?;
 
       let ukey = mp_upload_key(bucket_id, upload_id);
       push_unique_fence(kv, &mut fence_li, &ukey)?;
       txn.delete(ukey)?;
-      let mut part_blobs = Vec::new();
       for pair in all_part_pairs {
         push_unique_fence(kv, &mut fence_li, &pair.key)?;
         txn.delete(pair.key)?;
@@ -611,43 +609,35 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           && !rec.obj_key.is_empty()
           && let Ok(ok) = ObjKey::parse(&rec.obj_key)
         {
-          part_blobs.push(ok);
+          old_blobs.push(ok);
         }
       }
 
-      let mut sink = GatewayTxnSink::new(kv, &mut txn, &mut fence_li);
-      let _ = stage_bucket_event(
-        &self.plane,
-        &mut sink,
-        BucketEventReq {
-          tenant_id: session.tenant_id,
-          bucket,
-          object_key: key,
-          event_kind: "complete_multipart",
-          payload: build_event_payload(bucket_id, bucket, key, &etag_str, total_size),
-          ctx: &session.trigger_ctx,
-          commit_ts: now,
-        },
-      )?;
-
       txn.commit(&fence_li, None).await?;
-      Ok((old_blob, part_blobs))
+      Ok((version_id, old_blobs))
     }
     .await;
 
     match commit_res {
-      Ok((old_blob, mut part_blobs)) => {
-        if let Some(ok) = old_blob {
-          part_blobs.push(ok);
-        }
+      Ok((version_id, part_blobs)) => {
         self.delete_orphan_blobs(part_blobs).await;
         let xml = render_complete_multipart(bucket, key, &etag_str);
-        Ok(
-          Response::new(StatusCode::OK)
-            .header("content-type", "application/xml")
-            .header("etag", format!("\"{etag_str}\""))
-            .body(xml.into_bytes()),
-        )
+        let mut resp = Response::new(StatusCode::OK)
+          .header("content-type", "application/xml")
+          .header("etag", format!("\"{etag_str}\""))
+          .body(xml.into_bytes());
+        if !version_id.is_empty() {
+          resp = resp.header("x-amz-version-id", version_id);
+        }
+        if !upload.sse_alg.is_empty() {
+          resp = resp.header("x-amz-server-side-encryption", upload.sse_alg);
+        }
+        if !upload.sse_c_alg.is_empty() {
+          resp = resp
+            .header("x-amz-server-side-encryption-customer-algorithm", upload.sse_c_alg)
+            .header("x-amz-server-side-encryption-customer-key-md5", upload.sse_c_key_md5);
+        }
+        Ok(resp)
       }
       Err(err) => {
         if let Some(ok) = new_obj_key {

@@ -1,11 +1,10 @@
 //! S3 object operations (`PutObject`, `GetObject`, `HeadObject`).
 
 use core::cell::RefCell;
+use std::borrow::Cow;
 
 use anydb_obj_s3::{
-  BucketEventReq, ObjectCurrentRecord, ObjectVersionRecord, Placement,
-  key::{object_current_key, object_version_key},
-  placement_for, stage_bucket_event,
+  BlobRef, ObjectCurrentRecord, Placement, key::object_current_key, placement_for,
 };
 use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{
@@ -21,33 +20,20 @@ use hio::{
 };
 
 use crate::{
-  auth::{CAP_S3_READ, CAP_S3_WRITE, now_ms},
+  auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms},
+  checksum::{
+    apply_checksum_header, open_sse_c_stored, parse_byte_range, parse_sse_c_headers, seal_sse_c,
+    ssec_object_aad, verify_payload_checksums,
+  },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BlobEntry, GatewayTxnSink, ObjectExtraMeta, S3Store, blob_entry_key, compute_etag_128,
-    etag_header_matches, extra_meta_key, format_etag_str, parse_byte_range, push_unique_fence,
-    scoped_obj_key,
+    BlobEntry, ObjectExtraMeta, S3Store, compute_etag_128, etag_header_matches, extra_meta_key,
+    format_etag_str, scoped_obj_key,
   },
-  xml::format_http_date_ms,
+  object_version::{
+    WriteObjectSpec, apply_object_headers, check_read_preconditions, extract_put_headers,
+  },
 };
-
-pub(crate) fn extract_user_meta<G>(ctx: &Ctx<G>) -> (String, Vec<(String, String)>) {
-  let content_type = ctx
-    .header("content-type")
-    .filter(|s| !s.is_empty())
-    .unwrap_or("application/octet-stream")
-    .to_owned();
-  let mut user_meta = Vec::new();
-  for (name, val) in ctx.head().field_li() {
-    let lower = name.to_ascii_lowercase();
-    if let Some(suffix) = lower.strip_prefix("x-amz-meta-")
-      && !suffix.is_empty()
-    {
-      user_meta.push((suffix.to_owned(), val.to_owned()));
-    }
-  }
-  (content_type, user_meta)
-}
 
 pub(crate) fn validate_object_key(key: &str) -> S3Result<()> {
   if key.is_empty() || key.len() > 1024 || key.as_bytes().contains(&0) {
@@ -93,29 +79,6 @@ pub(crate) fn build_event_payload(
   push_json_escaped(&mut out, etag);
   let _ = write!(out, "\",\"size\":{size_byte}}}");
   out.into_bytes()
-}
-
-fn apply_object_headers(
-  mut resp: Response,
-  etag: &str,
-  updated_ms: u64,
-  extra: Option<&ObjectExtraMeta>,
-) -> Response {
-  resp = resp
-    .header("etag", format!("\"{etag}\""))
-    .header("last-modified", format_http_date_ms(updated_ms))
-    .header("accept-ranges", "bytes");
-  if let Some(ex) = extra {
-    if !ex.content_type.is_empty() {
-      resp = resp.header("content-type", ex.content_type.clone());
-    }
-    for (k, v) in &ex.user_meta {
-      resp = resp.header(format!("x-amz-meta-{k}"), v.clone());
-    }
-  } else {
-    resp = resp.header("content-type", "application/octet-stream");
-  }
-  resp
 }
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
@@ -171,6 +134,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     session: &AuthSession,
     bucket: &str,
     key: &str,
+    data: &[u8],
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
@@ -185,26 +149,43 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       check_write_preconditions(existing.as_ref(), if_match, if_none_match)?;
     }
 
-    let data = ctx.body();
+    let (checksum_alg, checksum_b64) = verify_payload_checksums(ctx, data)?;
+    let (versioning, lock_cfg, enc_cfg) = self.load_bucket_write_cfgs(bucket_id).await?;
+    let now = now_ms();
+    let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
+
     let size_byte = data.len() as u64;
     let (etag_hi, etag_lo) = compute_etag_128(data);
     let etag_str = format_etag_str(etag_hi, etag_lo, 0);
-    let crc = crc32c(data);
-    let (content_type, user_meta) = extract_user_meta(ctx);
-    let placement = placement_for(size_byte, false);
+
+    let (sse_c_alg, sse_c_key_md5, stored_cow): (String, String, Cow<'_, [u8]>) =
+      if let Some(ssec) = &hdrs.sse_c {
+        let sealed = seal_sse_c(&ssec.key, &ssec_object_aad(bucket_id, key), data)?;
+        (
+          String::from("AES256"),
+          ssec.key_md5_b64.clone(),
+          Cow::Owned(sealed),
+        )
+      } else {
+        (String::new(), String::new(), Cow::Borrowed(data))
+      };
+
+    let stored_bytes = stored_cow.as_ref();
+    let crc = crc32c(stored_bytes);
+    let placement = placement_for(stored_bytes.len() as u64, false);
 
     let (inline_data, blob_entry, new_obj_key) = if placement == Placement::Inline {
-      (data.to_vec(), None, None)
+      (stored_bytes.to_vec(), None, None)
     } else {
       let blob_id = self.plane.alloc_global(b"s3_blob").await?;
       let ok = scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?;
-      let verified_crc = self.store_large_payload(&ok, data).await?;
+      let verified_crc = self.store_large_payload(&ok, stored_bytes).await?;
       let entry = BlobEntry {
         blob_id,
         obj_key: ok.as_str().to_owned(),
         ref_cnt: 1,
         crc32c: verified_crc,
-        size_byte,
+        size_byte: stored_bytes.len() as u64,
       };
       (Vec::new(), Some(entry), Some(ok))
     };
@@ -212,9 +193,8 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     let kv = self.plane.store();
     let cur_key = object_current_key(bucket_id, key);
     let ex_key = extra_meta_key(bucket_id, key);
-    let now = now_ms();
 
-    let commit_res: S3Result<Option<ObjKey>> = async {
+    let commit_res: S3Result<(String, Vec<ObjKey>)> = async {
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
       let prev_cur = match txn.get(&cur_key, None).await? {
@@ -231,52 +211,9 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         ),
         None => None,
       };
-      let prev_pair = prev_cur.map(|c| (c, prev_ex));
+      let prev_pair = prev_cur.as_ref().map(|c| (c.clone(), prev_ex));
       check_write_preconditions(prev_pair.as_ref(), if_match, if_none_match)?;
 
-      let next_seq = prev_pair
-        .as_ref()
-        .map_or(1, |(c, _)| c.version_seq.saturating_add(1));
-      let old_blob = self
-        .dec_blob_ref_in_txn(
-          &mut txn,
-          &mut fence_li,
-          prev_pair.as_ref().and_then(|(c, _)| c.blob_ref.as_ref()),
-        )
-        .await?;
-
-      let blob_ref = blob_entry.as_ref().map(|entry| anydb_obj_s3::BlobRef {
-        blob_id: entry.blob_id,
-        pack_id: 0,
-        offset: 0,
-        len: entry.size_byte,
-        packed: placement == Placement::Pack,
-      });
-
-      let cur_rec = ObjectCurrentRecord {
-        bucket_id,
-        key: key.to_owned(),
-        version_seq: next_seq,
-        size_byte,
-        etag: etag_hi,
-        placement,
-        inline_data: inline_data.clone(),
-        blob_ref: blob_ref.clone(),
-        updated_ms: now,
-      };
-      let ver_rec = ObjectVersionRecord {
-        bucket_id,
-        key: key.to_owned(),
-        hlc_physical_ms: now,
-        hlc_logical: 0,
-        seq: next_seq,
-        size_byte,
-        etag: etag_hi,
-        is_current: true,
-        placement,
-        inline_data,
-        blob_ref,
-      };
       let extra_rec = ObjectExtraMeta {
         etag_hi,
         etag_lo,
@@ -285,45 +222,65 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         obj_key: blob_entry
           .as_ref()
           .map_or_else(String::new, |e| e.obj_key.clone()),
-        content_type,
-        user_meta,
+        content_type: hdrs.content_type,
+        user_meta: hdrs.user_meta,
+        cache_control: hdrs.cache_control,
+        content_disposition: hdrs.content_disposition,
+        content_encoding: hdrs.content_encoding,
+        content_language: hdrs.content_language,
+        expires: hdrs.expires,
+        checksum_alg,
+        checksum_b64: checksum_b64.clone(),
+        sse_alg: hdrs.sse_alg.clone(),
+        sse_kms_key_id: hdrs.sse_kms_key_id.clone(),
+        sse_c_alg: sse_c_alg.clone(),
+        sse_c_key_md5: sse_c_key_md5.clone(),
+        retention_mode: hdrs.retention_mode,
+        retain_until_ms: hdrs.retain_until_ms,
+        legal_hold: hdrs.legal_hold,
+        tags: hdrs.tags,
+        version_id: String::new(),
       };
 
-      push_unique_fence(kv, &mut fence_li, &cur_key)?;
       let cond = if if_none_match.is_some_and(|v| v.trim() == "*") && prev_pair.is_none() {
         WriteCond::IfAbsent
       } else {
         WriteCond::None
       };
-      txn.put_cond(cur_key, icode::encode(&cur_rec), cond)?;
 
-      let ver_key = object_version_key(bucket_id, key, now, 0, next_seq);
-      push_unique_fence(kv, &mut fence_li, &ver_key)?;
-      txn.put(ver_key, icode::encode(&ver_rec))?;
+      let blob_ref = blob_entry.as_ref().map(|entry| BlobRef {
+        blob_id: entry.blob_id,
+        pack_id: 0,
+        offset: 0,
+        len: entry.size_byte,
+        packed: placement == Placement::Pack,
+      });
 
-      push_unique_fence(kv, &mut fence_li, &ex_key)?;
-      txn.put(ex_key, icode::encode(&extra_rec))?;
-
-      if let Some(entry) = blob_entry {
-        let bkey = blob_entry_key(entry.blob_id);
-        push_unique_fence(kv, &mut fence_li, &bkey)?;
-        txn.put(bkey, icode::encode(&entry))?;
-      }
-
-      let mut sink = GatewayTxnSink::new(kv, &mut txn, &mut fence_li);
-      let _ = stage_bucket_event(
-        &self.plane,
-        &mut sink,
-        BucketEventReq {
-          tenant_id: session.tenant_id,
-          bucket,
-          object_key: key,
-          event_kind: "put",
-          payload: build_event_payload(bucket_id, bucket, key, &etag_str, size_byte),
-          ctx: &session.trigger_ctx,
-          commit_ts: now,
-        },
-      )?;
+      let out = self
+        .write_object_records_in_txn(
+          &mut txn,
+          &mut fence_li,
+          WriteObjectSpec {
+            versioning,
+            bucket_id,
+            bucket,
+            key,
+            now,
+            size_byte,
+            etag_hi,
+            placement,
+            inline_data,
+            blob_ref,
+            new_blob_entry: blob_entry,
+            extra_rec,
+            prev_cur: prev_cur.as_ref(),
+            write_cur_cond: cond,
+            session,
+            event_kind: "put",
+            etag_str: &etag_str,
+          },
+        )
+        .await?;
 
       txn.commit(&fence_li, None).await.map_err(|err| {
         if matches!(err, KvErr::Conflict | KvErr::AlreadyExists)
@@ -334,16 +291,35 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
           S3Error::from(err)
         }
       })?;
-      Ok(old_blob)
+      Ok(out)
     }
     .await;
 
     match commit_res {
-      Ok(old_blob) => {
-        if let Some(old_ok) = old_blob {
-          self.delete_orphan_blobs(vec![old_ok]).await;
+      Ok((version_id, old_blobs)) => {
+        if !old_blobs.is_empty() {
+          self.delete_orphan_blobs(old_blobs).await;
         }
-        Ok(Response::new(StatusCode::OK).header("etag", format!("\"{etag_str}\"")))
+        let mut resp = Response::new(StatusCode::OK).header("etag", format!("\"{etag_str}\""));
+        if !version_id.is_empty() {
+          resp = resp.header("x-amz-version-id", version_id);
+        }
+        if !hdrs.sse_alg.is_empty() {
+          resp = resp.header("x-amz-server-side-encryption", hdrs.sse_alg);
+          if !hdrs.sse_kms_key_id.is_empty() {
+            resp = resp.header(
+              "x-amz-server-side-encryption-aws-kms-key-id",
+              hdrs.sse_kms_key_id,
+            );
+          }
+        }
+        if !sse_c_alg.is_empty() {
+          resp = resp
+            .header("x-amz-server-side-encryption-customer-algorithm", sse_c_alg)
+            .header("x-amz-server-side-encryption-customer-key-md5", sse_c_key_md5);
+        }
+        resp = apply_checksum_header(resp, checksum_alg, &checksum_b64);
+        Ok(resp)
       }
       Err(err) => {
         if let Some(new_ok) = new_obj_key {
@@ -354,37 +330,74 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     }
   }
 
-  /// `GET` / `HEAD /{bucket}/{key}` with `Range`, `If-Match`, `If-None-Match`, and streaming support.
+  /// `GET` / `HEAD /{bucket}/{key}` with `versionId`, `Range`, conditionals, SSE-C, and streaming.
   pub async fn get_or_head_object<G>(
     &self,
     ctx: &Ctx<G>,
     session: &AuthSession,
     bucket: &str,
     key: &str,
+    query: &QueryParams,
     is_head: bool,
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
       .await?;
-    let Some((cur, ex)) = self.load_current_object(res.resource_id, key).await? else {
+    let req_vid = query.get("versionId");
+    let Some((cur, ex, is_delete_marker)) =
+      self.load_object_by_version(res.resource_id, key, req_vid).await?
+    else {
+      if let Some(dm_vid) = self.latest_is_delete_marker(res.resource_id, key).await? {
+        return Ok(
+          S3Error::new(S3ErrCode::NoSuchKey, "object key does not exist")
+            .into_response(ctx.method(), ctx.head().path(), "s3-dm")
+            .header("x-amz-delete-marker", "true")
+            .header("x-amz-version-id", dm_vid),
+        );
+      }
       return Err(S3Error::new(S3ErrCode::NoSuchKey, "object key does not exist"));
     };
+    if is_delete_marker {
+      let dm_vid = ex.as_ref().map_or("", |e| e.version_id.as_str());
+      return Ok(
+        S3Error::new(
+          S3ErrCode::MethodNotAllowed,
+          "The specified method is not allowed against this resource.",
+        )
+        .into_response(ctx.method(), ctx.head().path(), "s3-dm")
+        .header("x-amz-delete-marker", "true")
+        .header("x-amz-version-id", dm_vid.to_owned()),
+      );
+    }
+
+    let req_ssec = parse_sse_c_headers(ctx, false)?;
+    if let Some(extra) = ex.as_ref().filter(|e| !e.sse_c_alg.is_empty()) {
+      let Some(ssec) = &req_ssec else {
+        return Err(S3Error::new(
+          S3ErrCode::InvalidRequest,
+          "object was encrypted with SSE-C; customer key headers required",
+        ));
+      };
+      if ssec.key_md5_b64 != extra.sse_c_key_md5 {
+        return Err(S3Error::new(
+          S3ErrCode::AccessDenied,
+          "SSE-C customer key MD5 mismatch",
+        ));
+      }
+    } else if req_ssec.is_some() {
+      return Err(S3Error::new(
+        S3ErrCode::InvalidRequest,
+        "object is not encrypted with SSE-C",
+      ));
+    }
+
     let etag = ex
       .as_ref()
       .map_or_else(|| format!("{:016x}", cur.etag), ObjectExtraMeta::etag_str);
 
-    if let Some(m) = ctx.header("if-match")
-      && !etag_header_matches(m, &etag)
-    {
-      return Err(S3Error::new(S3ErrCode::PreconditionFailed, "If-Match failed"));
-    }
-    if let Some(nm) = ctx.header("if-none-match")
-      && etag_header_matches(nm, &etag)
-    {
-      return Ok(
-        Response::new(StatusCode::NOT_MODIFIED).header("etag", format!("\"{etag}\"")),
-      );
+    if let Some(cond_resp) = check_read_preconditions(ctx, &etag, cur.updated_ms, false)? {
+      return Ok(cond_resp);
     }
 
     let range_bounds = if let Some(range_hdr) = ctx.header("range") {
@@ -419,7 +432,33 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       if let Some((start, end)) = range_bounds {
         resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
       }
-      return Ok(apply_object_headers(resp, &etag, cur.updated_ms, ex.as_ref()));
+      return Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, ex.as_ref()));
+    }
+
+    if let Some(ssec) = &req_ssec {
+      let sealed = if cur.placement == Placement::Inline {
+        cur.inline_data
+      } else {
+        let extra = ex.as_ref().ok_or_else(|| {
+          S3Error::new(S3ErrCode::InternalError, "missing ObjectExtraMeta for out-of-line object")
+        })?;
+        let obj_key = ObjKey::parse(&extra.obj_key)?;
+        self.obj.get(&obj_key).await?.data
+      };
+      let mp_parts = ex.as_ref().map_or(0, |e| e.multipart_parts);
+      let plain = open_sse_c_stored(&ssec.key, res.resource_id, key, mp_parts, &sealed)?;
+      let payload = match range_bounds {
+        Some((start, end)) => plain
+          .get(start as usize..=end as usize)
+          .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "SSE-C slice out of bounds"))?
+          .to_vec(),
+        None => plain,
+      };
+      let mut resp = Response::from_vec(status, payload);
+      if let Some((start, end)) = range_bounds {
+        resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
+      }
+      return Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, ex.as_ref()));
     }
 
     if cur.placement == Placement::Inline {
@@ -435,7 +474,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       if let Some((start, end)) = range_bounds {
         resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
       }
-      return Ok(apply_object_headers(resp, &etag, cur.updated_ms, ex.as_ref()));
+      return Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, ex.as_ref()));
     }
 
     let extra = ex.as_ref().ok_or_else(|| {
@@ -467,7 +506,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       if let Some((start, end)) = range_bounds {
         resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
       }
-      return Ok(apply_object_headers(resp, &etag, cur.updated_ms, Some(extra)));
+      return Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, Some(extra)));
     }
 
     let range_spec = match range_bounds {
@@ -523,7 +562,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
     if let Some((start, end)) = range_bounds {
       resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
     }
-    Ok(apply_object_headers(resp, &etag, cur.updated_ms, Some(extra)))
+    Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, Some(extra)))
   }
 }
 

@@ -87,6 +87,12 @@ impl QueryParams {
   pub fn raw_pairs(&self) -> &[(String, String)] {
     &self.raw
   }
+
+  /// Returns decoded `(key, value)` pairs in wire order.
+  #[must_use]
+  pub fn decoded_pairs(&self) -> &[(String, String)] {
+    &self.decoded
+  }
 }
 
 /// Decodes `%XX` sequences into UTF-8 text, leaving `+` literal as required by S3 URIs.

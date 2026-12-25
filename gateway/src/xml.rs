@@ -2,12 +2,14 @@
 
 use core::{fmt::Write as _, str::from_utf8};
 
-use anydb_obj_s3::{BucketNotificationConfig, BucketNotificationRule};
 use itoa::Buffer;
 
-use crate::error::{S3ErrCode, S3Error, S3Result};
+use crate::{
+  auth::uri_encode,
+  error::{S3ErrCode, S3Error, S3Result},
+};
 
-const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+pub(crate) const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
 /// Escapes special XML characters inside element text or attribute values.
 #[must_use]
@@ -235,10 +237,22 @@ pub struct ListObjectsXml<'a> {
   pub continuation_token: Option<&'a str>,
   /// Next pagination cursor (`NextContinuationToken` for V2, `NextMarker` for V1).
   pub next_token: Option<&'a str>,
+  /// Whether `encoding-type=url` was requested.
+  pub url_encode: bool,
+  /// Optional owner id included when `fetch-owner=true`.
+  pub owner_id: Option<&'a str>,
   /// Object entries.
   pub item_li: &'a [ObjectXmlEntry],
   /// Folded common prefix strings.
   pub common_prefix_li: &'a [String],
+}
+
+fn fmt_xml_val(raw: &str, url_encode: bool) -> String {
+  if url_encode {
+    escape_xml(&uri_encode(raw, false))
+  } else {
+    escape_xml(raw)
+  }
 }
 
 /// Renders `ListBucketResult` XML for `ListObjects` and `ListObjectsV2`.
@@ -251,24 +265,39 @@ pub fn render_list_objects(spec: &ListObjectsXml<'_>) -> String {
     out,
     "<ListBucketResult xmlns=\"{S3_XMLNS}\"><Name>{}</Name><Prefix>{}</Prefix>",
     escape_xml(spec.bucket),
-    escape_xml(spec.prefix),
+    fmt_xml_val(spec.prefix, spec.url_encode),
   );
+  if spec.url_encode {
+    out.push_str("<EncodingType>url</EncodingType>");
+  }
   if spec.is_v2 {
     if let Some(tok) = spec.continuation_token {
-      let _ = write!(out, "<ContinuationToken>{}</ContinuationToken>", escape_xml(tok));
+      let _ = write!(
+        out,
+        "<ContinuationToken>{}</ContinuationToken>",
+        fmt_xml_val(tok, spec.url_encode)
+      );
     }
     if let Some(sa) = spec.marker_or_start_after {
-      let _ = write!(out, "<StartAfter>{}</StartAfter>", escape_xml(sa));
+      let _ = write!(
+        out,
+        "<StartAfter>{}</StartAfter>",
+        fmt_xml_val(sa, spec.url_encode)
+      );
     }
     let key_cnt = spec.item_li.len() + spec.common_prefix_li.len();
     let _ = write!(out, "<KeyCount>{}</KeyCount>", ibuf.format(key_cnt));
   } else {
     let marker = spec.marker_or_start_after.unwrap_or("");
-    let _ = write!(out, "<Marker>{}</Marker>", escape_xml(marker));
+    let _ = write!(out, "<Marker>{}</Marker>", fmt_xml_val(marker, spec.url_encode));
   }
   let _ = write!(out, "<MaxKeys>{}</MaxKeys>", ibuf.format(spec.max_keys));
   if let Some(delim) = spec.delimiter {
-    let _ = write!(out, "<Delimiter>{}</Delimiter>", escape_xml(delim));
+    let _ = write!(
+      out,
+      "<Delimiter>{}</Delimiter>",
+      fmt_xml_val(delim, spec.url_encode)
+    );
   }
   let _ = write!(
     out,
@@ -282,24 +311,37 @@ pub fn render_list_objects(spec: &ListObjectsXml<'_>) -> String {
       let _ = write!(
         out,
         "<NextContinuationToken>{}</NextContinuationToken>",
-        escape_xml(next)
+        fmt_xml_val(next, spec.url_encode)
       );
     } else {
-      let _ = write!(out, "<NextMarker>{}</NextMarker>", escape_xml(next));
+      let _ = write!(
+        out,
+        "<NextMarker>{}</NextMarker>",
+        fmt_xml_val(next, spec.url_encode)
+      );
     }
   }
   for item in spec.item_li {
     let _ = write!(
       out,
-      "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>&quot;{}&quot;</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
-      escape_xml(&item.key),
+      "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>&quot;{}&quot;</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass>",
+      fmt_xml_val(&item.key, spec.url_encode),
       format_iso8601_ms(item.updated_ms),
       escape_xml(&item.etag),
       ibuf.format(item.size_byte),
     );
+    if let Some(owner) = spec.owner_id {
+      let esc = escape_xml(owner);
+      let _ = write!(out, "<Owner><ID>{esc}</ID><DisplayName>{esc}</DisplayName></Owner>");
+    }
+    out.push_str("</Contents>");
   }
   for cp in spec.common_prefix_li {
-    let _ = write!(out, "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", escape_xml(cp));
+    let _ = write!(
+      out,
+      "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+      fmt_xml_val(cp, spec.url_encode)
+    );
   }
   out.push_str("</ListBucketResult>");
   out
@@ -316,15 +358,46 @@ pub fn render_copy_object(updated_ms: u64, etag: &str) -> String {
   )
 }
 
+/// Deleted object receipt entry rendered inside `DeleteResult`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedXmlEntry {
+  /// Deleted object key.
+  pub key: String,
+  /// Deleted version id (when versioned).
+  pub version_id: Option<String>,
+  /// Whether a delete marker was created or deleted.
+  pub delete_marker: bool,
+  /// Delete marker version id.
+  pub delete_marker_version_id: Option<String>,
+}
+
 /// Renders `DeleteResult` XML (`POST /{bucket}?delete`).
 #[must_use]
-pub fn render_delete_objects(quiet: bool, deleted_li: &[String], err_li: &[(String, S3ErrCode, String)]) -> String {
-  let mut out = String::with_capacity(128 + deleted_li.len() * 48);
+pub fn render_delete_objects(
+  quiet: bool,
+  deleted_li: &[DeletedXmlEntry],
+  err_li: &[(String, S3ErrCode, String)],
+) -> String {
+  let mut out = String::with_capacity(128 + deleted_li.len() * 64);
   out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
   let _ = write!(out, "<DeleteResult xmlns=\"{S3_XMLNS}\">");
   if !quiet {
-    for key in deleted_li {
-      let _ = write!(out, "<Deleted><Key>{}</Key></Deleted>", escape_xml(key));
+    for item in deleted_li {
+      let _ = write!(out, "<Deleted><Key>{}</Key>", escape_xml(&item.key));
+      if let Some(vid) = &item.version_id {
+        let _ = write!(out, "<VersionId>{}</VersionId>", escape_xml(vid));
+      }
+      if item.delete_marker {
+        out.push_str("<DeleteMarker>true</DeleteMarker>");
+      }
+      if let Some(dmv) = &item.delete_marker_version_id {
+        let _ = write!(
+          out,
+          "<DeleteMarkerVersionId>{}</DeleteMarkerVersionId>",
+          escape_xml(dmv)
+        );
+      }
+      out.push_str("</Deleted>");
     }
   }
   for (key, code, msg) in err_li {
@@ -379,32 +452,46 @@ pub struct PartXmlEntry {
   pub size_byte: u64,
 }
 
+/// Inputs for rendering `ListPartsResult` XML.
+pub struct ListPartsXml<'a> {
+  /// Bucket name.
+  pub bucket: &'a str,
+  /// Object key.
+  pub key: &'a str,
+  /// Multipart upload id.
+  pub upload_id: &'a str,
+  /// Requested part number marker.
+  pub part_number_marker: u32,
+  /// Maximum parts requested.
+  pub max_parts: usize,
+  /// Whether more parts remain.
+  pub is_truncated: bool,
+  /// Next part number marker when truncated.
+  pub next_marker: Option<u32>,
+  /// Uploaded part entries.
+  pub part_li: &'a [PartXmlEntry],
+}
+
 /// Renders `ListPartsResult` XML.
 #[must_use]
-pub fn render_list_parts(
-  bucket: &str,
-  key: &str,
-  upload_id: &str,
-  max_parts: usize,
-  is_truncated: bool,
-  next_marker: Option<u32>,
-  part_li: &[PartXmlEntry],
-) -> String {
-  let mut out = String::with_capacity(256 + part_li.len() * 128);
+pub fn render_list_parts(spec: &ListPartsXml<'_>) -> String {
+  let mut out = String::with_capacity(256 + spec.part_li.len() * 128);
   let mut ibuf1 = Buffer::new();
   let mut ibuf2 = Buffer::new();
+  let mut ibuf3 = Buffer::new();
   out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
   let _ = write!(
     out,
-    "<ListPartsResult xmlns=\"{S3_XMLNS}\"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId><StorageClass>STANDARD</StorageClass><PartNumberMarker>0</PartNumberMarker><NextPartNumberMarker>{}</NextPartNumberMarker><MaxParts>{}</MaxParts><IsTruncated>{}</IsTruncated>",
-    escape_xml(bucket),
-    escape_xml(key),
-    escape_xml(upload_id),
-    ibuf1.format(next_marker.unwrap_or(0)),
-    ibuf2.format(max_parts),
-    if is_truncated { "true" } else { "false" },
+    "<ListPartsResult xmlns=\"{S3_XMLNS}\"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId><StorageClass>STANDARD</StorageClass><PartNumberMarker>{}</PartNumberMarker><NextPartNumberMarker>{}</NextPartNumberMarker><MaxParts>{}</MaxParts><IsTruncated>{}</IsTruncated>",
+    escape_xml(spec.bucket),
+    escape_xml(spec.key),
+    escape_xml(spec.upload_id),
+    ibuf1.format(spec.part_number_marker),
+    ibuf2.format(spec.next_marker.unwrap_or(0)),
+    ibuf3.format(spec.max_parts),
+    if spec.is_truncated { "true" } else { "false" },
   );
-  for p in part_li {
+  for p in spec.part_li {
     let _ = write!(
       out,
       "<Part><PartNumber>{}</PartNumber><LastModified>{}</LastModified><ETag>&quot;{}&quot;</ETag><Size>{}</Size></Part>",
@@ -429,64 +516,95 @@ pub struct UploadXmlEntry {
   pub created_ms: u64,
 }
 
+/// Inputs for rendering `ListMultipartUploadsResult` XML.
+pub struct ListUploadsXml<'a> {
+  /// Bucket name.
+  pub bucket: &'a str,
+  /// Prefix filter.
+  pub prefix: &'a str,
+  /// Optional delimiter.
+  pub delimiter: Option<&'a str>,
+  /// Key marker.
+  pub key_marker: Option<&'a str>,
+  /// UploadId marker.
+  pub upload_id_marker: Option<&'a str>,
+  /// Next key marker when truncated.
+  pub next_key_marker: Option<&'a str>,
+  /// Next uploadId marker when truncated.
+  pub next_upload_id_marker: Option<&'a str>,
+  /// Maximum uploads requested.
+  pub max_uploads: usize,
+  /// Whether results are truncated.
+  pub is_truncated: bool,
+  /// Whether `encoding-type=url` was requested.
+  pub url_encode: bool,
+  /// Upload entries.
+  pub upload_li: &'a [UploadXmlEntry],
+  /// Folded common prefixes.
+  pub common_prefix_li: &'a [String],
+}
+
 /// Renders `ListMultipartUploadsResult` XML.
 #[must_use]
-pub fn render_list_uploads(
-  bucket: &str,
-  prefix: &str,
-  max_uploads: usize,
-  upload_li: &[UploadXmlEntry],
-) -> String {
-  let mut out = String::with_capacity(256 + upload_li.len() * 128);
+pub fn render_list_uploads(spec: &ListUploadsXml<'_>) -> String {
+  let mut out = String::with_capacity(256 + spec.upload_li.len() * 128);
   let mut ibuf = Buffer::new();
   out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
   let _ = write!(
     out,
-    "<ListMultipartUploadsResult xmlns=\"{S3_XMLNS}\"><Bucket>{}</Bucket><Prefix>{}</Prefix><MaxUploads>{}</MaxUploads><IsTruncated>false</IsTruncated>",
-    escape_xml(bucket),
-    escape_xml(prefix),
-    ibuf.format(max_uploads),
+    "<ListMultipartUploadsResult xmlns=\"{S3_XMLNS}\"><Bucket>{}</Bucket><KeyMarker>{}</KeyMarker><UploadIdMarker>{}</UploadIdMarker><Prefix>{}</Prefix>",
+    escape_xml(spec.bucket),
+    fmt_xml_val(spec.key_marker.unwrap_or(""), spec.url_encode),
+    escape_xml(spec.upload_id_marker.unwrap_or("")),
+    fmt_xml_val(spec.prefix, spec.url_encode),
   );
-  for u in upload_li {
+  if spec.url_encode {
+    out.push_str("<EncodingType>url</EncodingType>");
+  }
+  if let Some(delim) = spec.delimiter {
+    let _ = write!(out, "<Delimiter>{}</Delimiter>", fmt_xml_val(delim, spec.url_encode));
+  }
+  if spec.is_truncated {
+    if let Some(nkm) = spec.next_key_marker {
+      let _ = write!(out, "<NextKeyMarker>{}</NextKeyMarker>", fmt_xml_val(nkm, spec.url_encode));
+    }
+    if let Some(num) = spec.next_upload_id_marker {
+      let _ = write!(out, "<NextUploadIdMarker>{}</NextUploadIdMarker>", escape_xml(num));
+    }
+  }
+  let _ = write!(
+    out,
+    "<MaxUploads>{}</MaxUploads><IsTruncated>{}</IsTruncated>",
+    ibuf.format(spec.max_uploads),
+    if spec.is_truncated { "true" } else { "false" },
+  );
+  for u in spec.upload_li {
     let _ = write!(
       out,
       "<Upload><Key>{}</Key><UploadId>{}</UploadId><StorageClass>STANDARD</StorageClass><Initiated>{}</Initiated></Upload>",
-      escape_xml(&u.key),
+      fmt_xml_val(&u.key, spec.url_encode),
       escape_xml(&u.upload_id),
       format_iso8601_ms(u.created_ms),
+    );
+  }
+  for cp in spec.common_prefix_li {
+    let _ = write!(
+      out,
+      "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+      fmt_xml_val(cp, spec.url_encode)
     );
   }
   out.push_str("</ListMultipartUploadsResult>");
   out
 }
 
-/// Renders `NotificationConfiguration` XML (`GET /{bucket}?notification`).
-#[must_use]
-pub fn render_notification_config(rule_li: &[BucketNotificationRule]) -> String {
-  let mut out = String::with_capacity(128 + rule_li.len() * 192);
-  out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-  let _ = write!(out, "<NotificationConfiguration xmlns=\"{S3_XMLNS}\">");
-  for rule in rule_li {
-    let _ = write!(
-      out,
-      "<CloudFunctionConfiguration><Id>{}</Id><CloudFunction>{}</CloudFunction>",
-      escape_xml(&rule.id),
-      escape_xml(&rule.target_fn_path),
-    );
-    if !rule.prefix.is_empty() {
-      let _ = write!(
-        out,
-        "<Filter><S3Key><FilterRule><Name>prefix</Name><Value>{}</Value></FilterRule></S3Key></Filter>",
-        escape_xml(&rule.prefix),
-      );
-    }
-    for ev in &rule.event_li {
-      let _ = write!(out, "<Event>{}</Event>", escape_xml(ev));
-    }
-    out.push_str("</CloudFunctionConfiguration>");
-  }
-  out.push_str("</NotificationConfiguration>");
-  out
+/// One target object inside `DeleteObjects`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteTarget {
+  /// Object key.
+  pub key: String,
+  /// Optional target version id.
+  pub version_id: Option<String>,
 }
 
 /// Parsed `POST /{bucket}?delete` request body.
@@ -494,12 +612,12 @@ pub fn render_notification_config(rule_li: &[BucketNotificationRule]) -> String 
 pub struct DeleteObjectsReq {
   /// Whether to suppress `<Deleted>` items in the response.
   pub quiet: bool,
-  /// Object keys requested for deletion.
-  pub key_li: Vec<String>,
+  /// Object targets requested for deletion.
+  pub target_li: Vec<DeleteTarget>,
 }
 
-/// Extracts every non-overlapping `<tag>...</tag>` inner slice in source order.
-fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a str>> {
+/// Extracts every non-overlapping `<tag>...</tag>` (or self-closing `<tag/>`) inner slice in source order.
+pub(crate) fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a str>> {
   let open = format!("<{tag}");
   let close = format!("</{tag}>");
   let mut out = Vec::new();
@@ -514,6 +632,11 @@ fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a str>> {
       rest = &after_open[1..];
       continue;
     }
+    if gt > 0 && after_open.as_bytes()[gt - 1] == b'/' {
+      out.push("");
+      rest = &after_open[gt + 1..];
+      continue;
+    }
     let body_start = &after_open[gt + 1..];
     let Some(end_pos) = body_start.find(&close) else {
       return Err(S3Error::new(S3ErrCode::MalformedXml, "missing closing XML tag"));
@@ -524,7 +647,7 @@ fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a str>> {
   Ok(out)
 }
 
-fn first_tag_text(xml: &str, tag: &str) -> S3Result<Option<String>> {
+pub(crate) fn first_tag_text(xml: &str, tag: &str) -> S3Result<Option<String>> {
   let blocks = iter_tag_blocks(xml, tag)?;
   Ok(blocks.first().map(|raw| unescape_xml(raw.trim())))
 }
@@ -544,7 +667,7 @@ pub fn parse_delete_xml(raw: &[u8]) -> S3Result<DeleteObjectsReq> {
       "DeleteObjects requires 1..=1000 <Object> entries",
     ));
   }
-  let mut key_li = Vec::with_capacity(obj_blocks.len());
+  let mut target_li = Vec::with_capacity(obj_blocks.len());
   for block in obj_blocks {
     let Some(key) = first_tag_text(block, "Key")? else {
       return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <Key> inside <Object>"));
@@ -552,9 +675,10 @@ pub fn parse_delete_xml(raw: &[u8]) -> S3Result<DeleteObjectsReq> {
     if key.is_empty() {
       return Err(S3Error::new(S3ErrCode::MalformedXml, "empty <Key> inside <Object>"));
     }
-    key_li.push(key);
+    let version_id = first_tag_text(block, "VersionId")?.filter(|v| !v.is_empty());
+    target_li.push(DeleteTarget { key, version_id });
   }
-  Ok(DeleteObjectsReq { quiet, key_li })
+  Ok(DeleteObjectsReq { quiet, target_li })
 }
 
 /// One part reference inside `CompleteMultipartUpload` XML.
@@ -600,69 +724,4 @@ pub fn parse_complete_multipart_xml(raw: &[u8]) -> S3Result<Vec<CompletePartReq>
     });
   }
   Ok(out)
-}
-
-/// Parses `<NotificationConfiguration>` XML into [`BucketNotificationConfig`].
-pub fn parse_notification_xml(bucket: &str, raw: &[u8]) -> S3Result<BucketNotificationConfig> {
-  let text = from_utf8(raw)
-    .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "XML payload must be UTF-8"))?;
-  if !text.contains("<NotificationConfiguration") {
-    return Err(S3Error::new(
-      S3ErrCode::MalformedXml,
-      "missing <NotificationConfiguration> root",
-    ));
-  }
-  let mut rule_li = Vec::new();
-  for (cfg_tag, target_tag) in [
-    ("CloudFunctionConfiguration", "CloudFunction"),
-    ("QueueConfiguration", "Queue"),
-    ("TopicConfiguration", "Topic"),
-  ] {
-    for block in iter_tag_blocks(text, cfg_tag)? {
-      let id = first_tag_text(block, "Id")?.unwrap_or_else(|| format!("rule-{}", rule_li.len() + 1));
-      let Some(raw_target) = first_tag_text(block, target_tag)? else {
-        return Err(S3Error::new(
-          S3ErrCode::MalformedXml,
-          "missing notification target element",
-        ));
-      };
-      let target_fn_path = raw_target
-        .strip_prefix("arn:anydb:worker:")
-        .unwrap_or(&raw_target)
-        .to_owned();
-      let mut prefix = String::new();
-      for rule_block in iter_tag_blocks(block, "FilterRule")? {
-        if let Some(name) = first_tag_text(rule_block, "Name")?
-          && name.eq_ignore_ascii_case("prefix")
-        {
-          prefix = first_tag_text(rule_block, "Value")?.unwrap_or_default();
-        }
-      }
-      let event_li: Vec<String> = iter_tag_blocks(block, "Event")?
-        .into_iter()
-        .map(|s| unescape_xml(s.trim()))
-        .collect();
-      if event_li.is_empty() {
-        return Err(S3Error::new(
-          S3ErrCode::MalformedXml,
-          "notification rule requires at least one <Event>",
-        ));
-      }
-      rule_li.push(BucketNotificationRule {
-        id,
-        prefix,
-        event_li,
-        target_fn_path,
-        max_attempts: 3,
-        base_backoff_ms: 100,
-        max_depth: 4,
-      });
-    }
-  }
-  let cfg = BucketNotificationConfig {
-    bucket: bucket.to_owned(),
-    rule_li,
-  };
-  cfg.validate()?;
-  Ok(cfg)
 }

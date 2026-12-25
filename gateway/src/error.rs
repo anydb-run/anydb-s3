@@ -28,8 +28,24 @@ pub enum S3ErrCode {
   NoSuchBucket,
   /// Target object key does not exist (`404`).
   NoSuchKey,
+  /// Target object version does not exist (`404`).
+  NoSuchVersion,
   /// Multipart upload identifier does not exist (`404`).
   NoSuchUpload,
+  /// Bucket or object tag set does not exist (`404`).
+  NoSuchTagSet,
+  /// Bucket policy does not exist (`404`).
+  NoSuchBucketPolicy,
+  /// Bucket public access block configuration does not exist (`404`).
+  NoSuchPublicAccessBlockConfiguration,
+  /// Bucket CORS configuration does not exist (`404`).
+  NoSuchCORSConfiguration,
+  /// Bucket lifecycle configuration does not exist (`404`).
+  NoSuchLifecycleConfiguration,
+  /// Bucket server-side encryption configuration does not exist (`404`).
+  ServerSideEncryptionConfigurationNotFoundError,
+  /// Bucket object lock configuration does not exist (`404`).
+  ObjectLockConfigurationNotFoundError,
   /// Bucket already exists in the owning tenant (`409`).
   BucketAlreadyOwnedByYou,
   /// Bucket already exists (`409`).
@@ -56,6 +72,16 @@ pub enum S3ErrCode {
   InvalidUri,
   /// Request argument or header value is invalid (`400`).
   InvalidArgument,
+  /// Request parameters or headers conflict (`400`).
+  InvalidRequest,
+  /// User metadata exceeds 2 KiB limit (`400`).
+  MetadataTooLarge,
+  /// Tag key or value is invalid (`400`).
+  InvalidTag,
+  /// Bucket policy JSON is malformed (`400`).
+  MalformedPolicy,
+  /// Multipart part is smaller than allowed minimum (`400`).
+  EntityTooSmall,
   /// Content digest header invalid (`400`).
   InvalidDigest,
   /// Computed payload MD5 did not match `Content-MD5` (`400`).
@@ -89,7 +115,17 @@ impl S3ErrCode {
     match self {
       Self::NoSuchBucket => "NoSuchBucket",
       Self::NoSuchKey => "NoSuchKey",
+      Self::NoSuchVersion => "NoSuchVersion",
       Self::NoSuchUpload => "NoSuchUpload",
+      Self::NoSuchTagSet => "NoSuchTagSet",
+      Self::NoSuchBucketPolicy => "NoSuchBucketPolicy",
+      Self::NoSuchPublicAccessBlockConfiguration => "NoSuchPublicAccessBlockConfiguration",
+      Self::NoSuchCORSConfiguration => "NoSuchCORSConfiguration",
+      Self::NoSuchLifecycleConfiguration => "NoSuchLifecycleConfiguration",
+      Self::ServerSideEncryptionConfigurationNotFoundError => {
+        "ServerSideEncryptionConfigurationNotFoundError"
+      }
+      Self::ObjectLockConfigurationNotFoundError => "ObjectLockConfigurationNotFoundError",
       Self::BucketAlreadyOwnedByYou => "BucketAlreadyOwnedByYou",
       Self::BucketAlreadyExists => "BucketAlreadyExists",
       Self::BucketNotEmpty => "BucketNotEmpty",
@@ -103,6 +139,11 @@ impl S3ErrCode {
       Self::InvalidBucketName => "InvalidBucketName",
       Self::InvalidUri => "InvalidURI",
       Self::InvalidArgument => "InvalidArgument",
+      Self::InvalidRequest => "InvalidRequest",
+      Self::MetadataTooLarge => "MetadataTooLarge",
+      Self::InvalidTag => "InvalidTag",
+      Self::MalformedPolicy => "MalformedPolicy",
+      Self::EntityTooSmall => "EntityTooSmall",
       Self::InvalidDigest => "InvalidDigest",
       Self::BadDigest => "BadDigest",
       Self::ContentSha256Mismatch => "XAmzContentSHA256Mismatch",
@@ -122,7 +163,17 @@ impl S3ErrCode {
   #[must_use]
   pub const fn status(self) -> StatusCode {
     match self {
-      Self::NoSuchBucket | Self::NoSuchKey | Self::NoSuchUpload => StatusCode::NOT_FOUND,
+      Self::NoSuchBucket
+      | Self::NoSuchKey
+      | Self::NoSuchVersion
+      | Self::NoSuchUpload
+      | Self::NoSuchTagSet
+      | Self::NoSuchBucketPolicy
+      | Self::NoSuchPublicAccessBlockConfiguration
+      | Self::NoSuchCORSConfiguration
+      | Self::NoSuchLifecycleConfiguration
+      | Self::ServerSideEncryptionConfigurationNotFoundError
+      | Self::ObjectLockConfigurationNotFoundError => StatusCode::NOT_FOUND,
       Self::BucketAlreadyOwnedByYou | Self::BucketAlreadyExists | Self::BucketNotEmpty => {
         StatusCode::CONFLICT
       }
@@ -136,6 +187,11 @@ impl S3ErrCode {
       Self::InvalidBucketName
       | Self::InvalidUri
       | Self::InvalidArgument
+      | Self::InvalidRequest
+      | Self::MetadataTooLarge
+      | Self::InvalidTag
+      | Self::MalformedPolicy
+      | Self::EntityTooSmall
       | Self::InvalidDigest
       | Self::BadDigest
       | Self::ContentSha256Mismatch

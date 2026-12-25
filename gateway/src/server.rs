@@ -1,10 +1,6 @@
 //! Per-core `!Send` asynchronous S3 HTTP/1.1 gateway built on `hio::srv`.
 
-use core::{
-  cell::Cell,
-  net::SocketAddr,
-  time::Duration,
-};
+use core::{cell::Cell, net::SocketAddr, time::Duration};
 use std::rc::Rc;
 
 use anydb_net::Shutdown;
@@ -21,8 +17,87 @@ use crate::{
   auth::{QueryParams, parse_s3_target},
   error::{S3ErrCode, S3Error, S3Result},
   meta::S3Store,
-  sigv4::authenticate_sigv4,
+  multipart::PartTarget,
+  sigv4::authenticate_sigv4_body,
 };
+
+const BUCKET_SUBRESOURCES: &[&str] = &[
+  "notification",
+  "uploads",
+  "delete",
+  "location",
+  "cors",
+  "tagging",
+  "policy",
+  "policyStatus",
+  "publicAccessBlock",
+  "versioning",
+  "versions",
+  "lifecycle",
+  "encryption",
+  "object-lock",
+];
+
+const BUCKET_LIST_PARAMS: &[&str] = &[
+  "list-type",
+  "prefix",
+  "delimiter",
+  "max-keys",
+  "continuation-token",
+  "start-after",
+  "marker",
+  "encoding-type",
+  "fetch-owner",
+  "key-marker",
+  "version-id-marker",
+  "max-uploads",
+  "upload-id-marker",
+];
+
+const OBJECT_PARAMS: &[&str] = &[
+  "versionId",
+  "uploadId",
+  "partNumber",
+  "uploads",
+  "tagging",
+  "retention",
+  "legal-hold",
+  "attributes",
+  "max-parts",
+  "part-number-marker",
+  "encoding-type",
+  "response-content-type",
+  "response-content-language",
+  "response-expires",
+  "response-cache-control",
+  "response-content-disposition",
+  "response-content-encoding",
+];
+
+fn is_passthrough_param(key: &str) -> bool {
+  key == "x-id" || key.len() >= 6 && key[..6].eq_ignore_ascii_case("x-amz-")
+}
+
+fn validate_query_params(method: Method, has_key: bool, query: &QueryParams) -> S3Result<()> {
+  for (k, _) in query.decoded_pairs() {
+    if is_passthrough_param(k) {
+      continue;
+    }
+    let allowed = if has_key {
+      OBJECT_PARAMS.contains(&k.as_str())
+    } else {
+      BUCKET_SUBRESOURCES.contains(&k.as_str())
+        || (method == Method::Get && BUCKET_LIST_PARAMS.contains(&k.as_str()))
+    };
+    if !allowed {
+      return Err(S3Error::new(
+        S3ErrCode::NotImplemented,
+        format!("unsupported S3 subresource or parameter: {k}"),
+      ));
+    }
+  }
+  Ok(())
+}
 
 /// Tuning configuration for the per-core S3 HTTP/1.1 gateway.
 #[derive(Debug, Clone)]
@@ -98,8 +173,15 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
   }
 
   async fn dispatch_inner(&self, ctx: &Ctx<Self>, trace_id: u64) -> S3Result<Response> {
+    if ctx.method() == Method::Options {
+      return self
+        .store
+        .handle_cors_preflight(ctx, self.cfg.base_domain.as_deref())
+        .await;
+    }
+
     let query = QueryParams::parse(ctx.query())?;
-    let session = authenticate_sigv4(
+    let (session, decoded_body) = authenticate_sigv4_body(
       ctx,
       &query,
       self.store.plane(),
@@ -107,34 +189,154 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       trace_id,
     )
     .await?;
+    let body_slice = decoded_body.as_deref().unwrap_or_else(|| ctx.body());
     let target = parse_s3_target(
       ctx.header("host"),
       ctx.head().path(),
       self.cfg.base_domain.as_deref(),
     )?;
 
-    match (ctx.method(), target.bucket.as_deref(), target.key.as_deref()) {
+    if target.bucket.is_some() {
+      validate_query_params(ctx.method(), target.key.is_some(), &query)?;
+    }
+
+    let resp = match (ctx.method(), target.bucket.as_deref(), target.key.as_deref()) {
       (Method::Get, None, None) => self.store.list_buckets(&session).await,
       (Method::Head, None, None) => Ok(Response::new(StatusCode::OK)),
       (_, None, _) => Err(S3Error::new(
         S3ErrCode::MethodNotAllowed,
         "unsupported service-level method",
       )),
+      // Bucket-level subresources
       (Method::Get, Some(b), None) if query.has("notification") => {
         self.store.get_notification(&session, b).await
       }
       (Method::Put, Some(b), None) if query.has("notification") => {
-        self.store.put_notification(&session, b, ctx.body()).await
+        self.store.put_notification(&session, b, body_slice).await
+      }
+      (Method::Get, Some(b), None) if query.has("location") => {
+        self.store.get_bucket_location(&session, b).await
+      }
+      (Method::Get, Some(b), None) if query.has("cors") => {
+        self.store.get_bucket_cors(&session, b).await
+      }
+      (Method::Put, Some(b), None) if query.has("cors") => {
+        self.store.put_bucket_cors(&session, b, body_slice).await
+      }
+      (Method::Delete, Some(b), None) if query.has("cors") => {
+        self.store.delete_bucket_cors(&session, b).await
+      }
+      (Method::Get, Some(b), None) if query.has("tagging") => {
+        self.store.get_bucket_tagging(&session, b).await
+      }
+      (Method::Put, Some(b), None) if query.has("tagging") => {
+        self.store.put_bucket_tagging(&session, b, body_slice).await
+      }
+      (Method::Delete, Some(b), None) if query.has("tagging") => {
+        self.store.delete_bucket_tagging(&session, b).await
+      }
+      (Method::Get, Some(b), None) if query.has("policy") => {
+        self.store.get_bucket_policy(&session, b).await
+      }
+      (Method::Put, Some(b), None) if query.has("policy") => {
+        self.store.put_bucket_policy(&session, b, body_slice).await
+      }
+      (Method::Delete, Some(b), None) if query.has("policy") => {
+        self.store.delete_bucket_policy(&session, b).await
+      }
+      (Method::Get, Some(b), None) if query.has("policyStatus") => {
+        self.store.get_bucket_policy_status(&session, b).await
+      }
+      (Method::Get, Some(b), None) if query.has("publicAccessBlock") => {
+        self.store.get_public_access_block(&session, b).await
+      }
+      (Method::Put, Some(b), None) if query.has("publicAccessBlock") => {
+        self.store.put_public_access_block(&session, b, body_slice).await
+      }
+      (Method::Delete, Some(b), None) if query.has("publicAccessBlock") => {
+        self.store.delete_public_access_block(&session, b).await
+      }
+      (Method::Get, Some(b), None) if query.has("versioning") => {
+        self.store.get_bucket_versioning(&session, b).await
+      }
+      (Method::Put, Some(b), None) if query.has("versioning") => {
+        self.store.put_bucket_versioning(&session, b, body_slice).await
+      }
+      (Method::Get, Some(b), None) if query.has("versions") => {
+        self.store.list_object_versions(&session, b, &query).await
+      }
+      (Method::Get, Some(b), None) if query.has("lifecycle") => {
+        self.store.get_bucket_lifecycle(&session, b).await
+      }
+      (Method::Put, Some(b), None) if query.has("lifecycle") => {
+        self.store.put_bucket_lifecycle(&session, b, body_slice).await
+      }
+      (Method::Delete, Some(b), None) if query.has("lifecycle") => {
+        self.store.delete_bucket_lifecycle(&session, b).await
+      }
+      (Method::Get, Some(b), None) if query.has("encryption") => {
+        self.store.get_bucket_encryption(&session, b).await
+      }
+      (Method::Put, Some(b), None) if query.has("encryption") => {
+        self.store.put_bucket_encryption(&session, b, body_slice).await
+      }
+      (Method::Delete, Some(b), None) if query.has("encryption") => {
+        self.store.delete_bucket_encryption(&session, b).await
+      }
+      (Method::Get, Some(b), None) if query.has("object-lock") => {
+        self.store.get_object_lock(&session, b).await
+      }
+      (Method::Put, Some(b), None) if query.has("object-lock") => {
+        self.store.put_object_lock(&session, b, body_slice).await
       }
       (Method::Get, Some(b), None) if query.has("uploads") => {
         self.store.list_multipart_uploads(&session, b, &query).await
       }
       (Method::Get, Some(b), None) => self.store.list_objects(&session, b, &query).await,
-      (Method::Put, Some(b), None) => self.store.create_bucket(&session, b).await,
+      (Method::Put, Some(b), None) => {
+        let lock_enabled = ctx
+          .header("x-amz-bucket-object-lock-enabled")
+          .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        self.store.create_bucket(&session, b, lock_enabled).await
+      }
       (Method::Head, Some(b), None) => self.store.head_bucket(&session, b).await,
       (Method::Delete, Some(b), None) => self.store.delete_bucket(&session, b).await,
       (Method::Post, Some(b), None) if query.has("delete") => {
-        self.store.delete_objects(&session, b, ctx.body()).await
+        self.store.delete_objects(ctx, &session, b, body_slice).await
+      }
+      // Object-level subresources & multipart
+      (Method::Get, Some(b), Some(k)) if query.has("tagging") => {
+        self.store.get_object_tagging(&session, b, k, &query).await
+      }
+      (Method::Put, Some(b), Some(k)) if query.has("tagging") => {
+        self
+          .store
+          .put_object_tagging(ctx, &session, b, k, &query, body_slice)
+          .await
+      }
+      (Method::Delete, Some(b), Some(k)) if query.has("tagging") => {
+        self.store.delete_object_tagging(&session, b, k, &query).await
+      }
+      (Method::Get, Some(b), Some(k)) if query.has("retention") => {
+        self.store.get_object_retention(&session, b, k, &query).await
+      }
+      (Method::Put, Some(b), Some(k)) if query.has("retention") => {
+        self
+          .store
+          .put_object_retention(ctx, &session, b, k, &query, body_slice)
+          .await
+      }
+      (Method::Get, Some(b), Some(k)) if query.has("legal-hold") => {
+        self.store.get_object_legal_hold(&session, b, k, &query).await
+      }
+      (Method::Put, Some(b), Some(k)) if query.has("legal-hold") => {
+        self
+          .store
+          .put_object_legal_hold(&session, b, k, &query, body_slice)
+          .await
+      }
+      (Method::Get, Some(b), Some(k)) if query.has("attributes") => {
+        self.store.get_object_attributes(&session, b, k, &query).await
       }
       (Method::Post, Some(b), Some(k)) if query.has("uploads") => {
         self.store.create_multipart_upload(ctx, &session, b, k).await
@@ -142,7 +344,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       (Method::Post, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
         self
           .store
-          .complete_multipart_upload(&session, b, k, upload_id, ctx.body())
+          .complete_multipart_upload(&session, b, k, upload_id, body_slice)
           .await
       }
       (Method::Put, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
@@ -152,10 +354,23 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
         let part_num = part_raw.parse::<u32>().map_err(|_| {
           S3Error::new(S3ErrCode::InvalidArgument, "invalid partNumber query parameter")
         })?;
-        self
-          .store
-          .upload_part(ctx, &session, b, k, part_num, upload_id)
-          .await
+        let target_part = PartTarget {
+          bucket: b,
+          key: k,
+          part_number: part_num,
+          upload_id,
+        };
+        if let Some(copy_src) = ctx.header("x-amz-copy-source") {
+          self
+            .store
+            .upload_part_copy(ctx, &session, target_part, copy_src)
+            .await
+        } else {
+          self
+            .store
+            .upload_part(ctx, &session, target_part, body_slice)
+            .await
+        }
       }
       (Method::Get, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
         self.store.list_parts(&session, b, k, upload_id, &query).await
@@ -169,18 +384,37 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Cl
       (Method::Put, Some(b), Some(k)) if let Some(copy_src) = ctx.header("x-amz-copy-source") => {
         self.store.copy_object(ctx, &session, b, k, copy_src).await
       }
-      (Method::Put, Some(b), Some(k)) => self.store.put_object(ctx, &session, b, k).await,
+      (Method::Put, Some(b), Some(k)) => {
+        self.store.put_object(ctx, &session, b, k, body_slice).await
+      }
       (Method::Get, Some(b), Some(k)) => {
-        self.store.get_or_head_object(ctx, &session, b, k, false).await
+        self
+          .store
+          .get_or_head_object(ctx, &session, b, k, &query, false)
+          .await
       }
       (Method::Head, Some(b), Some(k)) => {
-        self.store.get_or_head_object(ctx, &session, b, k, true).await
+        self
+          .store
+          .get_or_head_object(ctx, &session, b, k, &query, true)
+          .await
       }
-      (Method::Delete, Some(b), Some(k)) => self.store.delete_object(&session, b, k).await,
+      (Method::Delete, Some(b), Some(k)) => {
+        self.store.delete_object(ctx, &session, b, k, &query).await
+      }
       _ => Err(S3Error::new(
         S3ErrCode::MethodNotAllowed,
         "unsupported S3 request method or subresource",
       )),
+    }?;
+
+    if let Some(b) = target.bucket.as_deref() {
+      self
+        .store
+        .apply_cors_for_bucket(ctx, session.tenant_id, b, resp)
+        .await
+    } else {
+      Ok(resp)
     }
   }
 }

@@ -1,0 +1,420 @@
+//! Object-level metadata subresources (`?tagging`, `?retention`, `?legal-hold`, `?attributes`).
+
+use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
+use anydb_spi_kv::{CdcSource, KvStore, KvTxn};
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
+use anydb_spi_tenant::{AuthSession, CapMask};
+use hio::srv::{Ctx, Response, StatusCode};
+
+use crate::{
+  auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms},
+  bucket_cfg::{CFG_OBJECT_LOCK, ObjectLockConfig},
+  checksum::verify_content_md5,
+  error::{S3ErrCode, S3Error, S3Result},
+  meta::{
+    ObjectExtraMeta, ObjectVersionMeta, S3Store, extra_meta_key, format_etag_str,
+    push_unique_fence, version_meta_key,
+  },
+  object::validate_object_key,
+  xml::format_http_date_ms,
+  xml_config::{
+    parse_legal_hold_xml, parse_retention_xml, parse_tagging_xml, render_legal_hold_xml,
+    render_retention_xml, render_tagging_xml,
+  },
+  xml_version::render_object_attributes,
+};
+
+use crate::meta::{RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE};
+
+struct TargetVersion {
+  cur: ObjectCurrentRecord,
+  extra: ObjectExtraMeta,
+  stored_vid: String,
+  is_current: bool,
+}
+
+impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
+  S3Store<B, O>
+{
+  async fn resolve_target_version(
+    &self,
+    bucket_id: u64,
+    key: &str,
+    version_id: Option<&str>,
+  ) -> S3Result<TargetVersion> {
+    match self
+      .load_object_by_version(bucket_id, key, version_id)
+      .await?
+    {
+      Some((cur, ex_opt, is_dm)) => {
+        if is_dm {
+          return Err(S3Error::new(
+            S3ErrCode::MethodNotAllowed,
+            "method not allowed against delete marker",
+          ));
+        }
+        let extra = ex_opt.unwrap_or_default();
+        let stored_vid = if let Some(vid) = version_id {
+          vid.to_owned()
+        } else if extra.version_id.is_empty() {
+          String::from("null")
+        } else {
+          extra.version_id.clone()
+        };
+        let is_current = match version_id {
+          None => true,
+          Some(_) => self
+            .load_current_object(bucket_id, key)
+            .await?
+            .is_some_and(|(c, _)| c.version_seq == cur.version_seq),
+        };
+        Ok(TargetVersion {
+          cur,
+          extra,
+          stored_vid,
+          is_current,
+        })
+      }
+      None => {
+        if self.latest_is_delete_marker(bucket_id, key).await?.is_some() {
+          return Err(S3Error::new(
+            S3ErrCode::MethodNotAllowed,
+            "latest version is a delete marker",
+          ));
+        }
+        Err(S3Error::new(S3ErrCode::NoSuchKey, "object does not exist"))
+      }
+    }
+  }
+
+  async fn update_object_extra_in_txn(
+    &self,
+    bucket_id: u64,
+    key: &str,
+    stored_vid: &str,
+    is_current: bool,
+    updated_extra: ObjectExtraMeta,
+  ) -> S3Result<()> {
+    let kv = self.plane.store();
+    let mut txn = kv.begin(None).await?;
+    let mut fence_li = Vec::new();
+    let vm_key = version_meta_key(bucket_id, key, stored_vid);
+    if let Some(raw_vm) = txn.get(&vm_key, None).await?
+      && let Ok(mut vm) = icode::decode::<ObjectVersionMeta>(&raw_vm)
+    {
+      vm.extra = updated_extra.clone();
+      push_unique_fence(kv, &mut fence_li, &vm_key)?;
+      txn.put(vm_key, icode::encode(&vm))?;
+    }
+    if is_current {
+      let cur_key = object_current_key(bucket_id, key);
+      if txn.get(&cur_key, None).await?.is_some() {
+        let ex_key = extra_meta_key(bucket_id, key);
+        push_unique_fence(kv, &mut fence_li, &ex_key)?;
+        txn.put(ex_key, icode::encode(&updated_extra))?;
+      }
+    }
+    txn.commit(&fence_li, None).await?;
+    Ok(())
+  }
+
+  async fn ensure_object_lock_enabled(&self, bucket_id: u64) -> S3Result<()> {
+    let cfg = self
+      .load_bucket_cfg::<ObjectLockConfig>(bucket_id, CFG_OBJECT_LOCK)
+      .await?;
+    if !cfg.is_some_and(|c| c.enabled) {
+      return Err(S3Error::new(
+        S3ErrCode::InvalidRequest,
+        "bucket is missing an Object Lock configuration",
+      ));
+    }
+    Ok(())
+  }
+
+  /// `GET /{bucket}/{key}?tagging[&versionId=...]`.
+  pub async fn get_object_tagging(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    query: &QueryParams,
+  ) -> S3Result<Response> {
+    validate_object_key(key)?;
+    let res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .await?;
+    let target = self
+      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .await?;
+    let xml = render_tagging_xml(&target.extra.tags);
+    let mut resp = Response::new(StatusCode::OK)
+      .header("content-type", "application/xml")
+      .body(xml.into_bytes());
+    if !target.extra.version_id.is_empty() {
+      resp = resp.header("x-amz-version-id", target.extra.version_id);
+    }
+    Ok(resp)
+  }
+
+  /// `PUT /{bucket}/{key}?tagging[&versionId=...]`.
+  pub async fn put_object_tagging<G>(
+    &self,
+    ctx: &Ctx<G>,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    query: &QueryParams,
+    body: &[u8],
+  ) -> S3Result<Response> {
+    validate_object_key(key)?;
+    verify_content_md5(ctx.header("content-md5"), body)?;
+    let res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .await?;
+    let tags = parse_tagging_xml(body)?;
+    let mut target = self
+      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .await?;
+    let vid_hdr = target.extra.version_id.clone();
+    target.extra.tags = tags;
+    self
+      .update_object_extra_in_txn(
+        res.resource_id,
+        key,
+        &target.stored_vid,
+        target.is_current,
+        target.extra,
+      )
+      .await?;
+    let mut resp = Response::new(StatusCode::OK);
+    if !vid_hdr.is_empty() {
+      resp = resp.header("x-amz-version-id", vid_hdr);
+    }
+    Ok(resp)
+  }
+
+  /// `DELETE /{bucket}/{key}?tagging[&versionId=...]`.
+  pub async fn delete_object_tagging(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    query: &QueryParams,
+  ) -> S3Result<Response> {
+    validate_object_key(key)?;
+    let res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .await?;
+    let mut target = self
+      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .await?;
+    let vid_hdr = target.extra.version_id.clone();
+    target.extra.tags.clear();
+    self
+      .update_object_extra_in_txn(
+        res.resource_id,
+        key,
+        &target.stored_vid,
+        target.is_current,
+        target.extra,
+      )
+      .await?;
+    let mut resp = Response::new(StatusCode::NO_CONTENT);
+    if !vid_hdr.is_empty() {
+      resp = resp.header("x-amz-version-id", vid_hdr);
+    }
+    Ok(resp)
+  }
+
+  /// `GET /{bucket}/{key}?retention[&versionId=...]`.
+  pub async fn get_object_retention(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    query: &QueryParams,
+  ) -> S3Result<Response> {
+    validate_object_key(key)?;
+    let res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .await?;
+    self.ensure_object_lock_enabled(res.resource_id).await?;
+    let target = self
+      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .await?;
+    if target.extra.retention_mode == RETENTION_NONE {
+      return Err(S3Error::new(
+        S3ErrCode::ObjectLockConfigurationNotFoundError,
+        "object does not have a retention configuration",
+      ));
+    }
+    let xml = render_retention_xml(target.extra.retention_mode, target.extra.retain_until_ms);
+    Ok(
+      Response::new(StatusCode::OK)
+        .header("content-type", "application/xml")
+        .body(xml.into_bytes()),
+    )
+  }
+
+  /// `PUT /{bucket}/{key}?retention[&versionId=...]`.
+  pub async fn put_object_retention<G>(
+    &self,
+    ctx: &Ctx<G>,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    query: &QueryParams,
+    body: &[u8],
+  ) -> S3Result<Response> {
+    validate_object_key(key)?;
+    let res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .await?;
+    self.ensure_object_lock_enabled(res.resource_id).await?;
+    let (new_mode, new_until) = parse_retention_xml(body)?;
+    let now = now_ms();
+    if new_until <= now {
+      return Err(S3Error::new(
+        S3ErrCode::InvalidArgument,
+        "RetainUntilDate must be in the future",
+      ));
+    }
+    let bypass = ctx
+      .header("x-amz-bypass-governance-retention")
+      .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let mut target = self
+      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .await?;
+    let ex_mode = target.extra.retention_mode;
+    let ex_until = target.extra.retain_until_ms;
+    if ex_until > now {
+      if ex_mode == RETENTION_COMPLIANCE
+        && (new_mode != RETENTION_COMPLIANCE || new_until < ex_until)
+      {
+        return Err(S3Error::new(
+          S3ErrCode::AccessDenied,
+          "cannot reduce COMPLIANCE retention period",
+        ));
+      }
+      if ex_mode == RETENTION_GOVERNANCE && !bypass && (new_mode != ex_mode || new_until < ex_until)
+      {
+        return Err(S3Error::new(
+          S3ErrCode::AccessDenied,
+          "x-amz-bypass-governance-retention required to shorten GOVERNANCE retention",
+        ));
+      }
+    }
+    target.extra.retention_mode = new_mode;
+    target.extra.retain_until_ms = new_until;
+    self
+      .update_object_extra_in_txn(
+        res.resource_id,
+        key,
+        &target.stored_vid,
+        target.is_current,
+        target.extra,
+      )
+      .await?;
+    Ok(Response::new(StatusCode::OK))
+  }
+
+  /// `GET /{bucket}/{key}?legal-hold[&versionId=...]`.
+  pub async fn get_object_legal_hold(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    query: &QueryParams,
+  ) -> S3Result<Response> {
+    validate_object_key(key)?;
+    let res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .await?;
+    self.ensure_object_lock_enabled(res.resource_id).await?;
+    let target = self
+      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .await?;
+    let xml = render_legal_hold_xml(target.extra.legal_hold);
+    Ok(
+      Response::new(StatusCode::OK)
+        .header("content-type", "application/xml")
+        .body(xml.into_bytes()),
+    )
+  }
+
+  /// `PUT /{bucket}/{key}?legal-hold[&versionId=...]`.
+  pub async fn put_object_legal_hold(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    query: &QueryParams,
+    body: &[u8],
+  ) -> S3Result<Response> {
+    validate_object_key(key)?;
+    let res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .await?;
+    self.ensure_object_lock_enabled(res.resource_id).await?;
+    let hold = parse_legal_hold_xml(body)?;
+    let mut target = self
+      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .await?;
+    target.extra.legal_hold = hold;
+    self
+      .update_object_extra_in_txn(
+        res.resource_id,
+        key,
+        &target.stored_vid,
+        target.is_current,
+        target.extra,
+      )
+      .await?;
+    Ok(Response::new(StatusCode::OK))
+  }
+
+  /// `GET /{bucket}/{key}?attributes[&versionId=...]`.
+  pub async fn get_object_attributes(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    query: &QueryParams,
+  ) -> S3Result<Response> {
+    validate_object_key(key)?;
+    let res = self
+      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .await?;
+    let target = self
+      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .await?;
+    let parts_cnt = target.extra.multipart_parts;
+    let etag_hi = target.extra.etag_hi;
+    let etag_lo = target.extra.etag_lo;
+    let etag_str = if etag_hi != 0 || etag_lo != 0 {
+      format_etag_str(etag_hi, etag_lo, parts_cnt)
+    } else {
+      format!("{:016x}{:016x}", target.cur.etag, 0u64)
+    };
+    let checksum_pair = (target.extra.checksum_alg != 0
+      && !target.extra.checksum_b64.is_empty())
+    .then(|| {
+      let tag = match target.extra.checksum_alg {
+        1 => "ChecksumCRC32",
+        2 => "ChecksumCRC32C",
+        3 => "ChecksumSHA1",
+        _ => "ChecksumSHA256",
+      };
+      (tag, target.extra.checksum_b64.as_str())
+    });
+    let xml = render_object_attributes(&etag_str, target.cur.size_byte, checksum_pair, parts_cnt);
+    let mut resp = Response::new(StatusCode::OK)
+      .header("content-type", "application/xml")
+      .header("last-modified", format_http_date_ms(target.cur.updated_ms))
+      .body(xml.into_bytes());
+    if !target.extra.version_id.is_empty() {
+      resp = resp.header("x-amz-version-id", target.extra.version_id);
+    }
+    Ok(resp)
+  }
+}

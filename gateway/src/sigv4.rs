@@ -1,6 +1,6 @@
 //! AWS SigV4 header and presigned query signing and verification.
 
-use core::fmt::Write as _;
+use core::{fmt::Write as _, str::from_utf8};
 
 use anydb_base::crypto::{ct_eq, hmac_sha256, sha256};
 use anydb_spi_kv::{CdcSource, KvStore};
@@ -16,6 +16,10 @@ use crate::{
 };
 
 const MAX_PRESIGN_EXPIRES_SEC: u64 = 604_800;
+const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const STREAMING_SIGNED: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+const STREAMING_SIGNED_TRAILER: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
+const STREAMING_UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
 
 /// Parses an AWS SigV4 timestamp `YYYYMMDDTHHMMSSZ` into Unix seconds.
 pub fn parse_amz_date(raw: &str) -> S3Result<i64> {
@@ -216,6 +220,16 @@ fn hex_lower(bytes: &[u8]) -> String {
   out
 }
 
+fn derive_signing_key(secret: &[u8], date: &str, region: &str) -> [u8; 32] {
+  let mut k_secret = Vec::with_capacity(4 + secret.len());
+  k_secret.extend_from_slice(b"AWS4");
+  k_secret.extend_from_slice(secret);
+  let k_date = hmac_sha256(&k_secret, date.as_bytes());
+  let k_region = hmac_sha256(&k_date, region.as_bytes());
+  let k_service = hmac_sha256(&k_region, b"s3");
+  hmac_sha256(&k_service, b"aws4_request")
+}
+
 fn compute_sigv4_signature(
   secret: &[u8],
   date: &str,
@@ -226,16 +240,106 @@ fn compute_sigv4_signature(
   let scope = format!("{date}/{region}/s3/aws4_request");
   let req_hash = sha256_hex(canonical_req.as_bytes());
   let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
-
-  let mut k_secret = Vec::with_capacity(4 + secret.len());
-  k_secret.extend_from_slice(b"AWS4");
-  k_secret.extend_from_slice(secret);
-  let k_date = hmac_sha256(&k_secret, date.as_bytes());
-  let k_region = hmac_sha256(&k_date, region.as_bytes());
-  let k_service = hmac_sha256(&k_region, b"s3");
-  let k_signing = hmac_sha256(&k_service, b"aws4_request");
+  let k_signing = derive_signing_key(secret, date, region);
   let sig = hmac_sha256(&k_signing, string_to_sign.as_bytes());
   hex_lower(&sig)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamingKind {
+  Signed,
+  SignedTrailer,
+  UnsignedTrailer,
+}
+
+fn decode_aws_chunked(
+  raw: &[u8],
+  kind: StreamingKind,
+  k_signing: &[u8; 32],
+  amz_date: &str,
+  scope: &str,
+  seed_sig: &str,
+) -> S3Result<Vec<u8>> {
+  let mut out = Vec::new();
+  let mut rest = raw;
+  let mut prev_sig = seed_sig.to_ascii_lowercase();
+  let mut saw_final_zero = false;
+
+  while !rest.is_empty() {
+    let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+      return Err(S3Error::new(
+        S3ErrCode::InvalidArgument,
+        "malformed aws-chunked header line",
+      ));
+    };
+    let line = from_utf8(&rest[..crlf])
+      .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "non-UTF-8 aws-chunked header"))?;
+    let (len_hex, chunk_sig) = match line.split_once(';') {
+      Some((len_s, ext)) => {
+        let sig = ext
+          .split(';')
+          .find_map(|p| p.trim().strip_prefix("chunk-signature="))
+          .map(str::trim);
+        (len_s.trim(), sig)
+      }
+      None => (line.trim(), None),
+    };
+    let chunk_len = usize::from_str_radix(len_hex, 16)
+      .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid aws-chunked chunk size"))?;
+    rest = &rest[crlf + 2..];
+    if rest.len() < chunk_len + 2 {
+      return Err(S3Error::new(
+        S3ErrCode::InvalidArgument,
+        "truncated aws-chunked chunk payload",
+      ));
+    }
+    let chunk_data = &rest[..chunk_len];
+    if chunk_len > 0 && &rest[chunk_len..chunk_len + 2] != b"\r\n" {
+      return Err(S3Error::new(
+        S3ErrCode::InvalidArgument,
+        "missing CRLF after aws-chunked chunk",
+      ));
+    }
+    if matches!(kind, StreamingKind::Signed | StreamingKind::SignedTrailer) {
+      let Some(provided_sig) = chunk_sig else {
+        return Err(S3Error::new(
+          S3ErrCode::SignatureDoesNotMatch,
+          "missing aws-chunked chunk-signature",
+        ));
+      };
+      let chunk_hash = sha256_hex(chunk_data);
+      let sts = format!(
+        "AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{prev_sig}\n{EMPTY_SHA256_HEX}\n{chunk_hash}"
+      );
+      let expected = hex_lower(&hmac_sha256(k_signing, sts.as_bytes()));
+      if !ct_eq(expected.as_bytes(), provided_sig.to_ascii_lowercase().as_bytes()) {
+        return Err(S3Error::new(
+          S3ErrCode::SignatureDoesNotMatch,
+          "aws-chunked chunk signature mismatch",
+        ));
+      }
+      prev_sig = expected;
+    }
+    if chunk_len == 0 {
+      saw_final_zero = true;
+      if kind == StreamingKind::Signed && rest != b"\r\n" {
+        return Err(S3Error::new(
+          S3ErrCode::InvalidArgument,
+          "trailing bytes after final aws-chunked terminator",
+        ));
+      }
+      break;
+    }
+    out.extend_from_slice(chunk_data);
+    rest = &rest[chunk_len + 2..];
+  }
+  if !saw_final_zero {
+    return Err(S3Error::new(
+      S3ErrCode::InvalidArgument,
+      "missing zero-length terminating aws-chunked chunk",
+    ));
+  }
+  Ok(out)
 }
 
 /// Authenticates an incoming `hio::srv::Ctx` via AWS SigV4 headers or presigned query params.
@@ -246,6 +350,18 @@ pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
   max_skew_secs: Option<u64>,
   trace_id: u64,
 ) -> S3Result<AuthSession> {
+  let (session, _) = authenticate_sigv4_body(ctx, query, plane, max_skew_secs, trace_id).await?;
+  Ok(session)
+}
+
+/// Authenticates `ctx` and decodes `aws-chunked` streaming payloads when present.
+pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
+  ctx: &Ctx<G>,
+  query: &QueryParams,
+  plane: &TenantPlane<S>,
+  max_skew_secs: Option<u64>,
+  trace_id: u64,
+) -> S3Result<(AuthSession, Option<Vec<u8>>)> {
   let parts = if let Some(algo) = query.get("X-Amz-Algorithm") {
     if algo != "AWS4-HMAC-SHA256" {
       return Err(S3Error::new(
@@ -334,11 +450,21 @@ pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
     }
   }
 
+  let mut streaming: Option<StreamingKind> = None;
   let payload_hash = if parts.presigned {
     String::from("UNSIGNED-PAYLOAD")
   } else if let Some(hdr_hash) = ctx.header("x-amz-content-sha256") {
     if hdr_hash == "UNSIGNED-PAYLOAD" {
       String::from("UNSIGNED-PAYLOAD")
+    } else if hdr_hash == STREAMING_SIGNED {
+      streaming = Some(StreamingKind::Signed);
+      String::from(STREAMING_SIGNED)
+    } else if hdr_hash == STREAMING_SIGNED_TRAILER {
+      streaming = Some(StreamingKind::SignedTrailer);
+      String::from(STREAMING_SIGNED_TRAILER)
+    } else if hdr_hash == STREAMING_UNSIGNED_TRAILER {
+      streaming = Some(StreamingKind::UnsignedTrailer);
+      String::from(STREAMING_UNSIGNED_TRAILER)
     } else {
       let computed = sha256_hex(ctx.body());
       if !ct_eq(hdr_hash.to_ascii_lowercase().as_bytes(), computed.as_bytes()) {
@@ -375,6 +501,21 @@ pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
     ));
   }
 
+  let decoded_body = if let Some(kind) = streaming {
+    let k_signing = derive_signing_key(&secret, parts.date, parts.region);
+    let scope = format!("{}/{}/s3/aws4_request", parts.date, parts.region);
+    Some(decode_aws_chunked(
+      ctx.body(),
+      kind,
+      &k_signing,
+      parts.amz_date,
+      &scope,
+      &expected_sig,
+    )?)
+  } else {
+    None
+  };
+
   let Some(principal_id) = PrincipalId::new(principal.principal_id) else {
     return Err(S3Error::new(
       S3ErrCode::AccessDenied,
@@ -387,14 +528,17 @@ pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
       "S3 engine disabled or tenant suspended",
     ));
   }
-  Ok(AuthSession {
-    tenant_id,
-    principal_id,
-    engine_id: EngineId::S3,
-    cap_mask: CapMask::from_raw(principal.cap_mask),
-    trigger_ctx: TriggerCtx::new(trace_id),
-    is_system: false,
-  })
+  Ok((
+    AuthSession {
+      tenant_id,
+      principal_id,
+      engine_id: EngineId::S3,
+      cap_mask: CapMask::from_raw(principal.cap_mask),
+      trigger_ctx: TriggerCtx::new(trace_id),
+      is_system: false,
+    },
+    decoded_body,
+  ))
 }
 
 /// Inputs for [`sign_sigv4_headers`].

@@ -4,15 +4,25 @@
 
 pub mod auth;
 mod bucket;
+mod bucket_cfg;
+mod bucket_cors;
+pub mod checksum;
 pub mod error;
 pub mod meta;
 mod multipart;
+mod multipart_copy;
+mod multipart_list;
 mod object;
 mod object_copy;
+mod object_delete;
 mod object_list;
+mod object_meta_ops;
+mod object_version;
 pub mod server;
 pub mod sigv4;
 pub mod xml;
+pub mod xml_config;
+pub mod xml_version;
 
 pub use auth::{
   CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, decode_s3_access_key,
