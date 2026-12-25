@@ -24,6 +24,7 @@ mod object_meta_ops;
 mod object_stream;
 mod object_version;
 mod policy;
+mod policy_cache;
 mod policy_eval;
 pub mod server;
 mod sha256_stream;

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
+use anydb_spi_type::TenantId;
 use hio::{
   signal::ShutdownFlag,
   spawn_local,
@@ -15,7 +16,7 @@ use hio::{
 use hio_trait::IoResult;
 
 use crate::{
-  auth::{QueryParams, parse_s3_target},
+  auth::{QueryParams, parse_s3_route},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{DEFAULT_STREAM_RANGE_WINDOW_BYTE, S3Store},
   multipart::PartTarget,
@@ -227,13 +228,26 @@ impl<
     let seq = self.req_seq.get().wrapping_add(1).max(1);
     self.req_seq.set(seq);
     let req_id = format!("req-{seq:016x}");
-    match self.dispatch_inner(ctx, seq).await {
+    let mut cors_hint: Option<(TenantId, String)> = None;
+    let resp = match self.dispatch_inner(ctx, seq, &mut cors_hint).await {
       Ok(resp) => resp.header("x-amz-request-id", req_id),
       Err(err) => err.into_response(ctx.method(), ctx.head().path(), &req_id),
+    };
+    if ctx.method() != Method::Options && ctx.header("origin").is_some_and(|o| !o.is_empty()) {
+      return self
+        .store
+        .apply_cors_for_response(ctx, self.cfg.base_domain.as_deref(), cors_hint, resp)
+        .await;
     }
+    resp
   }
 
-  async fn dispatch_inner(&self, ctx: &Ctx<Self>, trace_id: u64) -> S3Result<Response> {
+  async fn dispatch_inner(
+    &self,
+    ctx: &Ctx<Self>,
+    trace_id: u64,
+    cors_hint: &mut Option<(TenantId, String)>,
+  ) -> S3Result<Response> {
     if ctx.method() == Method::Options {
       return self
         .store
@@ -250,13 +264,23 @@ impl<
       trace_id,
     )
     .await?;
-    let target = parse_s3_target(
+    let route = parse_s3_route(
       ctx.header("host"),
       ctx.head().path(),
       self.cfg.base_domain.as_deref(),
     )?;
+    if let Some(slug) = route.tenant_slug.as_deref()
+      && self.store.plane().resolve_tenant_name(slug).await? != Some(session.tenant_id)
+    {
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "virtual host tenant does not match credentials",
+      ));
+    }
+    let target = route.target;
 
-    if target.bucket.is_some() {
+    if let Some(b) = target.bucket.as_deref() {
+      *cors_hint = Some((session.tenant_id, b.to_owned()));
       validate_query_params(ctx.method(), target.key.is_some(), &query)?;
     }
 
@@ -282,7 +306,7 @@ impl<
     };
     let body_slice = ctrl_body.as_slice();
 
-    let resp = match (
+    match (
       ctx.method(),
       target.bucket.as_deref(),
       target.key.as_deref(),
@@ -552,15 +576,6 @@ impl<
         S3ErrCode::MethodNotAllowed,
         "unsupported S3 request method or subresource",
       )),
-    }?;
-
-    if let Some(b) = target.bucket.as_deref() {
-      self
-        .store
-        .apply_cors_for_bucket(ctx, session.tenant_id, b, resp)
-        .await
-    } else {
-      Ok(resp)
     }
   }
 }

@@ -176,55 +176,81 @@ pub fn strip_host_port(host: &str) -> &str {
   }
 }
 
-/// Extracts `(bucket, key)` using virtual-hosted-style when `Host` matches `<bucket>.<base_domain>`
-/// (or `<bucket>.localhost`), falling back to path-style `/{bucket}/{key}`.
-pub fn parse_s3_target(
+/// Parsed S3 request route including optional vhost tenant slug and target `(bucket, key)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct S3Route {
+  pub tenant_slug: Option<String>,
+  pub target: S3Target,
+}
+
+fn decode_vhost_key(raw_path: &str) -> S3Result<Option<String>> {
+  let rest = raw_path.strip_prefix('/').unwrap_or(raw_path);
+  if rest.is_empty() {
+    Ok(None)
+  } else {
+    Ok(Some(percent_decode(rest)?))
+  }
+}
+
+/// Extracts optional vhost tenant slug and `(bucket, key)` using `<bucket>.<base_domain>` or
+/// `<bucket>.<tenant>.<base_domain>` (or `.localhost`), falling back to path-style `/{bucket}/{key}`.
+pub(crate) fn parse_s3_route(
   host_header: Option<&str>,
   raw_path: &str,
   base_domain: Option<&str>,
-) -> S3Result<S3Target> {
+) -> S3Result<S3Route> {
   if let Some(host_raw) = host_header {
     let host = strip_host_port(host_raw);
     let host_clean = host.trim_matches(['[', ']']);
     if host_clean.parse::<IpAddr>().is_err() {
       let host_lower = host.to_ascii_lowercase();
-      let vhost_bucket = if let Some(base) = base_domain {
-        let base_lower = base.trim_matches('.').to_ascii_lowercase();
-        let suffix = format!(".{base_lower}");
-        host_lower
-          .strip_suffix(&suffix)
-          .filter(|prefix| !prefix.is_empty() && !prefix.contains('.'))
-          .map(str::to_owned)
-      } else {
-        host_lower
-          .strip_suffix(".localhost")
-          .filter(|prefix| !prefix.is_empty() && !prefix.contains('.'))
-          .map(str::to_owned)
+      let base_lower = base_domain
+        .map(|b| b.trim_matches('.').to_ascii_lowercase())
+        .filter(|b| !b.is_empty());
+      let suffix = match base_lower {
+        Some(base) => format!(".{base}"),
+        None => String::from(".localhost"),
       };
-      if let Some(bucket_raw) = vhost_bucket {
-        let bucket = percent_decode(&bucket_raw)?;
-        let rest = raw_path.strip_prefix('/').unwrap_or(raw_path);
-        let key = if rest.is_empty() {
-          None
-        } else {
-          Some(percent_decode(rest)?)
-        };
-        return Ok(S3Target {
-          bucket: Some(bucket),
-          key,
-        });
+      if let Some(prefix) = host_lower.strip_suffix(&suffix)
+        && !prefix.is_empty()
+      {
+        if !prefix.contains('.') {
+          return Ok(S3Route {
+            tenant_slug: None,
+            target: S3Target {
+              bucket: Some(percent_decode(prefix)?),
+              key: decode_vhost_key(raw_path)?,
+            },
+          });
+        }
+        if let Some((bucket_raw, slug_raw)) = prefix.rsplit_once('.')
+          && !bucket_raw.is_empty()
+          && !bucket_raw.contains('.')
+          && !slug_raw.is_empty()
+        {
+          return Ok(S3Route {
+            tenant_slug: Some(percent_decode(slug_raw)?),
+            target: S3Target {
+              bucket: Some(percent_decode(bucket_raw)?),
+              key: decode_vhost_key(raw_path)?,
+            },
+          });
+        }
       }
     }
   }
 
   let trimmed = raw_path.strip_prefix('/').unwrap_or(raw_path);
   if trimmed.is_empty() {
-    return Ok(S3Target {
-      bucket: None,
-      key: None,
+    return Ok(S3Route {
+      tenant_slug: None,
+      target: S3Target {
+        bucket: None,
+        key: None,
+      },
     });
   }
-  match trimmed.split_once('/') {
+  let target = match trimmed.split_once('/') {
     Some((b_raw, k_raw)) => {
       if b_raw.is_empty() {
         return Err(S3Error::new(
@@ -238,16 +264,30 @@ pub fn parse_s3_target(
       } else {
         Some(percent_decode(k_raw)?)
       };
-      Ok(S3Target {
+      S3Target {
         bucket: Some(bucket),
         key,
-      })
+      }
     }
-    None => Ok(S3Target {
+    None => S3Target {
       bucket: Some(percent_decode(trimmed)?),
       key: None,
-    }),
-  }
+    },
+  };
+  Ok(S3Route {
+    tenant_slug: None,
+    target,
+  })
+}
+
+/// Extracts `(bucket, key)` using virtual-hosted-style when `Host` matches `<bucket>.<base_domain>`
+/// or `<bucket>.<tenant>.<base_domain>`, falling back to path-style `/{bucket}/{key}`.
+pub fn parse_s3_target(
+  host_header: Option<&str>,
+  raw_path: &str,
+  base_domain: Option<&str>,
+) -> S3Result<S3Target> {
+  Ok(parse_s3_route(host_header, raw_path, base_domain)?.target)
 }
 
 /// Encodes a self-routing S3 Access Key ID embedding `tenant_id` and checksum.

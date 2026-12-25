@@ -39,6 +39,7 @@ pub fn parse_cors_xml(raw: &[u8]) -> S3Result<CorsConfig> {
     let allowed_origins: Vec<String> = iter_tag_blocks(block, "AllowedOrigin")?
       .into_iter()
       .map(|s| unescape_xml(s.trim()))
+      .filter(|s| !s.is_empty())
       .collect();
     let allowed_methods: Vec<String> = iter_tag_blocks(block, "AllowedMethod")?
       .into_iter()
@@ -50,6 +51,14 @@ pub fn parse_cors_xml(raw: &[u8]) -> S3Result<CorsConfig> {
         "CORSRule requires AllowedOrigin and AllowedMethod",
       ));
     }
+    for o in &allowed_origins {
+      if o.bytes().filter(|&b| b == b'*').count() > 1 {
+        return Err(S3Error::new(
+          S3ErrCode::MalformedXml,
+          "CORS AllowedOrigin supports at most one '*' wildcard",
+        ));
+      }
+    }
     for m in &allowed_methods {
       if !matches!(m.as_str(), "GET" | "PUT" | "POST" | "DELETE" | "HEAD") {
         return Err(S3Error::new(
@@ -58,13 +67,23 @@ pub fn parse_cors_xml(raw: &[u8]) -> S3Result<CorsConfig> {
         ));
       }
     }
-    let allowed_headers = iter_tag_blocks(block, "AllowedHeader")?
+    let allowed_headers: Vec<String> = iter_tag_blocks(block, "AllowedHeader")?
       .into_iter()
       .map(|s| unescape_xml(s.trim()))
+      .filter(|s| !s.is_empty())
       .collect();
+    for h in &allowed_headers {
+      if h.bytes().filter(|&b| b == b'*').count() > 1 {
+        return Err(S3Error::new(
+          S3ErrCode::MalformedXml,
+          "CORS AllowedHeader supports at most one '*' wildcard",
+        ));
+      }
+    }
     let expose_headers = iter_tag_blocks(block, "ExposeHeader")?
       .into_iter()
       .map(|s| unescape_xml(s.trim()))
+      .filter(|s| !s.is_empty())
       .collect();
     let max_age_seconds = match first_tag_text(block, "MaxAgeSeconds")? {
       Some(s) if !s.is_empty() => Some(

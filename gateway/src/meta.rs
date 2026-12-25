@@ -29,11 +29,10 @@ use icode::{Decode, Encode};
 pub use crate::keys::*;
 use crate::{
   auth::{CAP_S3_WRITE, now_ms, refresh_tenant_state},
-  bucket_cfg::{BucketPolicyRecord, CFG_PAB, CFG_POLICY, PublicAccessBlockConfig},
+  bucket_cfg::PublicAccessBlockConfig,
   error::{S3ErrCode, S3Error, S3Result},
-  policy_eval::{
-    CompiledPolicy, PolicyDecision, PolicyEvalReq, compile_bucket_policy, evaluate_bucket_policy,
-  },
+  policy_cache::PolicyCache,
+  policy_eval::{CompiledPolicy, PolicyDecision, PolicyEvalReq, evaluate_bucket_policy},
   usage_quota::{
     NoopQuotaLease, NoopUsageSink, S3QuotaLeaseSpi, S3QuotaLedger, S3UsageAccumulator, S3UsageSink,
   },
@@ -406,7 +405,7 @@ pub struct S3Store<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
   pub(crate) quota: Rc<S3QuotaLedger<L>>,
   pub(crate) stream_range_window_bytes: Cell<u64>,
   pub(crate) sweep_cursors: RefCell<[Option<Vec<u8>>; 2]>,
-  pub(crate) policy_cache: RefCell<Vec<(u64, String, Rc<CompiledPolicy>)>>,
+  pub(crate) policy_cache: PolicyCache,
 }
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
@@ -445,7 +444,7 @@ impl<
       quota,
       stream_range_window_bytes: Cell::new(DEFAULT_STREAM_RANGE_WINDOW_BYTE),
       sweep_cursors: RefCell::new([None, None]),
-      policy_cache: RefCell::new(Vec::new()),
+      policy_cache: PolicyCache::new(),
     })
   }
 
@@ -471,62 +470,6 @@ impl<
   #[must_use]
   pub(crate) const fn plane(&self) -> &TenantPlane<B> {
     &self.plane
-  }
-
-  pub(crate) fn evict_policy_cache(&self, bucket_id: u64) {
-    self
-      .policy_cache
-      .borrow_mut()
-      .retain(|(id, ..)| *id != bucket_id);
-  }
-
-  pub(crate) async fn load_policy_ctx(
-    &self,
-    session: &AuthSession,
-    bucket_id: u64,
-  ) -> S3Result<Option<LoadedPolicyCtx>> {
-    let Some(rec) = self
-      .load_bucket_cfg::<BucketPolicyRecord>(bucket_id, CFG_POLICY)
-      .await?
-    else {
-      self.evict_policy_cache(bucket_id);
-      return Ok(None);
-    };
-
-    let compiled = {
-      let mut cache = self.policy_cache.borrow_mut();
-      if let Some((_, cj, cc)) = cache.iter().find(|(id, ..)| *id == bucket_id)
-        && *cj == rec.policy_json
-      {
-        Rc::clone(cc)
-      } else {
-        let next = Rc::new(compile_bucket_policy(&rec.policy_json)?);
-        cache.retain(|(id, ..)| *id != bucket_id);
-        if cache.len() >= 64 {
-          cache.remove(0);
-        }
-        cache.push((bucket_id, rec.policy_json, Rc::clone(&next)));
-        next
-      }
-    };
-
-    let pab = if compiled.is_public {
-      self
-        .load_bucket_cfg::<PublicAccessBlockConfig>(bucket_id, CFG_PAB)
-        .await?
-    } else {
-      None
-    };
-    let principal_name = if compiled.needs_principal_name {
-      self
-        .plane
-        .get_principal(session.tenant_id, session.principal_id.get())
-        .await?
-        .map(|p| p.name)
-    } else {
-      None
-    };
-    Ok(Some((compiled, pab, principal_name)))
   }
 
   pub(crate) fn evaluate_loaded_policy(
