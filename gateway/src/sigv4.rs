@@ -1,6 +1,6 @@
 //! AWS SigV4 header and presigned query signing and verification.
 
-use core::{fmt::Write as _, str::from_utf8};
+use core::fmt::Write as _;
 
 use anydb_base::crypto::{ct_eq, hmac_sha256, sha256};
 use anydb_spi_kv::{CdcSource, KvStore};
@@ -12,11 +12,13 @@ use hio::srv::{Ctx, Method};
 use crate::{
   auth::{QueryParams, now_secs, percent_decode, resolve_s3_credential, uri_encode},
   error::{S3ErrCode, S3Error, S3Result},
+  sigv4_chunked::{StreamingKind, decode_aws_chunked},
   xml::{unix_secs_from_utc, utc_components_from_secs},
 };
 
 const MAX_PRESIGN_EXPIRES_SEC: u64 = 604_800;
-const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+pub(crate) const EMPTY_SHA256_HEX: &str =
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const STREAMING_SIGNED: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
 const STREAMING_SIGNED_TRAILER: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
 const STREAMING_UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
@@ -233,7 +235,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
   hex_lower(&sha256(bytes))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
   const HEX: &[u8; 16] = b"0123456789abcdef";
   let mut out = String::with_capacity(bytes.len() * 2);
   for &b in bytes {
@@ -266,106 +268,6 @@ fn compute_sigv4_signature(
   let k_signing = derive_signing_key(secret, date, region);
   let sig = hmac_sha256(&k_signing, string_to_sign.as_bytes());
   hex_lower(&sig)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StreamingKind {
-  Signed,
-  SignedTrailer,
-  UnsignedTrailer,
-}
-
-fn decode_aws_chunked(
-  raw: &[u8],
-  kind: StreamingKind,
-  k_signing: &[u8; 32],
-  amz_date: &str,
-  scope: &str,
-  seed_sig: &str,
-) -> S3Result<Vec<u8>> {
-  let mut out = Vec::new();
-  let mut rest = raw;
-  let mut prev_sig = seed_sig.to_ascii_lowercase();
-  let mut saw_final_zero = false;
-
-  while !rest.is_empty() {
-    let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "malformed aws-chunked header line",
-      ));
-    };
-    let line = from_utf8(&rest[..crlf])
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "non-UTF-8 aws-chunked header"))?;
-    let (len_hex, chunk_sig) = match line.split_once(';') {
-      Some((len_s, ext)) => {
-        let sig = ext
-          .split(';')
-          .find_map(|p| p.trim().strip_prefix("chunk-signature="))
-          .map(str::trim);
-        (len_s.trim(), sig)
-      }
-      None => (line.trim(), None),
-    };
-    let chunk_len = usize::from_str_radix(len_hex, 16)
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid aws-chunked chunk size"))?;
-    rest = &rest[crlf + 2..];
-    if rest.len() < chunk_len + 2 {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "truncated aws-chunked chunk payload",
-      ));
-    }
-    let chunk_data = &rest[..chunk_len];
-    if chunk_len > 0 && &rest[chunk_len..chunk_len + 2] != b"\r\n" {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "missing CRLF after aws-chunked chunk",
-      ));
-    }
-    if matches!(kind, StreamingKind::Signed | StreamingKind::SignedTrailer) {
-      let Some(provided_sig) = chunk_sig else {
-        return Err(S3Error::new(
-          S3ErrCode::SignatureDoesNotMatch,
-          "missing aws-chunked chunk-signature",
-        ));
-      };
-      let chunk_hash = sha256_hex(chunk_data);
-      let sts = format!(
-        "AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{prev_sig}\n{EMPTY_SHA256_HEX}\n{chunk_hash}"
-      );
-      let expected = hex_lower(&hmac_sha256(k_signing, sts.as_bytes()));
-      if !ct_eq(
-        expected.as_bytes(),
-        provided_sig.to_ascii_lowercase().as_bytes(),
-      ) {
-        return Err(S3Error::new(
-          S3ErrCode::SignatureDoesNotMatch,
-          "aws-chunked chunk signature mismatch",
-        ));
-      }
-      prev_sig = expected;
-    }
-    if chunk_len == 0 {
-      saw_final_zero = true;
-      if kind == StreamingKind::Signed && rest != b"\r\n" {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidArgument,
-          "trailing bytes after final aws-chunked terminator",
-        ));
-      }
-      break;
-    }
-    out.extend_from_slice(chunk_data);
-    rest = &rest[chunk_len + 2..];
-  }
-  if !saw_final_zero {
-    return Err(S3Error::new(
-      S3ErrCode::InvalidArgument,
-      "missing zero-length terminating aws-chunked chunk",
-    ));
-  }
-  Ok(out)
 }
 
 /// Authenticates an incoming `hio::srv::Ctx` via AWS SigV4 headers or presigned query params.
@@ -571,6 +473,7 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
     Some(decode_aws_chunked(
       ctx.body(),
       kind,
+      ctx.header("x-amz-trailer"),
       &k_signing,
       parts.amz_date,
       &scope,

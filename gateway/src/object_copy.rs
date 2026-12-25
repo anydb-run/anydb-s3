@@ -12,6 +12,7 @@ use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms, percent_decode},
+  bucket_cfg::BucketVersioningState,
   checksum::{
     SSEC_CHUNK_BYTE, open_sse_c_stored, parse_sse_c_headers, seal_sse_c_chunked,
     ssec_chunked_total_len, ssec_object_aad,
@@ -109,13 +110,24 @@ impl<
     let now = now_ms();
     let dst_hdrs = extract_put_headers(ctx, dst_lock_cfg.as_ref(), dst_enc_cfg.as_ref(), now)?;
 
+    let dst_existing = if dst_ver_state != BucketVersioningState::Enabled
+      || dst_if_match.is_some()
+      || dst_if_none.is_some()
+    {
+      self
+        .load_current_object(dst_res.resource_id, dst_key)
+        .await?
+    } else {
+      None
+    };
+
     let quota_guard = self
       .reserve_object_write_quota(WriteQuotaReq {
         session,
         res: &dst_res,
         versioning: dst_ver_state,
         key: dst_key,
-        known_prev: None,
+        known_prev: Some(dst_existing.as_ref().map(|(c, _)| c)),
         new_size: src_cur.size_byte,
       })
       .await?;

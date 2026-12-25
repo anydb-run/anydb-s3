@@ -7,7 +7,7 @@ use anydb_obj_s3::{
   BlobRef, INLINE_MAX_BYTE, ObjectCurrentRecord, Placement, key::object_current_key, placement_for,
 };
 use anydb_spi_kv::{
-  CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  CdcSource, KeyRange, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
 };
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
@@ -20,40 +20,36 @@ use hio::srv::{Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_WRITE, now_ms},
+  bucket_cfg::BucketVersioningState,
+  checksum::{
+    SSEC_CHUNK_BYTE, SSEC_CHUNK_HDR_LEN, SSEC_CHUNK_MAGIC, decode_ssec_chunk_header,
+    ssec_chunked_total_len,
+  },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BlobEntry, DEFAULT_BUCKET_NS, MultipartPartRecord, ObjectExtraMeta, S3Store,
-    bucket_lifecycle_lock_key, format_etag_str, mp_part_key, mp_upload_index_key, mp_upload_key,
-    push_unique_fence, scoped_obj_key,
+    bucket_lifecycle_lock_key, cleanup_upload_key, format_etag_str, mp_part_key, mp_part_range,
+    mp_upload_index_key, mp_upload_key, push_unique_fence, scoped_obj_key,
   },
   multipart::{MAX_PART_NUMBER, apply_sse_headers},
   object::validate_object_key,
   object_version::{WriteObjectOutcome, WriteObjectSpec},
+  ssec_mp::{SsecMpPartSpan, encode_ssec_mp_header, encode_ssec_mp_index_and_trailer},
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
-  xml::{parse_complete_multipart_xml, render_complete_multipart},
+  xml::{CompletePartReq, parse_complete_multipart_xml, render_complete_multipart},
 };
 
-const SSEC_MP_MAGIC: &[u8; 8] = b"SSECMP01";
+const PART_SCAN_BATCH: usize = 256;
 
 struct PartStreamState {
   global_hdr: Vec<u8>,
   global_sent: bool,
   part_idx: usize,
-  part_hdr_sent: bool,
   part_off: u64,
   inline_off: usize,
-}
-
-fn build_ssec_mp_header(upload_id: &str, part_cnt: u32) -> Vec<u8> {
-  let uid_bytes = upload_id.as_bytes();
-  let uid_len = u16::try_from(uid_bytes.len()).unwrap_or(u16::MAX);
-  let mut hdr = Vec::with_capacity(14 + uid_len as usize);
-  hdr.extend_from_slice(SSEC_MP_MAGIC);
-  hdr.extend_from_slice(&uid_len.to_be_bytes());
-  hdr.extend_from_slice(&uid_bytes[..uid_len as usize]);
-  hdr.extend_from_slice(&part_cnt.to_be_bytes());
-  hdr
+  trailer_bytes: Vec<u8>,
+  trailer_off: usize,
 }
 
 impl<
@@ -74,12 +70,165 @@ impl<
     Ok(self.obj.head(&ok).await?.size_byte)
   }
 
+  async fn resolve_part_chunk_len(
+    &self,
+    p: &MultipartPartRecord,
+    stored_len: u64,
+  ) -> S3Result<u32> {
+    if stored_len == ssec_chunked_total_len(p.size_byte, SSEC_CHUNK_BYTE) {
+      return Ok(SSEC_CHUNK_BYTE as u32);
+    }
+    if p.obj_key.is_empty() {
+      return if p.inline_data.starts_with(SSEC_CHUNK_MAGIC) {
+        let (cpl, _) = decode_ssec_chunk_header(&p.inline_data)?;
+        Ok(cpl)
+      } else {
+        Ok(0)
+      };
+    }
+    let peek_len = u32::try_from(stored_len.min(SSEC_CHUNK_HDR_LEN as u64))
+      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "peek len overflow"))?;
+    if peek_len < SSEC_CHUNK_HDR_LEN as u32 {
+      return Ok(0);
+    }
+    let ok = ObjKey::parse(&p.obj_key)?;
+    let hdr = self
+      .obj
+      .range_read(
+        &ok,
+        RangeSpec {
+          off: 0,
+          len: peek_len,
+        },
+      )
+      .await?;
+    if hdr.starts_with(SSEC_CHUNK_MAGIC) {
+      let (cpl, _) = decode_ssec_chunk_header(&hdr)?;
+      Ok(cpl)
+    } else {
+      Ok(0)
+    }
+  }
+
+  async fn scan_and_verify_parts(
+    &self,
+    bucket_id: u64,
+    upload_id: &str,
+    req_parts: &[CompletePartReq],
+  ) -> S3Result<Vec<(MultipartPartRecord, u64)>> {
+    let mut prev_num = 0u32;
+    for req_p in req_parts {
+      if req_p.part_number == 0 || req_p.part_number > MAX_PART_NUMBER {
+        return Err(S3Error::new(S3ErrCode::InvalidPart, "invalid part number"));
+      }
+      if req_p.part_number <= prev_num {
+        return Err(S3Error::new(
+          S3ErrCode::InvalidPartOrder,
+          "parts must be ordered in strictly ascending partNumber",
+        ));
+      }
+      prev_num = req_p.part_number;
+    }
+
+    let kv = self.plane.store();
+    let (_, pe) = mp_part_range(bucket_id, upload_id);
+    let mut lower = mp_part_key(bucket_id, upload_id, req_parts[0].part_number);
+    let mut req_idx = 0usize;
+    let mut selected = Vec::with_capacity(req_parts.len());
+
+    while req_idx < req_parts.len() {
+      let pairs = kv
+        .scan(
+          &KeyRange::forward(lower.clone(), pe.clone(), PART_SCAN_BATCH),
+          None,
+          None,
+        )
+        .await?;
+      if pairs.is_empty() {
+        return Err(S3Error::new(
+          S3ErrCode::InvalidPart,
+          format!("part {} does not exist", req_parts[req_idx].part_number),
+        ));
+      }
+      let batch_len = pairs.len();
+      let mut last_key = Vec::new();
+      for pair in pairs {
+        last_key = pair.key;
+        if req_idx >= req_parts.len() {
+          break;
+        }
+        let rec: MultipartPartRecord = icode::decode(&pair.val)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
+        let target = &req_parts[req_idx];
+        if rec.part_number < target.part_number {
+          continue;
+        }
+        if rec.part_number > target.part_number {
+          return Err(S3Error::new(
+            S3ErrCode::InvalidPart,
+            format!("part {} does not exist", target.part_number),
+          ));
+        }
+        if rec.etag_str() != target.etag.trim_matches('"') {
+          return Err(S3Error::new(
+            S3ErrCode::InvalidPart,
+            format!("part {} ETag mismatch", target.part_number),
+          ));
+        }
+        let stored_len = self.resolve_part_stored_len(&rec).await?;
+        selected.push((rec, stored_len));
+        req_idx += 1;
+      }
+      if req_idx >= req_parts.len() {
+        break;
+      }
+      if batch_len < PART_SCAN_BATCH {
+        return Err(S3Error::new(
+          S3ErrCode::InvalidPart,
+          format!("part {} does not exist", req_parts[req_idx].part_number),
+        ));
+      }
+      last_key.push(0);
+      lower = last_key;
+    }
+    Ok(selected)
+  }
+
+  async fn read_inline_assembled_part(
+    &self,
+    p: &MultipartPartRecord,
+    stored_len: u64,
+    out: &mut Vec<u8>,
+  ) -> S3Result<()> {
+    if p.obj_key.is_empty() {
+      out.extend_from_slice(&p.inline_data);
+      return Ok(());
+    }
+    let ok = ObjKey::parse(&p.obj_key)?;
+    let mut off = 0u64;
+    while off < stored_len {
+      let rem = (stored_len - off).min(DEFAULT_CHUNK_BYTE as u64);
+      let len = u32::try_from(rem)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "chunk read length overflow"))?;
+      let chunk = self.obj.range_read(&ok, RangeSpec { off, len }).await?;
+      if chunk.is_empty() {
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "unexpected empty multipart part range",
+        ));
+      }
+      off = off.saturating_add(chunk.len() as u64);
+      out.extend_from_slice(&chunk);
+    }
+    Ok(())
+  }
+
   async fn assemble_multipart_stream(
     &self,
     final_ok: &ObjKey,
     global_hdr: Vec<u8>,
-    is_ssec: bool,
     parts: &[(MultipartPartRecord, u64)],
+    trailer_bytes: Vec<u8>,
     expected_len: u64,
   ) -> S3Result<u32> {
     let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
@@ -88,9 +237,10 @@ impl<
       global_hdr,
       global_sent: false,
       part_idx: 0,
-      part_hdr_sent: false,
       part_off: 0,
       inline_off: 0,
+      trailer_bytes,
+      trailer_off: 0,
     });
     let hasher = RefCell::new(Crc32cHasher::new());
 
@@ -108,17 +258,16 @@ impl<
               }
             }
             if st.part_idx >= parts.len() {
+              if st.trailer_off < st.trailer_bytes.len() {
+                let end = (st.trailer_off + DEFAULT_CHUNK_BYTE).min(st.trailer_bytes.len());
+                let slice = st.trailer_bytes[st.trailer_off..end].to_vec();
+                st.trailer_off = end;
+                hasher.borrow_mut().update(&slice);
+                return Ok(Some(slice));
+              }
               return Ok(None);
             }
             let (p, stored_len) = &parts[st.part_idx];
-            if is_ssec && !st.part_hdr_sent {
-              st.part_hdr_sent = true;
-              let mut phdr = Vec::with_capacity(12);
-              phdr.extend_from_slice(&p.part_number.to_be_bytes());
-              phdr.extend_from_slice(&stored_len.to_be_bytes());
-              hasher.borrow_mut().update(&phdr);
-              return Ok(Some(phdr));
-            }
             if p.obj_key.is_empty() {
               if st.inline_off < p.inline_data.len() {
                 let end = (st.inline_off + DEFAULT_CHUNK_BYTE).min(p.inline_data.len());
@@ -130,7 +279,8 @@ impl<
               None
             } else if st.part_off < *stored_len {
               let rem = (*stored_len - st.part_off).min(DEFAULT_CHUNK_BYTE as u64);
-              let len = u32::try_from(rem).unwrap_or(DEFAULT_CHUNK_BYTE as u32);
+              let len = u32::try_from(rem)
+                .map_err(|_| ObjErr::InvalidArg("multipart chunk len overflow".into()))?;
               Some((p.obj_key.clone(), st.part_off, len))
             } else {
               None
@@ -152,7 +302,6 @@ impl<
 
           let mut st = state.borrow_mut();
           st.part_idx += 1;
-          st.part_hdr_sent = false;
           st.part_off = 0;
           st.inline_off = 0;
         }
@@ -192,43 +341,16 @@ impl<
     let upload = self.load_upload(bucket_id, upload_id, key).await?;
     let req_parts = parse_complete_multipart_xml(body)?;
 
-    let kv = self.plane.store();
-    let mut prev_num = 0u32;
-    let mut selected_parts = Vec::with_capacity(req_parts.len());
-    let mut total_size = 0u64;
-    let mut etag_input = Vec::with_capacity(req_parts.len() * 16);
+    let selected_parts = self
+      .scan_and_verify_parts(bucket_id, upload_id, &req_parts)
+      .await?;
 
-    for req_p in &req_parts {
-      if req_p.part_number == 0 || req_p.part_number > MAX_PART_NUMBER {
-        return Err(S3Error::new(S3ErrCode::InvalidPart, "invalid part number"));
-      }
-      if req_p.part_number <= prev_num {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidPartOrder,
-          "parts must be ordered in strictly ascending partNumber",
-        ));
-      }
-      prev_num = req_p.part_number;
-      let pkey = mp_part_key(bucket_id, upload_id, req_p.part_number);
-      let Some(raw) = kv.get(&pkey, None, None).await? else {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidPart,
-          format!("part {} does not exist", req_p.part_number),
-        ));
-      };
-      let rec: MultipartPartRecord = icode::decode(&raw)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
-      if rec.etag_str() != req_p.etag.trim_matches('"') {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidPart,
-          format!("part {} ETag mismatch", req_p.part_number),
-        ));
-      }
+    let mut total_size = 0u64;
+    let mut etag_input = Vec::with_capacity(selected_parts.len() * 16);
+    for (rec, _) in &selected_parts {
       etag_input.extend_from_slice(&rec.etag_hi.to_be_bytes());
       etag_input.extend_from_slice(&rec.etag_lo.to_be_bytes());
       total_size = total_size.saturating_add(rec.size_byte);
-      let stored_len = self.resolve_part_stored_len(&rec).await?;
-      selected_parts.push((rec, stored_len));
     }
 
     let final_hash = sha256(&etag_input);
@@ -238,62 +360,77 @@ impl<
     lo_bytes.copy_from_slice(&final_hash[8..16]);
     let etag_hi = u64::from_be_bytes(hi_bytes);
     let etag_lo = u64::from_be_bytes(lo_bytes);
-    let part_cnt = u32::try_from(selected_parts.len()).unwrap_or(u32::MAX);
+    let part_cnt = u32::try_from(selected_parts.len()).map_err(|_| {
+      S3Error::new(
+        S3ErrCode::InvalidRequest,
+        "multipart part count exceeds u32",
+      )
+    })?;
     let etag_str = format_etag_str(etag_hi, etag_lo, part_cnt);
 
     let now = now_ms();
     let versioning = self.load_versioning_state(bucket_id).await?;
+    let known_prev_cur = if versioning != BucketVersioningState::Enabled {
+      self.load_current_object(bucket_id, key).await?
+    } else {
+      None
+    };
     let quota_guard = self
       .reserve_object_write_quota(WriteQuotaReq {
         session,
         res: &res,
         versioning,
         key,
-        known_prev: None,
+        known_prev: Some(known_prev_cur.as_ref().map(|(c, _)| c)),
         new_size: total_size,
       })
       .await?;
 
     let is_ssec = !upload.sse_c_alg.is_empty();
-    let global_hdr = if is_ssec {
-      build_ssec_mp_header(upload_id, part_cnt)
+    let (global_hdr, trailer_bytes, expected_stored_len) = if is_ssec {
+      let hdr = encode_ssec_mp_header(upload_id, part_cnt)?;
+      let mut data_off = hdr.len() as u64;
+      let mut plain_off = 0u64;
+      let mut entries = Vec::with_capacity(selected_parts.len());
+      for (p, stored_len) in &selected_parts {
+        let chunk_plain_len = self.resolve_part_chunk_len(p, *stored_len).await?;
+        entries.push(SsecMpPartSpan {
+          part_num: p.part_number,
+          chunk_plain_len,
+          data_off,
+          stored_len: *stored_len,
+          plain_off,
+          plain_len: p.size_byte,
+        });
+        data_off = data_off.saturating_add(*stored_len);
+        plain_off = plain_off.saturating_add(p.size_byte);
+      }
+      let trailer = encode_ssec_mp_index_and_trailer(&entries, data_off)?;
+      let total_stored = data_off.saturating_add(trailer.len() as u64);
+      (hdr, trailer, total_stored)
     } else {
-      Vec::new()
-    };
-    let expected_stored_len = if is_ssec {
-      selected_parts
-        .iter()
-        .fold(global_hdr.len() as u64, |acc, (_, sl)| {
-          acc.saturating_add(12).saturating_add(*sl)
-        })
-    } else {
-      total_size
+      (Vec::new(), Vec::new(), total_size)
     };
 
     let mut new_obj_key: Option<ObjKey> = None;
+    let kv = self.plane.store();
     let cur_key = object_current_key(bucket_id, key);
     let ukey = mp_upload_key(bucket_id, upload_id);
     let idx_key = mp_upload_index_key(bucket_id, key, upload_id);
+    let cleanup_key = cleanup_upload_key(bucket_id, upload_id);
     let lock_key = bucket_lifecycle_lock_key(bucket_id);
 
     let commit_res: S3Result<(WriteObjectOutcome, KeyVersion)> = async {
       let (placement, inline_data, blob_entry, crc) = if expected_stored_len <= INLINE_MAX_BYTE {
-        let mut assembled = Vec::with_capacity(expected_stored_len as usize);
+        let cap = usize::try_from(expected_stored_len).unwrap_or(0);
+        let mut assembled = Vec::with_capacity(cap);
         assembled.extend_from_slice(&global_hdr);
         for (p, stored_len) in &selected_parts {
-          if is_ssec {
-            assembled.extend_from_slice(&p.part_number.to_be_bytes());
-            assembled.extend_from_slice(&stored_len.to_be_bytes());
-          }
-          if p.obj_key.is_empty() {
-            assembled.extend_from_slice(&p.inline_data);
-          } else {
-            let ok = ObjKey::parse(&p.obj_key)?;
-            let len = u32::try_from(*stored_len).unwrap_or(u32::MAX);
-            let bytes = self.obj.range_read(&ok, RangeSpec { off: 0, len }).await?;
-            assembled.extend_from_slice(&bytes);
-          }
+          self
+            .read_inline_assembled_part(p, *stored_len, &mut assembled)
+            .await?;
         }
+        assembled.extend_from_slice(&trailer_bytes);
         let c = crc32c(&assembled);
         (Placement::Inline, assembled, None, c)
       } else {
@@ -304,8 +441,8 @@ impl<
           .assemble_multipart_stream(
             &final_ok,
             global_hdr,
-            is_ssec,
             &selected_parts,
+            trailer_bytes,
             expected_stored_len,
           )
           .await?;
@@ -361,7 +498,7 @@ impl<
         updated_ms: now,
       };
 
-      for attempt in 0..16_usize {
+      for attempt in 0..32_usize {
         let mut txn = kv.begin(None).await?;
         if let Err(err) = txn
           .lock_keys(
@@ -392,7 +529,7 @@ impl<
             "bucket does not exist",
           ));
         }
-        let latest_up = match kv.get(&ukey, None, None).await {
+        let latest_up = match txn.get(&ukey, None).await {
           Ok(val) => val,
           Err(err) => {
             let _ = txn.rollback().await;
@@ -444,12 +581,14 @@ impl<
 
         push_unique_fence(kv, &mut fence_li, &ukey)?;
         push_unique_fence(kv, &mut fence_li, &idx_key)?;
+        push_unique_fence(kv, &mut fence_li, &cleanup_key)?;
         txn.delete(ukey.clone())?;
         txn.delete(idx_key.clone())?;
+        txn.put(cleanup_key.clone(), Vec::new())?;
 
         match txn.commit(&fence_li, None).await {
           Ok(commit) => return Ok((outcome, KeyVersion::new(commit.commit_ts))),
-          Err(KvErr::Conflict) if attempt < 15 => continue,
+          Err(KvErr::Conflict) if attempt < 31 => continue,
           Err(err) => return Err(err.into()),
         }
       }
@@ -461,7 +600,7 @@ impl<
     .await;
 
     match commit_res {
-      Ok((mut outcome, commit_ts)) => {
+      Ok((outcome, commit_ts)) => {
         let had_quota_guard = quota_guard.is_some();
         if let Some(guard) = quota_guard {
           guard.commit(
@@ -479,18 +618,28 @@ impl<
           now_ms: now,
           had_quota_guard,
         });
-        let mut part_blobs = Vec::new();
-        if let Err(err) = self
-          .drain_multipart_parts_in_batches(bucket_id, upload_id, &mut part_blobs)
+
+        match self
+          .drain_multipart_parts_in_batches(bucket_id, upload_id)
           .await
         {
-          part_blobs.append(&mut outcome.orphan_blobs);
-          self.delete_orphan_blobs(part_blobs).await;
-          return Err(err);
+          Ok(()) => {
+            if let Err(err) = self.delete_cleanup_marker(&cleanup_key).await {
+              log::warn!(
+                "deferred cleanup marker deletion for upload {upload_id}: {}",
+                err.message()
+              );
+            }
+          }
+          Err(err) => {
+            log::warn!(
+              "post-commit part drain failed for upload {upload_id}, marker retained: {}",
+              err.message()
+            );
+          }
         }
-        part_blobs.append(&mut outcome.orphan_blobs);
-        if !part_blobs.is_empty() {
-          self.delete_orphan_blobs(part_blobs).await;
+        if !outcome.orphan_blobs.is_empty() {
+          self.delete_orphan_blobs(outcome.orphan_blobs).await;
         }
         let xml = render_complete_multipart(bucket, key, &etag_str);
         let mut resp = Response::new(StatusCode::OK)
@@ -503,7 +652,7 @@ impl<
         Ok(apply_sse_headers(
           resp,
           &upload.sse_alg,
-          "",
+          &upload.sse_kms_key_id,
           &upload.sse_c_alg,
           &upload.sse_c_key_md5,
         ))

@@ -1,7 +1,7 @@
 //! S3 multipart upload lifecycle (`?uploads`, `?partNumber=&uploadId=`, abort).
 
 use anydb_obj_s3::INLINE_MAX_BYTE;
-use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_spi_obj::{MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::{EngineId, TenantId};
@@ -17,8 +17,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, S3Store,
-    bucket_lifecycle_lock_key, compute_etag_128, format_etag_str, mp_part_key, mp_upload_index_key,
-    mp_upload_key, push_unique_fence, scoped_obj_key,
+    bucket_lifecycle_lock_key, cleanup_upload_key, compute_etag_128, format_etag_str, mp_part_key,
+    mp_upload_index_key, mp_upload_key, push_unique_fence, scoped_obj_key,
   },
   object::validate_object_key,
   object_version::extract_put_headers,
@@ -192,7 +192,7 @@ impl<
     let kv = self.plane.store();
     let ukey = mp_upload_key(bucket_id, upload_id);
     let pkey = mp_part_key(bucket_id, upload_id, part_number);
-    for attempt in 0..16_usize {
+    for attempt in 0..32_usize {
       let mut txn = kv.begin(None).await?;
       if let Err(err) = txn
         .lock_keys(
@@ -206,20 +206,20 @@ impl<
         let _ = txn.rollback().await;
         return Err(err.into());
       }
-      let latest_up = match kv.get(&ukey, None, None).await {
+      let latest_up = match txn.get(&ukey, None).await {
         Ok(val) => val,
         Err(err) => {
           let _ = txn.rollback().await;
           return Err(err.into());
         }
       };
-      if latest_up.is_none() {
+      let Some(raw_up) = latest_up else {
         let _ = txn.rollback().await;
         return Err(S3Error::new(
           S3ErrCode::NoSuchUpload,
           "multipart upload aborted or completed",
         ));
-      }
+      };
       let mut fence_li = Vec::new();
       let prev_ok = match txn.get(&pkey, None).await? {
         Some(raw) => {
@@ -233,11 +233,13 @@ impl<
         }
         None => None,
       };
+      push_unique_fence(kv, &mut fence_li, &ukey)?;
       push_unique_fence(kv, &mut fence_li, &pkey)?;
+      txn.put_cond(ukey.clone(), raw_up, WriteCond::IfPresent)?;
       txn.put(pkey.clone(), icode::encode(part_rec))?;
       match txn.commit(&fence_li, None).await {
         Ok(_) => return Ok(prev_ok),
-        Err(KvErr::Conflict) if attempt < 15 => continue,
+        Err(KvErr::Conflict) if attempt < 31 => continue,
         Err(err) => return Err(err.into()),
       }
     }
@@ -452,7 +454,7 @@ impl<
         Ok(apply_sse_headers(
           resp,
           &up.sse_alg,
-          "",
+          &up.sse_kms_key_id,
           &up.sse_c_alg,
           &up.sse_c_key_md5,
         ))
@@ -483,6 +485,7 @@ impl<
     let ukey = mp_upload_key(bucket_id, upload_id);
     let idx_key = mp_upload_index_key(bucket_id, key, upload_id);
 
+    let cleanup_key = cleanup_upload_key(bucket_id, upload_id);
     for attempt in 0..16_usize {
       let mut txn = kv.begin(None).await?;
       if let Err(err) = txn
@@ -497,7 +500,7 @@ impl<
         let _ = txn.rollback().await;
         return Err(err.into());
       }
-      let latest = match kv.get(&ukey, None, None).await {
+      let latest = match txn.get(&ukey, None).await {
         Ok(val) => val,
         Err(err) => {
           let _ = txn.rollback().await;
@@ -523,8 +526,10 @@ impl<
       let mut fence_li = Vec::new();
       push_unique_fence(kv, &mut fence_li, &ukey)?;
       push_unique_fence(kv, &mut fence_li, &idx_key)?;
+      push_unique_fence(kv, &mut fence_li, &cleanup_key)?;
       txn.delete(ukey.clone())?;
       txn.delete(idx_key.clone())?;
+      txn.put(cleanup_key.clone(), Vec::new())?;
       match txn.commit(&fence_li, None).await {
         Ok(_) => break,
         Err(KvErr::Conflict) if attempt < 15 => continue,
@@ -532,12 +537,24 @@ impl<
       }
     }
 
-    let mut orphan_blobs = Vec::new();
-    self
-      .drain_multipart_parts_in_batches(bucket_id, upload_id, &mut orphan_blobs)
-      .await?;
-    if !orphan_blobs.is_empty() {
-      self.delete_orphan_blobs(orphan_blobs).await;
+    match self
+      .drain_multipart_parts_in_batches(bucket_id, upload_id)
+      .await
+    {
+      Ok(()) => {
+        if let Err(err) = self.delete_cleanup_marker(&cleanup_key).await {
+          log::warn!(
+            "deferred cleanup marker deletion for aborted upload {upload_id}: {}",
+            err.message()
+          );
+        }
+      }
+      Err(err) => {
+        log::warn!(
+          "post-abort part drain failed for upload {upload_id}, marker retained: {}",
+          err.message()
+        );
+      }
     }
     Ok(Response::new(StatusCode::NO_CONTENT))
   }

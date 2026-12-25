@@ -244,7 +244,7 @@ impl<
         Ok(apply_sse_headers(
           resp,
           &up.sse_alg,
-          "",
+          &up.sse_kms_key_id,
           &up.sse_c_alg,
           &up.sse_c_key_md5,
         ))

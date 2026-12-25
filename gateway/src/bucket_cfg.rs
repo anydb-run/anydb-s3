@@ -1,9 +1,7 @@
 //! Bucket configuration models (`CORS`, `Tagging`, `Policy`, `PublicAccessBlock`,
 //! `Versioning`, `Lifecycle`, `Encryption`, `ObjectLock`) and handlers.
 
-use core::str::from_utf8;
-
-use anydb_spi_kv::{CdcSource, KvStore, KvTxn};
+use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::AuthSession;
 use hio::srv::{Response, StatusCode};
@@ -12,13 +10,12 @@ use icode::{Decode, Encode};
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{S3Store, bucket_cfg_key, push_unique_fence},
+  meta::{RETENTION_NONE, S3Store, bucket_cfg_key, push_unique_fence},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_config::{
-    parse_encryption_xml, parse_lifecycle_xml, parse_object_lock_xml,
-    parse_public_access_block_xml, parse_tagging_xml, parse_versioning_xml, render_encryption_xml,
-    render_lifecycle_xml, render_object_lock_xml, render_policy_status_xml,
-    render_public_access_block_xml, render_tagging_xml, render_versioning_xml,
+    parse_encryption_xml, parse_lifecycle_xml, parse_object_lock_xml, parse_tagging_xml,
+    parse_versioning_xml, render_encryption_xml, render_lifecycle_xml, render_object_lock_xml,
+    render_tagging_xml, render_versioning_xml,
   },
   xml_version::render_location_constraint,
 };
@@ -199,6 +196,107 @@ impl<
     Ok(())
   }
 
+  /// Atomically initializes `Versioning = Enabled` and `ObjectLock = Enabled` in one transaction.
+  pub(crate) async fn init_object_lock_bucket_cfgs(&self, bucket_id: u64) -> S3Result<()> {
+    let kv = self.plane.store();
+    let k_ver = bucket_cfg_key(bucket_id, CFG_VERSIONING);
+    let k_lock = bucket_cfg_key(bucket_id, CFG_OBJECT_LOCK);
+    let lock_pair = [k_ver.as_slice(), k_lock.as_slice()];
+    let lock_cfg = ObjectLockConfig {
+      enabled: true,
+      default_mode: RETENTION_NONE,
+      default_days: None,
+      default_years: None,
+    };
+    let mut txn = kv.begin(None).await?;
+    if let Err(err) = txn
+      .lock_keys(&lock_pair, LockMode::Exclusive, LockWaitPolicy::Block, None)
+      .await
+    {
+      let _ = txn.rollback().await;
+      return Err(err.into());
+    }
+    let mut fence_li = Vec::new();
+    push_unique_fence(kv, &mut fence_li, &k_ver)?;
+    push_unique_fence(kv, &mut fence_li, &k_lock)?;
+    txn.put(k_ver, icode::encode(&BucketVersioningState::Enabled))?;
+    txn.put(k_lock, icode::encode(&lock_cfg))?;
+    txn.commit(&fence_li, None).await?;
+    Ok(())
+  }
+
+  pub(crate) async fn mutate_bucket_cfg_pair<F>(
+    &self,
+    bucket_id: u64,
+    primary_kind: u8,
+    guard_kind: u8,
+    mut op: F,
+  ) -> S3Result<()>
+  where
+    F: FnMut(Option<&[u8]>, Option<&[u8]>) -> S3Result<Option<Vec<u8>>>,
+  {
+    let kv = self.plane.store();
+    let k_primary = bucket_cfg_key(bucket_id, primary_kind);
+    let k_guard = bucket_cfg_key(bucket_id, guard_kind);
+    let lock_pair = if k_primary <= k_guard {
+      [k_primary.as_slice(), k_guard.as_slice()]
+    } else {
+      [k_guard.as_slice(), k_primary.as_slice()]
+    };
+    for attempt in 0..32_usize {
+      let mut txn = kv.begin(None).await?;
+      if let Err(err) = txn
+        .lock_keys(&lock_pair, LockMode::Exclusive, LockWaitPolicy::Block, None)
+        .await
+      {
+        let _ = txn.rollback().await;
+        return Err(err.into());
+      }
+      let primary_raw = match txn.get(&k_primary, None).await {
+        Ok(v) => v,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err.into());
+        }
+      };
+      let guard_raw = match txn.get(&k_guard, None).await {
+        Ok(v) => v,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err.into());
+        }
+      };
+      let next_val = match op(primary_raw.as_deref(), guard_raw.as_deref()) {
+        Ok(v) => v,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      let mut fence_li = Vec::new();
+      push_unique_fence(kv, &mut fence_li, &k_primary)?;
+      push_unique_fence(kv, &mut fence_li, &k_guard)?;
+      match next_val {
+        Some(bytes) => txn.put(k_primary.clone(), bytes)?,
+        None => txn.delete(k_primary.clone())?,
+      }
+      // Include guard key in write_map so concurrent writers trigger OCC conflict and re-read.
+      match guard_raw {
+        Some(bytes) => txn.put(k_guard.clone(), bytes)?,
+        None => txn.delete(k_guard.clone())?,
+      }
+      match txn.commit(&fence_li, None).await {
+        Ok(_) => return Ok(()),
+        Err(KvErr::Conflict) if attempt < 31 => continue,
+        Err(err) => return Err(err.into()),
+      }
+    }
+    Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "bucket config mutation exceeded conflict retries",
+    ))
+  }
+
   pub(crate) async fn load_versioning_state(
     &self,
     bucket_id: u64,
@@ -299,191 +397,6 @@ impl<
     Ok(Response::new(StatusCode::NO_CONTENT))
   }
 
-  /// `GET /{bucket}?policy`
-  pub async fn get_bucket_policy(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
-    let res = self
-      .authorize_bucket(
-        session,
-        bucket,
-        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
-      )
-      .await?;
-    let Some(rec) = self
-      .load_bucket_cfg::<BucketPolicyRecord>(res.resource_id, CFG_POLICY)
-      .await?
-    else {
-      return Err(S3Error::new(
-        S3ErrCode::NoSuchBucketPolicy,
-        "The bucket policy does not exist",
-      ));
-    };
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/json")
-        .body(rec.policy_json.into_bytes()),
-    )
-  }
-
-  /// `PUT /{bucket}?policy`
-  pub async fn put_bucket_policy(
-    &self,
-    session: &AuthSession,
-    bucket: &str,
-    body: &[u8],
-  ) -> S3Result<Response> {
-    let res = self
-      .authorize_bucket(
-        session,
-        bucket,
-        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
-      )
-      .await?;
-    let text = from_utf8(body)
-      .map_err(|_| S3Error::new(S3ErrCode::MalformedPolicy, "policy must be UTF-8"))?
-      .trim();
-    if !text.starts_with('{') || !text.ends_with('}') || !text.contains("Statement") {
-      return Err(S3Error::new(
-        S3ErrCode::MalformedPolicy,
-        "invalid bucket policy JSON",
-      ));
-    }
-    let is_public = policy_looks_public(text);
-    if is_public
-      && let Some(pab) = self
-        .load_bucket_cfg::<PublicAccessBlockConfig>(res.resource_id, CFG_PAB)
-        .await?
-      && pab.block_public_policy
-    {
-      return Err(S3Error::new(
-        S3ErrCode::AccessDenied,
-        "public bucket policy blocked by PublicAccessBlock",
-      ));
-    }
-    let rec = BucketPolicyRecord {
-      policy_json: text.to_owned(),
-      is_public,
-    };
-    self
-      .save_bucket_cfg(res.resource_id, CFG_POLICY, &rec)
-      .await?;
-    Ok(Response::new(StatusCode::NO_CONTENT))
-  }
-
-  /// `DELETE /{bucket}?policy`
-  pub async fn delete_bucket_policy(
-    &self,
-    session: &AuthSession,
-    bucket: &str,
-  ) -> S3Result<Response> {
-    let res = self
-      .authorize_bucket(
-        session,
-        bucket,
-        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
-      )
-      .await?;
-    self.delete_bucket_cfg(res.resource_id, CFG_POLICY).await?;
-    Ok(Response::new(StatusCode::NO_CONTENT))
-  }
-
-  /// `GET /{bucket}?policyStatus`
-  pub async fn get_bucket_policy_status(
-    &self,
-    session: &AuthSession,
-    bucket: &str,
-  ) -> S3Result<Response> {
-    let res = self
-      .authorize_bucket(
-        session,
-        bucket,
-        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
-      )
-      .await?;
-    let Some(rec) = self
-      .load_bucket_cfg::<BucketPolicyRecord>(res.resource_id, CFG_POLICY)
-      .await?
-    else {
-      return Err(S3Error::new(
-        S3ErrCode::NoSuchBucketPolicy,
-        "The bucket policy does not exist",
-      ));
-    };
-    let pab = self
-      .load_bucket_cfg::<PublicAccessBlockConfig>(res.resource_id, CFG_PAB)
-      .await?;
-    let effective_public = rec.is_public && !pab.is_some_and(|p| p.restrict_public_buckets);
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(render_policy_status_xml(effective_public).into_bytes()),
-    )
-  }
-
-  /// `GET /{bucket}?publicAccessBlock`
-  pub async fn get_public_access_block(
-    &self,
-    session: &AuthSession,
-    bucket: &str,
-  ) -> S3Result<Response> {
-    let res = self
-      .authorize_bucket(
-        session,
-        bucket,
-        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
-      )
-      .await?;
-    let Some(cfg) = self
-      .load_bucket_cfg::<PublicAccessBlockConfig>(res.resource_id, CFG_PAB)
-      .await?
-    else {
-      return Err(S3Error::new(
-        S3ErrCode::NoSuchPublicAccessBlockConfiguration,
-        "The public access block configuration was not found",
-      ));
-    };
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(render_public_access_block_xml(&cfg).into_bytes()),
-    )
-  }
-
-  /// `PUT /{bucket}?publicAccessBlock`
-  pub async fn put_public_access_block(
-    &self,
-    session: &AuthSession,
-    bucket: &str,
-    body: &[u8],
-  ) -> S3Result<Response> {
-    let res = self
-      .authorize_bucket(
-        session,
-        bucket,
-        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
-      )
-      .await?;
-    let cfg = parse_public_access_block_xml(body)?;
-    self.save_bucket_cfg(res.resource_id, CFG_PAB, &cfg).await?;
-    Ok(Response::new(StatusCode::OK))
-  }
-
-  /// `DELETE /{bucket}?publicAccessBlock`
-  pub async fn delete_public_access_block(
-    &self,
-    session: &AuthSession,
-    bucket: &str,
-  ) -> S3Result<Response> {
-    let res = self
-      .authorize_bucket(
-        session,
-        bucket,
-        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
-      )
-      .await?;
-    self.delete_bucket_cfg(res.resource_id, CFG_PAB).await?;
-    Ok(Response::new(StatusCode::NO_CONTENT))
-  }
-
   /// `GET /{bucket}?versioning`
   pub async fn get_bucket_versioning(
     &self,
@@ -520,19 +433,29 @@ impl<
       )
       .await?;
     let next = parse_versioning_xml(body)?;
-    if next == BucketVersioningState::Suspended
-      && let Some(lock) = self
-        .load_bucket_cfg::<ObjectLockConfig>(res.resource_id, CFG_OBJECT_LOCK)
-        .await?
-      && lock.enabled
-    {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidRequest,
-        "cannot suspend versioning on an Object Lock enabled bucket",
-      ));
-    }
+    let encoded = icode::encode(&next);
     self
-      .save_bucket_cfg(res.resource_id, CFG_VERSIONING, &next)
+      .mutate_bucket_cfg_pair(
+        res.resource_id,
+        CFG_VERSIONING,
+        CFG_OBJECT_LOCK,
+        |_, lock_raw| {
+          if next == BucketVersioningState::Suspended
+            && let Some(raw) = lock_raw
+          {
+            let lock: ObjectLockConfig = icode::decode(raw).map_err(|_| {
+              S3Error::new(S3ErrCode::InternalError, "corrupt bucket configuration")
+            })?;
+            if lock.enabled {
+              return Err(S3Error::new(
+                S3ErrCode::InvalidRequest,
+                "cannot suspend versioning on an Object Lock enabled bucket",
+              ));
+            }
+          }
+          Ok(Some(encoded.clone()))
+        },
+      )
       .await?;
     Ok(Response::new(StatusCode::OK))
   }
@@ -715,24 +638,30 @@ impl<
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;
-    if self.load_versioning_state(res.resource_id).await? != BucketVersioningState::Enabled {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidRequest,
-        "Object Lock requires bucket versioning to be Enabled",
-      ));
-    }
     let cfg = parse_object_lock_xml(body)?;
+    let encoded = icode::encode(&cfg);
     self
-      .save_bucket_cfg(res.resource_id, CFG_OBJECT_LOCK, &cfg)
+      .mutate_bucket_cfg_pair(
+        res.resource_id,
+        CFG_OBJECT_LOCK,
+        CFG_VERSIONING,
+        |_, ver_raw| {
+          let ver = match ver_raw {
+            Some(raw) => icode::decode::<BucketVersioningState>(raw).map_err(|_| {
+              S3Error::new(S3ErrCode::InternalError, "corrupt bucket configuration")
+            })?,
+            None => BucketVersioningState::Unversioned,
+          };
+          if ver != BucketVersioningState::Enabled {
+            return Err(S3Error::new(
+              S3ErrCode::InvalidRequest,
+              "Object Lock requires bucket versioning to be Enabled",
+            ));
+          }
+          Ok(Some(encoded.clone()))
+        },
+      )
       .await?;
     Ok(Response::new(StatusCode::OK))
   }
-}
-
-fn policy_looks_public(text: &str) -> bool {
-  (text.contains("\"Principal\":\"*\"")
-    || text.contains("\"Principal\": \"*\"")
-    || text.contains("\"AWS\":\"*\"")
-    || text.contains("\"AWS\": \"*\""))
-    && (text.contains("\"Effect\":\"Allow\"") || text.contains("\"Effect\": \"Allow\""))
 }

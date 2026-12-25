@@ -1,14 +1,15 @@
 //! Base64, CRC32/CRC32C/MD5/SHA1/SHA256 checksums, HTTP date parsing, and SSE-C cipher.
 
-use core::str::from_utf8;
-
 use anydb_base::crypto::{ct_eq, hmac_sha256, md5, random_fill, sha1, sha256};
 use anydb_spi_obj::Checksum;
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response};
 
-use crate::error::{S3ErrCode, S3Error, S3Result};
 pub use crate::xml::parse_http_or_iso_secs;
+use crate::{
+  error::{S3ErrCode, S3Error, S3Result},
+  ssec_mp::{SSEC_MP_MAGIC, open_ssec_mp_inline},
+};
 
 const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -686,78 +687,8 @@ pub fn open_sse_c_stored(
       &raw[SSEC_CHUNK_HDR_LEN..],
     );
   }
-  if multipart_parts > 0 && raw.starts_with(b"SSECMP01") {
-    if raw.len() < 14 {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "corrupt multipart SSE-C header",
-      ));
-    }
-    let uid_len = usize::from(u16::from_be_bytes([raw[8], raw[9]]));
-    let mut off = 10 + uid_len;
-    if raw.len() < off + 4 {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "corrupt multipart SSE-C upload id",
-      ));
-    }
-    let upload_id = from_utf8(&raw[10..off])
-      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "invalid UTF-8 upload id"))?;
-    let count = u32::from_be_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
-    off += 4;
-    let mut plain = Vec::new();
-    for _ in 0..count {
-      if raw.len() < off + 12 {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "truncated multipart SSE-C part entry",
-        ));
-      }
-      let part_num = u32::from_be_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-      let plen = u64::from_be_bytes([
-        raw[off + 4],
-        raw[off + 5],
-        raw[off + 6],
-        raw[off + 7],
-        raw[off + 8],
-        raw[off + 9],
-        raw[off + 10],
-        raw[off + 11],
-      ]) as usize;
-      off += 12;
-      if raw.len() < off + plen {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "truncated multipart SSE-C part body",
-        ));
-      }
-      let part_slice = &raw[off..off + plen];
-      let part_aad = ssec_part_aad(bucket_id, upload_id, part_num);
-      let chunk = if part_slice.starts_with(SSEC_CHUNK_MAGIC) {
-        let (cpl, ppl) = decode_ssec_chunk_header(part_slice)?;
-        if ppl == 0 {
-          Vec::new()
-        } else {
-          open_sse_c_chunked_slice(
-            key,
-            &part_aad,
-            &SsecChunkSliceReq {
-              chunk_plain_len: cpl,
-              plain_len: ppl,
-              first_chunk: 0,
-              start: 0,
-              end: ppl - 1,
-            },
-            &part_slice[SSEC_CHUNK_HDR_LEN..],
-          )?
-        }
-      } else {
-        open_sse_c(key, &part_aad, part_slice)?
-      };
-      plain.extend_from_slice(&chunk);
-      off += plen;
-    }
-    return Ok(plain);
+  if multipart_parts > 0 && raw.starts_with(SSEC_MP_MAGIC) {
+    return open_ssec_mp_inline(key, bucket_id, raw);
   }
   open_sse_c(key, &ssec_object_aad(bucket_id, obj_key), raw)
 }

@@ -470,6 +470,7 @@ impl<
           let old_vm: ObjectVersionMeta = icode::decode(&raw_vm)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
           if !old_vm.is_delete_marker {
+            enforce_delete_lock(false, Some(&old_vm.extra), now)?;
             let old_b = i64::try_from(old_vm.size_byte).unwrap_or(i64::MAX);
             delta_logical_bytes = new_bytes.saturating_sub(old_b);
             delta_obj_cnt = 0;

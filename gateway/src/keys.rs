@@ -24,8 +24,12 @@ pub const OBJ_VERSION_META: u8 = 0x35;
 pub const OBJ_VERSION_LIST: u8 = 0x36;
 /// Gateway KV `b'o'` subdomain for key-ordered multipart upload listings (`(bucket_id, key, upload_id)`).
 pub const OBJ_MP_UPLOAD_INDEX: u8 = 0x37;
+/// Gateway KV `b'o'` subdomain for post-commit idempotent cleanup markers (`upload` or `bucket`).
+pub const OBJ_CLEANUP_PENDING: u8 = 0x38;
 
 const BUCKET_LIFECYCLE_LOCK_KIND: u8 = 0xFF;
+const CLEANUP_KIND_UPLOAD: u8 = 0;
+const CLEANUP_KIND_BUCKET: u8 = 1;
 
 /// Encodes `ObjectExtraMeta` key.
 #[must_use]
@@ -317,6 +321,82 @@ pub fn version_prefix_bounds(bucket_id: u64, prefix: &str) -> Option<(Vec<u8>, V
     .u64(bucket_id)
     .finish();
   bytes_prefix_bounds(&head, prefix.as_bytes())
+}
+
+/// Encodes post-commit idempotent upload-parts cleanup marker `(bucket_id, upload_id)`.
+#[must_use]
+pub fn cleanup_upload_key(bucket_id: u64, upload_id: &str) -> Vec<u8> {
+  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_UPLOAD])
+    .u64(bucket_id)
+    .bytes(upload_id.as_bytes())
+    .finish()
+}
+
+/// Encodes post-retire idempotent bucket cleanup marker `(bucket_id)`.
+#[must_use]
+pub fn cleanup_bucket_key(bucket_id: u64) -> Vec<u8> {
+  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_BUCKET])
+    .u64(bucket_id)
+    .finish()
+}
+
+/// Half-open bounds covering pending post-commit upload cleanup markers of `bucket_id`.
+#[must_use]
+pub fn cleanup_upload_bucket_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
+  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_UPLOAD])
+    .u64(bucket_id)
+    .finish();
+  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
+  (start, end)
+}
+
+/// Half-open bounds covering all pending post-commit upload cleanup markers.
+#[must_use]
+pub fn cleanup_upload_all_range() -> (Vec<u8>, Vec<u8>) {
+  let start = vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_UPLOAD];
+  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
+  (start, end)
+}
+
+/// Half-open bounds covering all pending retired-bucket cleanup markers.
+#[must_use]
+pub fn cleanup_bucket_all_range() -> (Vec<u8>, Vec<u8>) {
+  let start = vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_BUCKET];
+  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
+  (start, end)
+}
+
+/// Decodes `(bucket_id, upload_id)` from a pending upload cleanup marker key.
+#[must_use]
+pub fn decode_cleanup_upload_key(raw: &[u8]) -> Option<(u64, String)> {
+  if raw.len() < 3
+    || raw[0] != OBJ_PREFIX
+    || raw[1] != OBJ_CLEANUP_PENDING
+    || raw[2] != CLEANUP_KIND_UPLOAD
+  {
+    return None;
+  }
+  let mut cur = KeyCursor::new(&raw[3..]);
+  let bucket_id = cur.u64().ok()?;
+  let uid = String::from_utf8(cur.bytes().ok()?).ok()?;
+  cur.finish().ok()?;
+  Some((bucket_id, uid))
+}
+
+/// Decodes `bucket_id` from a pending retired-bucket cleanup marker key.
+#[must_use]
+pub fn decode_cleanup_bucket_key(raw: &[u8]) -> Option<u64> {
+  if raw.len() < 3
+    || raw[0] != OBJ_PREFIX
+    || raw[1] != OBJ_CLEANUP_PENDING
+    || raw[2] != CLEANUP_KIND_BUCKET
+  {
+    return None;
+  }
+  let mut cur = KeyCursor::new(&raw[3..]);
+  let bucket_id = cur.u64().ok()?;
+  cur.finish().ok()?;
+  Some(bucket_id)
 }
 
 /// Builds a strictly tenant- and bucket-scoped `ObjKey`.

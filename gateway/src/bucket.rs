@@ -6,7 +6,7 @@ use anydb_obj_s3::{
   EVENT_OBJECT_REMOVED_DELETE, key::bucket_object_range,
 };
 use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn, LockMode, LockWaitPolicy};
-use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi};
 use anydb_spi_type::{EngineId, EngineMask, ResourceId};
 use anydb_tenant::{CAP_TENANT_ADMIN, RESOURCE_ACTIVE, ResourceArgs};
@@ -16,13 +16,14 @@ use crate::{
   auth::{
     CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, refresh_tenant_state,
   },
-  bucket_cfg::{BucketVersioningState, CFG_OBJECT_LOCK, CFG_VERSIONING, ObjectLockConfig},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, RETENTION_NONE, S3Store,
-    bucket_cfg_range, bucket_lifecycle_lock_key, extra_meta_bucket_range, is_valid_bucket_name,
-    mp_part_range, mp_upload_bucket_range, mp_upload_index_bucket_range, mp_upload_index_key,
-    push_unique_fence, s3_hub, version_list_bucket_range, version_meta_bucket_range,
+    DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, S3Store, bucket_cfg_range,
+    bucket_lifecycle_lock_key, cleanup_bucket_all_range, cleanup_bucket_key,
+    cleanup_upload_all_range, cleanup_upload_bucket_range, decode_cleanup_bucket_key,
+    decode_cleanup_upload_key, extra_meta_bucket_range, is_valid_bucket_name, mp_part_range,
+    mp_upload_bucket_range, mp_upload_index_bucket_range, mp_upload_index_key, push_unique_fence,
+    s3_hub, version_list_bucket_range, version_meta_bucket_range,
   },
   usage_quota::{QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink},
   xml::{BucketXmlEntry, render_list_buckets},
@@ -174,25 +175,7 @@ impl<
       .await?;
 
     if object_lock_enabled {
-      self
-        .save_bucket_cfg(
-          rec.resource_id,
-          CFG_VERSIONING,
-          &BucketVersioningState::Enabled,
-        )
-        .await?;
-      self
-        .save_bucket_cfg(
-          rec.resource_id,
-          CFG_OBJECT_LOCK,
-          &ObjectLockConfig {
-            enabled: true,
-            default_mode: RETENTION_NONE,
-            default_days: None,
-            default_years: None,
-          },
-        )
-        .await?;
+      self.init_object_lock_bucket_cfgs(rec.resource_id).await?;
     }
 
     Ok(Response::new(StatusCode::OK).header("location", format!("/{bucket}")))
@@ -271,11 +254,22 @@ impl<
           "the bucket you tried to delete is not empty",
         ));
       }
+      let ckey = cleanup_bucket_key(res.resource_id);
+      let mut mark_txn = kv.begin(None).await?;
+      let mut mfence = Vec::new();
+      push_unique_fence(kv, &mut mfence, &ckey)?;
+      mark_txn.put(ckey.clone(), Vec::new())?;
+      mark_txn.commit(&mfence, None).await?;
+
       let hub = s3_hub();
-      self
+      if let Err(err) = self
         .plane
         .retire_resource(&hub, session, res.resource_id, false)
-        .await?;
+        .await
+      {
+        let _ = self.delete_cleanup_marker(&ckey).await;
+        return Err(err.into());
+      }
       Ok(res)
     }
     .await;
@@ -291,10 +285,36 @@ impl<
       }
     };
 
-    // Drain all abandoned multipart uploads, upload index entries, parts, and bucket configs in bounded batches.
-    let mut orphan_blobs = Vec::new();
+    if let Err(err) = self.cleanup_retired_bucket(res.resource_id).await {
+      log::warn!(
+        "post-retire cleanup deferred for bucket {}: {}",
+        res.resource_id,
+        err.message()
+      );
+    }
+
+    self.quota.evict_bucket(QuotaScopeKey {
+      tenant_id: session.tenant_id,
+      bucket_id: res.resource_id,
+      incarnation: res.incarnation,
+    });
+    Ok(Response::new(StatusCode::NO_CONTENT))
+  }
+
+  pub(crate) async fn delete_cleanup_marker(&self, key: &[u8]) -> S3Result<()> {
+    let kv = self.plane.store();
+    let mut txn = kv.begin(None).await?;
+    let mut fence_li = Vec::new();
+    push_unique_fence(kv, &mut fence_li, key)?;
+    txn.delete(key.to_vec())?;
+    txn.commit(&fence_li, None).await?;
+    Ok(())
+  }
+
+  async fn cleanup_retired_bucket(&self, bucket_id: u64) -> S3Result<()> {
+    let kv = self.plane.store();
     loop {
-      let (up_start, up_end) = mp_upload_bucket_range(res.resource_id);
+      let (up_start, up_end) = mp_upload_bucket_range(bucket_id);
       let uploads = kv
         .scan(
           &KeyRange::forward(up_start, up_end, DELETE_BATCH_LIMIT),
@@ -309,9 +329,9 @@ impl<
         let up: MultipartUploadRecord = icode::decode(&pair.val)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
         self
-          .drain_multipart_parts_in_batches(res.resource_id, &up.upload_id, &mut orphan_blobs)
+          .drain_multipart_parts_in_batches(bucket_id, &up.upload_id)
           .await?;
-        let idx_key = mp_upload_index_key(res.resource_id, &up.key, &up.upload_id);
+        let idx_key = mp_upload_index_key(bucket_id, &up.key, &up.upload_id);
         let mut txn = kv.begin(None).await?;
         let mut fence_li = Vec::new();
         push_unique_fence(kv, &mut fence_li, &pair.key)?;
@@ -322,28 +342,70 @@ impl<
       }
     }
     self
-      .delete_range_in_batches(mp_upload_index_bucket_range(res.resource_id))
+      .delete_range_in_batches(mp_upload_index_bucket_range(bucket_id))
       .await?;
     self
-      .delete_range_in_batches(bucket_cfg_range(res.resource_id))
+      .delete_range_in_batches(bucket_cfg_range(bucket_id))
       .await?;
-    if !orphan_blobs.is_empty() {
-      self.delete_orphan_blobs(orphan_blobs).await;
+    let (cu_s, cu_e) = cleanup_upload_bucket_range(bucket_id);
+    let pending_ups = kv
+      .scan(
+        &KeyRange::forward(cu_s, cu_e, DELETE_BATCH_LIMIT),
+        None,
+        None,
+      )
+      .await?;
+    for pair in pending_ups {
+      if let Some((_, uid)) = decode_cleanup_upload_key(&pair.key) {
+        self
+          .drain_multipart_parts_in_batches(bucket_id, &uid)
+          .await?;
+        self.delete_cleanup_marker(&pair.key).await?;
+      }
     }
+    self
+      .delete_cleanup_marker(&cleanup_bucket_key(bucket_id))
+      .await?;
+    Ok(())
+  }
 
-    self.quota.evict_bucket(QuotaScopeKey {
-      tenant_id: session.tenant_id,
-      bucket_id: res.resource_id,
-      incarnation: res.incarnation,
-    });
-    Ok(Response::new(StatusCode::NO_CONTENT))
+  /// Re-runs idempotent post-commit part and retired-bucket cleanups recorded in KV markers.
+  pub async fn sweep_pending_cleanups(&self, bucket_id: Option<u64>) -> S3Result<usize> {
+    let kv = self.plane.store();
+    let mut swept = 0usize;
+    let (us, ue) = match bucket_id {
+      Some(bid) => cleanup_upload_bucket_range(bid),
+      None => cleanup_upload_all_range(),
+    };
+    let pending_uploads = kv
+      .scan(&KeyRange::forward(us, ue, DELETE_BATCH_LIMIT), None, None)
+      .await?;
+    for pair in pending_uploads {
+      if let Some((bid, uid)) = decode_cleanup_upload_key(&pair.key) {
+        self.drain_multipart_parts_in_batches(bid, &uid).await?;
+        self.delete_cleanup_marker(&pair.key).await?;
+        swept += 1;
+      }
+    }
+    let (bs, be) = cleanup_bucket_all_range();
+    let pending_buckets = kv
+      .scan(&KeyRange::forward(bs, be, DELETE_BATCH_LIMIT), None, None)
+      .await?;
+    for pair in pending_buckets {
+      if let Some(bid) = decode_cleanup_bucket_key(&pair.key)
+        && bucket_id.is_none_or(|target| target == bid)
+      {
+        self.cleanup_retired_bucket(bid).await?;
+        swept += 1;
+      }
+    }
+    Ok(swept)
   }
 
   pub(crate) async fn drain_multipart_parts_in_batches(
     &self,
     bucket_id: u64,
     upload_id: &str,
-    orphan_blobs: &mut Vec<ObjKey>,
   ) -> S3Result<()> {
     let kv = self.plane.store();
     let (ps, pe) = mp_part_range(bucket_id, upload_id);
@@ -358,16 +420,26 @@ impl<
       if parts.is_empty() {
         return Ok(());
       }
-      let mut txn = kv.begin(None).await?;
-      let mut fence_li = Vec::new();
+      // Delete part blobs before removing KV tracking rows so transient ObjStore errors keep cleanup recoverable.
+      let mut del_keys = Vec::with_capacity(parts.len());
       for p in parts {
         let part: MultipartPartRecord = icode::decode(&p.val)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
         if !part.obj_key.is_empty() {
-          orphan_blobs.push(ObjKey::parse(&part.obj_key)?);
+          let ok = ObjKey::parse(&part.obj_key)?;
+          if let Err(err) = self.obj.delete(&ok).await
+            && !matches!(err, ObjErr::NotFound)
+          {
+            return Err(err.into());
+          }
         }
-        push_unique_fence(kv, &mut fence_li, &p.key)?;
-        txn.delete(p.key)?;
+        del_keys.push(p.key);
+      }
+      let mut txn = kv.begin(None).await?;
+      let mut fence_li = Vec::new();
+      for key in del_keys {
+        push_unique_fence(kv, &mut fence_li, &key)?;
+        txn.delete(key)?;
       }
       txn.commit(&fence_li, None).await?;
     }
