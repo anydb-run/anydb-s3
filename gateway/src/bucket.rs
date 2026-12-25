@@ -182,7 +182,12 @@ impl<
   /// `HEAD /{bucket}` — checks bucket existence and read authorization.
   pub async fn head_bucket(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let _res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:ListBucket",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     Ok(Response::new(StatusCode::OK))
   }
@@ -190,7 +195,12 @@ impl<
   /// `DELETE /{bucket}` — atomically fences concurrent writers, retires bucket, and drains all uploads/parts.
   pub async fn delete_bucket(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let initial_res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_DELETE))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:DeleteBucket",
+        CapMask::from_raw(CAP_S3_DELETE),
+      )
       .await?;
     let kv = self.plane.store();
     let lock_key = bucket_lifecycle_lock_key(initial_res.resource_id);
@@ -206,7 +216,12 @@ impl<
 
     let retire_res: S3Result<anydb_tenant::ResourceRecord> = async {
       let res = self
-        .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_DELETE))
+        .authorize_bucket_action(
+          session,
+          bucket,
+          "s3:DeleteBucket",
+          CapMask::from_raw(CAP_S3_DELETE),
+        )
         .await?;
       for (rs, re) in [
         bucket_object_range(res.resource_id),
@@ -272,13 +287,19 @@ impl<
       bucket_id: res.resource_id,
       incarnation: res.incarnation,
     });
+    self.evict_policy_cache(initial_res.resource_id);
     Ok(Response::new(StatusCode::NO_CONTENT))
   }
 
   /// `GET /{bucket}?notification` — returns configured bucket notification rules as XML.
   pub async fn get_notification(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let _res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:GetBucketNotification",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let s3_mask = EngineMask::one(EngineId::S3).map_or(0, EngineMask::raw);
     let bucket_prefix = format!("s3/{bucket}/");
@@ -328,7 +349,12 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let _res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:PutBucketNotification",
+        CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let cfg = parse_notification_xml(bucket, body)?;
     self.register_notifications(session, &cfg).await?;

@@ -1,4 +1,4 @@
-//! Minimal strict JSON parser, public-access detector, and handlers for S3 bucket policies and PAB.
+//! S3 bucket policy JSON parser and handlers for bucket policy and PublicAccessBlock.
 
 use core::str::from_utf8;
 
@@ -13,6 +13,7 @@ use crate::{
   bucket_cfg::{BucketPolicyRecord, CFG_PAB, CFG_POLICY, PublicAccessBlockConfig},
   error::{S3ErrCode, S3Error, S3Result},
   meta::S3Store,
+  policy_eval::compile_bucket_policy,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_config::{
     parse_public_access_block_xml, render_policy_status_xml, render_public_access_block_xml,
@@ -20,12 +21,12 @@ use crate::{
 };
 
 const MAX_JSON_DEPTH: usize = 32;
-const MAX_BUCKET_POLICY_BYTES: usize = 20 * 1024;
+pub(crate) const MAX_BUCKET_POLICY_BYTES: usize = 20 * 1024;
 
-enum JsonVal {
+pub(crate) enum JsonVal {
   Null,
-  Bool,
-  Num,
+  Bool(bool),
+  Num(String),
   Str(String),
   Arr(Vec<JsonVal>),
   Obj(Vec<(String, JsonVal)>),
@@ -145,11 +146,11 @@ impl<'a> JsonParser<'a> {
       b'"' => Ok(JsonVal::Str(self.parse_string()?)),
       b't' if self.bytes[self.pos..].starts_with(b"true") => {
         self.pos += 4;
-        Ok(JsonVal::Bool)
+        Ok(JsonVal::Bool(true))
       }
       b'f' if self.bytes[self.pos..].starts_with(b"false") => {
         self.pos += 5;
-        Ok(JsonVal::Bool)
+        Ok(JsonVal::Bool(false))
       }
       b'n' if self.bytes[self.pos..].starts_with(b"null") => {
         self.pos += 4;
@@ -161,6 +162,7 @@ impl<'a> JsonParser<'a> {
   }
 
   fn parse_number(&mut self) -> S3Result<JsonVal> {
+    let start = self.pos;
     if self.bytes.get(self.pos) == Some(&b'-') {
       self.pos += 1;
     }
@@ -195,7 +197,9 @@ impl<'a> JsonParser<'a> {
         self.pos += 1;
       }
     }
-    Ok(JsonVal::Num)
+    let raw = from_utf8(&self.bytes[start..self.pos])
+      .map_err(|_| self.err("invalid UTF-8 in policy JSON number"))?;
+    Ok(JsonVal::Num(raw.to_owned()))
   }
 
   fn parse_array(&mut self, depth: usize) -> S3Result<JsonVal> {
@@ -250,42 +254,8 @@ impl<'a> JsonParser<'a> {
   }
 }
 
-fn principal_is_wildcard(val: &JsonVal) -> bool {
-  match val {
-    JsonVal::Str(s) => s.trim() == "*",
-    JsonVal::Arr(items) => items.iter().any(principal_is_wildcard),
-    JsonVal::Obj(fields) => fields
-      .iter()
-      .any(|(k, v)| (k == "AWS" || k == "*") && principal_is_wildcard(v)),
-    JsonVal::Null | JsonVal::Bool | JsonVal::Num => false,
-  }
-}
-
-fn statement_is_public(stmt: &JsonVal) -> S3Result<bool> {
-  let JsonVal::Obj(fields) = stmt else {
-    return Err(S3Error::new(
-      S3ErrCode::MalformedPolicy,
-      "policy Statement entry must be a JSON object",
-    ));
-  };
-  let is_allow = fields
-    .iter()
-    .any(|(k, v)| k == "Effect" && matches!(v, JsonVal::Str(eff) if eff == "Allow"));
-  if !is_allow {
-    return Ok(false);
-  }
-  if fields.iter().any(|(k, _)| k == "NotPrincipal") {
-    return Ok(true);
-  }
-  Ok(
-    fields
-      .iter()
-      .any(|(k, v)| k == "Principal" && principal_is_wildcard(v)),
-  )
-}
-
-/// Validates S3 bucket policy JSON structure and reports whether any `Allow` statement grants `*`.
-pub(crate) fn is_public_bucket_policy(text: &str) -> S3Result<bool> {
+/// Strictly parses a bucket policy JSON string within the 20 KiB and nesting limits.
+pub(crate) fn parse_policy_json(text: &str) -> S3Result<JsonVal> {
   if text.len() > MAX_BUCKET_POLICY_BYTES {
     return Err(S3Error::new(
       S3ErrCode::MalformedPolicy,
@@ -301,33 +271,7 @@ pub(crate) fn is_public_bucket_policy(text: &str) -> S3Result<bool> {
       "trailing data after bucket policy JSON",
     ));
   }
-  let JsonVal::Obj(fields) = root else {
-    return Err(S3Error::new(
-      S3ErrCode::MalformedPolicy,
-      "bucket policy root must be a JSON object",
-    ));
-  };
-  let Some((_, stmt_val)) = fields.iter().find(|(k, _)| k == "Statement") else {
-    return Err(S3Error::new(
-      S3ErrCode::MalformedPolicy,
-      "bucket policy missing Statement field",
-    ));
-  };
-  match stmt_val {
-    JsonVal::Obj(_) => statement_is_public(stmt_val),
-    JsonVal::Arr(stmts) => {
-      for stmt in stmts {
-        if statement_is_public(stmt)? {
-          return Ok(true);
-        }
-      }
-      Ok(false)
-    }
-    _ => Err(S3Error::new(
-      S3ErrCode::MalformedPolicy,
-      "bucket policy Statement must be an object or array",
-    )),
-  }
+  Ok(root)
 }
 
 impl<
@@ -340,7 +284,12 @@ impl<
   /// `GET /{bucket}?policy`
   pub async fn get_bucket_policy(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:GetBucketPolicy",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(rec) = self
       .load_bucket_cfg::<BucketPolicyRecord>(res.resource_id, CFG_POLICY)
@@ -366,7 +315,12 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:PutBucketPolicy",
+        CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     if body.len() > MAX_BUCKET_POLICY_BYTES {
       return Err(S3Error::new(
@@ -377,7 +331,8 @@ impl<
     let text = from_utf8(body)
       .map_err(|_| S3Error::new(S3ErrCode::MalformedPolicy, "policy must be UTF-8"))?
       .trim();
-    let is_public = is_public_bucket_policy(text)?;
+    let compiled = compile_bucket_policy(text)?;
+    let is_public = compiled.is_public;
     let rec = BucketPolicyRecord {
       policy_json: text.to_owned(),
       is_public,
@@ -398,6 +353,7 @@ impl<
         Ok(Some(encoded.clone()))
       })
       .await?;
+    self.evict_policy_cache(res.resource_id);
     Ok(Response::new(StatusCode::NO_CONTENT))
   }
 
@@ -408,11 +364,17 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:DeleteBucketPolicy",
+        CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     self
       .mutate_bucket_cfg_pair(res.resource_id, CFG_POLICY, CFG_PAB, |_, _| Ok(None))
       .await?;
+    self.evict_policy_cache(res.resource_id);
     Ok(Response::new(StatusCode::NO_CONTENT))
   }
 
@@ -423,7 +385,12 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:GetBucketPolicyStatus",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(rec) = self
       .load_bucket_cfg::<BucketPolicyRecord>(res.resource_id, CFG_POLICY)
@@ -452,7 +419,12 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:GetBucketPublicAccessBlock",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(cfg) = self
       .load_bucket_cfg::<PublicAccessBlockConfig>(res.resource_id, CFG_PAB)
@@ -478,7 +450,12 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:PutBucketPublicAccessBlock",
+        CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let cfg = parse_public_access_block_xml(body)?;
     let encoded = icode::encode(&cfg);
@@ -497,7 +474,12 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:PutBucketPublicAccessBlock",
+        CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     self
       .mutate_bucket_cfg_pair(res.resource_id, CFG_PAB, CFG_POLICY, |_, _| Ok(None))

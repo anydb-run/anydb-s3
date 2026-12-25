@@ -244,7 +244,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:GetObject",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let req_vid = query.get("versionId");
     let Some((cur, ex, is_delete_marker)) = self

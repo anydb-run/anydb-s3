@@ -50,10 +50,22 @@ impl<
     validate_object_key(dst_key)?;
     let (src_bucket, src_key, src_ver) = parse_copy_source(copy_source)?;
     let src_res = self
-      .authorize_bucket(session, &src_bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_object(
+        session,
+        &src_bucket,
+        &src_key,
+        "s3:GetObject",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let dst_res = self
-      .authorize_bucket(session, dst_bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        dst_bucket,
+        dst_key,
+        "s3:PutObject",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
 
     let Some((src_cur, src_ex_opt, src_is_dm)) = self

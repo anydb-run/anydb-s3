@@ -319,9 +319,10 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let _res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:GetBucketLocation",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
       )
       .await?;
@@ -340,9 +341,10 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:GetBucketTagging",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
       )
       .await?;
@@ -370,9 +372,10 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:PutBucketTagging",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;
@@ -390,9 +393,10 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:DeleteBucketTagging",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;
@@ -407,9 +411,10 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:GetBucketVersioning",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
       )
       .await?;
@@ -429,9 +434,10 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:PutBucketVersioning",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;
@@ -470,9 +476,10 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:GetLifecycleConfiguration",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
       )
       .await?;
@@ -500,9 +507,10 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:PutLifecycleConfiguration",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;
@@ -520,9 +528,10 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:PutLifecycleConfiguration",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;
@@ -539,9 +548,10 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:GetEncryptionConfiguration",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
       )
       .await?;
@@ -569,9 +579,10 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:PutEncryptionConfiguration",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;
@@ -589,9 +600,10 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:PutEncryptionConfiguration",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;
@@ -604,9 +616,10 @@ impl<
   /// `GET /{bucket}?object-lock`
   pub async fn get_object_lock(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:GetBucketObjectLockConfiguration",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
       )
       .await?;
@@ -635,9 +648,10 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:PutBucketObjectLockConfiguration",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;

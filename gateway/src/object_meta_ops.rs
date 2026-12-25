@@ -207,7 +207,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:GetObjectTagging",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let target = self
       .resolve_target_version(res.resource_id, key, query.get("versionId"))
@@ -235,7 +241,13 @@ impl<
     validate_object_key(key)?;
     verify_content_md5(ctx.header("content-md5"), body)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:PutObjectTagging",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
     let tags = parse_tagging_xml(body)?;
     let updated = self
@@ -261,7 +273,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:DeleteObjectTagging",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
     let updated = self
       .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
@@ -286,7 +304,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:GetObjectRetention",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     self.ensure_object_lock_enabled(res.resource_id).await?;
     let target = self
@@ -318,7 +342,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:PutObjectRetention",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
     self.ensure_object_lock_enabled(res.resource_id).await?;
     let (new_mode, new_until) = parse_retention_xml(body)?;
@@ -373,7 +403,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:GetObjectLegalHold",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     self.ensure_object_lock_enabled(res.resource_id).await?;
     let target = self
@@ -398,7 +434,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:PutObjectLegalHold",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
     self.ensure_object_lock_enabled(res.resource_id).await?;
     let hold = parse_legal_hold_xml(body)?;
@@ -421,7 +463,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:GetObject",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let target = self
       .resolve_target_version(res.resource_id, key, query.get("versionId"))

@@ -44,7 +44,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:ListMultipartUploadParts",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let bucket_id = res.resource_id;
     let _up = self.load_upload(bucket_id, upload_id, key).await?;
@@ -126,11 +132,17 @@ impl<
     bucket: &str,
     query: &QueryParams,
   ) -> S3Result<Response> {
+    let prefix = query.get("prefix").unwrap_or("");
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_prefix(
+        session,
+        bucket,
+        "s3:ListBucketMultipartUploads",
+        Some(prefix),
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let bucket_id = res.resource_id;
-    let prefix = query.get("prefix").unwrap_or("");
     let delimiter = query.get("delimiter");
     if let Some(delim) = delimiter
       && (delim.is_empty() || delim.as_bytes().contains(&0))

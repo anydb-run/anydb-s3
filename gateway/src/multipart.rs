@@ -261,7 +261,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:PutObject",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
     let (_, lock_cfg, enc_cfg) = self.load_bucket_write_cfgs(res.resource_id).await?;
     let now = now_ms();
@@ -401,7 +407,13 @@ impl<
       ));
     }
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:PutObject",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
     let bucket_id = res.resource_id;
     let up = self.load_upload(bucket_id, upload_id, key).await?;
@@ -561,7 +573,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:AbortMultipartUpload",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
     let bucket_id = res.resource_id;
     let kv = self.plane.store();

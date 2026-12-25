@@ -22,6 +22,7 @@ use crate::{
   },
   object::{build_event_payload, validate_object_key},
   object_version::{enforce_delete_lock, format_version_id},
+  policy_eval::{PolicyDecision, PolicyEvalReq, evaluate_bucket_policy},
   usage_ops::UsageDeltaSummary,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{DeletedXmlEntry, parse_delete_xml, render_delete_objects},
@@ -471,14 +472,25 @@ impl<
     query: &QueryParams,
   ) -> S3Result<Response> {
     validate_object_key(key)?;
+    let version_id = query.get("versionId");
+    let action = if version_id.is_some() {
+      "s3:DeleteObjectVersion"
+    } else {
+      "s3:DeleteObject"
+    };
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_DELETE))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        action,
+        CapMask::from_raw(CAP_S3_DELETE),
+      )
       .await?;
     let versioning = self.load_versioning_state(res.resource_id).await?;
     let bypass_governance = ctx
       .header("x-amz-bypass-governance-retention")
       .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let version_id = query.get("versionId");
     let now = now_ms();
     let kv = self.plane.store();
 
@@ -561,9 +573,15 @@ impl<
   ) -> S3Result<Response> {
     verify_content_md5(ctx.header("content-md5"), body)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_DELETE))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:DeleteObject",
+        CapMask::from_raw(CAP_S3_DELETE),
+      )
       .await?;
     let req = parse_delete_xml(body)?;
+    let policy_ctx = self.load_policy_ctx(session, res.resource_id).await?;
     let versioning = self.load_versioning_state(res.resource_id).await?;
     let bypass_governance = ctx
       .header("x-amz-bypass-governance-retention")
@@ -585,6 +603,30 @@ impl<
 
       for target in &req.target_li {
         validate_object_key(&target.key)?;
+        if let Some((compiled, pab, principal_name)) = &policy_ctx {
+          let action = if target.version_id.is_some() {
+            "s3:DeleteObjectVersion"
+          } else {
+            "s3:DeleteObject"
+          };
+          let eval_req = PolicyEvalReq {
+            tenant_id: session.tenant_id.get(),
+            principal_id: session.principal_id.get(),
+            principal_name: principal_name.as_deref(),
+            action,
+            bucket,
+            key: Some(&target.key),
+            prefix: None,
+          };
+          if evaluate_bucket_policy(compiled, *pab, &eval_req) == PolicyDecision::ExplicitDeny {
+            err_li.push((
+              target.key.clone(),
+              S3ErrCode::AccessDenied,
+              String::from("Access Denied"),
+            ));
+            continue;
+          }
+        }
         match self
           .delete_single_in_txn(
             &mut txn,

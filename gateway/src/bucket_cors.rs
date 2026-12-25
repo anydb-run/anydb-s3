@@ -25,9 +25,10 @@ impl<
   /// `GET /{bucket}?cors`
   pub async fn get_bucket_cors(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:GetBucketCORS",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
       )
       .await?;
@@ -55,9 +56,10 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:PutBucketCORS",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;
@@ -75,9 +77,10 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(
+      .authorize_bucket_action(
         session,
         bucket,
+        "s3:PutBucketCORS",
         anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
       )
       .await?;

@@ -356,7 +356,13 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        bucket,
+        key,
+        "s3:PutObject",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
     let bucket_id = res.resource_id;
     let upload = self.load_upload(bucket_id, upload_id, key).await?;

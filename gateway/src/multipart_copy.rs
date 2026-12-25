@@ -221,10 +221,22 @@ impl<
     let (src_bucket, src_key, src_vid) = parse_copy_source(copy_source)?;
     validate_object_key(&src_key)?;
     let src_res = self
-      .authorize_bucket(session, &src_bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_object(
+        session,
+        &src_bucket,
+        &src_key,
+        "s3:GetObject",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let dst_res = self
-      .authorize_bucket(session, dst_bucket, CapMask::from_raw(CAP_S3_WRITE))
+      .authorize_object(
+        session,
+        dst_bucket,
+        dst_key,
+        "s3:PutObject",
+        CapMask::from_raw(CAP_S3_WRITE),
+      )
       .await?;
     let dst_bucket_id = dst_res.resource_id;
     let up = self.load_upload(dst_bucket_id, upload_id, dst_key).await?;

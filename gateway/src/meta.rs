@@ -29,7 +29,11 @@ use icode::{Decode, Encode};
 pub use crate::keys::*;
 use crate::{
   auth::{CAP_S3_WRITE, now_ms, refresh_tenant_state},
+  bucket_cfg::{BucketPolicyRecord, CFG_PAB, CFG_POLICY, PublicAccessBlockConfig},
   error::{S3ErrCode, S3Error, S3Result},
+  policy_eval::{
+    CompiledPolicy, PolicyDecision, PolicyEvalReq, compile_bucket_policy, evaluate_bucket_policy,
+  },
   usage_quota::{
     NoopQuotaLease, NoopUsageSink, S3QuotaLeaseSpi, S3QuotaLedger, S3UsageAccumulator, S3UsageSink,
   },
@@ -395,6 +399,7 @@ pub struct S3Store<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
   pub(crate) quota: Rc<S3QuotaLedger<L>>,
   pub(crate) stream_range_window_bytes: Cell<u64>,
   pub(crate) sweep_cursors: RefCell<[Option<Vec<u8>>; 2]>,
+  pub(crate) policy_cache: RefCell<Vec<(u64, String, Rc<CompiledPolicy>)>>,
 }
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
@@ -433,6 +438,7 @@ impl<
       quota,
       stream_range_window_bytes: Cell::new(DEFAULT_STREAM_RANGE_WINDOW_BYTE),
       sweep_cursors: RefCell::new([None, None]),
+      policy_cache: RefCell::new(Vec::new()),
     })
   }
 
@@ -460,11 +466,81 @@ impl<
     &self.plane
   }
 
-  /// Resolves an active bucket inside `session.tenant_id` and authorizes `cap` via `TenantPlane`.
-  pub(crate) async fn authorize_bucket(
+  pub(crate) fn evict_policy_cache(&self, bucket_id: u64) {
+    self
+      .policy_cache
+      .borrow_mut()
+      .retain(|(id, ..)| *id != bucket_id);
+  }
+
+  pub(crate) async fn load_policy_ctx(
+    &self,
+    session: &AuthSession,
+    bucket_id: u64,
+  ) -> S3Result<
+    Option<(
+      Rc<CompiledPolicy>,
+      Option<PublicAccessBlockConfig>,
+      Option<String>,
+    )>,
+  > {
+    let Some(rec) = self
+      .load_bucket_cfg::<BucketPolicyRecord>(bucket_id, CFG_POLICY)
+      .await?
+    else {
+      self.evict_policy_cache(bucket_id);
+      return Ok(None);
+    };
+
+    let compiled = {
+      let mut cache = self.policy_cache.borrow_mut();
+      if let Some((_, cached_json, cached_compiled)) =
+        cache.iter_mut().find(|(id, ..)| *id == bucket_id)
+      {
+        if *cached_json == rec.policy_json {
+          Rc::clone(cached_compiled)
+        } else {
+          let next = Rc::new(compile_bucket_policy(&rec.policy_json)?);
+          *cached_json = rec.policy_json;
+          *cached_compiled = Rc::clone(&next);
+          next
+        }
+      } else {
+        let next = Rc::new(compile_bucket_policy(&rec.policy_json)?);
+        if cache.len() >= 64 {
+          cache.remove(0);
+        }
+        cache.push((bucket_id, rec.policy_json, Rc::clone(&next)));
+        next
+      }
+    };
+
+    let pab = if compiled.is_public {
+      self
+        .load_bucket_cfg::<PublicAccessBlockConfig>(bucket_id, CFG_PAB)
+        .await?
+    } else {
+      None
+    };
+    let principal_name = if compiled.needs_principal_name {
+      self
+        .plane
+        .get_principal(session.tenant_id, session.principal_id.get())
+        .await?
+        .map(|p| p.name)
+    } else {
+      None
+    };
+    Ok(Some((compiled, pab, principal_name)))
+  }
+
+  async fn authorize_bucket_target(
     &self,
     session: &AuthSession,
     bucket: &str,
+    action: &str,
+    key: Option<&str>,
+    prefix: Option<&str>,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     if !is_valid_bucket_name(bucket) {
@@ -497,19 +573,87 @@ impl<
     };
     self.plane.sync_gate_cdc().await?;
     let gate = self.plane.check_gate_fresh(session.tenant_id)?;
+    if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "S3 engine disabled or tenant suspended",
+      ));
+    }
     if (cap.raw() & CAP_S3_WRITE) != 0 && gate.quota_exceeded {
       return Err(S3Error::new(
         S3ErrCode::QuotaExceeded,
         "tenant storage quota exceeded",
       ));
     }
-    if !self.plane.authorize(session, rid, cap).await? {
+    let rbac_ok = self.plane.authorize(session, rid, cap).await?;
+    let decision = match self.load_policy_ctx(session, res.resource_id).await? {
+      Some((compiled, pab, principal_name)) => {
+        let req = PolicyEvalReq {
+          tenant_id: session.tenant_id.get(),
+          principal_id: session.principal_id.get(),
+          principal_name: principal_name.as_deref(),
+          action,
+          bucket,
+          key,
+          prefix,
+        };
+        evaluate_bucket_policy(&compiled, pab, &req)
+      }
+      None => PolicyDecision::Default,
+    };
+    let allowed = match decision {
+      PolicyDecision::ExplicitDeny => false,
+      PolicyDecision::ExplicitAllow => session.cap_mask.contains(cap),
+      PolicyDecision::Default => rbac_ok,
+    };
+    if !allowed {
       return Err(S3Error::new(
         S3ErrCode::AccessDenied,
-        "principal lacks required bucket capability",
+        "principal denied by RBAC or bucket policy",
       ));
     }
     Ok(res)
+  }
+
+  /// Resolves an active bucket and authorizes a bucket-level S3 `action`.
+  pub(crate) async fn authorize_bucket_action(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    action: &str,
+    cap: CapMask,
+  ) -> S3Result<anydb_tenant::ResourceRecord> {
+    self
+      .authorize_bucket_target(session, bucket, action, None, None, cap)
+      .await
+  }
+
+  /// Resolves an active bucket and authorizes a list operation carrying an optional `prefix`.
+  pub(crate) async fn authorize_bucket_prefix(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    action: &str,
+    prefix: Option<&str>,
+    cap: CapMask,
+  ) -> S3Result<anydb_tenant::ResourceRecord> {
+    self
+      .authorize_bucket_target(session, bucket, action, None, prefix, cap)
+      .await
+  }
+
+  /// Resolves an active bucket and authorizes an object-level S3 `action` on `key`.
+  pub(crate) async fn authorize_object(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    action: &str,
+    cap: CapMask,
+  ) -> S3Result<anydb_tenant::ResourceRecord> {
+    self
+      .authorize_bucket_target(session, bucket, action, Some(key), None, cap)
+      .await
   }
 
   /// Decrements a `BlobEntry` reference count inside `txn` and returns any `ObjKey` to delete after commit.

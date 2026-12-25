@@ -66,12 +66,18 @@ impl<
     bucket: &str,
     query: &QueryParams,
   ) -> S3Result<Response> {
+    let prefix = query.get("prefix").unwrap_or("");
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_prefix(
+        session,
+        bucket,
+        "s3:ListBucket",
+        Some(prefix),
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let bucket_id = res.resource_id;
     let is_v2 = query.get("list-type") == Some("2");
-    let prefix = query.get("prefix").unwrap_or("");
     let (delimiter, max_keys, url_encode) = parse_list_common(query)?;
 
     let cont_token = query.get("continuation-token");
@@ -244,11 +250,17 @@ impl<
     bucket: &str,
     query: &QueryParams,
   ) -> S3Result<Response> {
+    let prefix = query.get("prefix").unwrap_or("");
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_prefix(
+        session,
+        bucket,
+        "s3:ListBucketVersions",
+        Some(prefix),
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let bucket_id = res.resource_id;
-    let prefix = query.get("prefix").unwrap_or("");
     let (delimiter, max_keys, url_encode) = parse_list_common(query)?;
     let key_marker = query.get("key-marker");
     let version_id_marker = query.get("version-id-marker");

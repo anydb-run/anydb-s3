@@ -358,7 +358,12 @@ impl<
   /// `GET /{bucket}?quota`
   pub async fn get_bucket_quota(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:GetBucketQuota",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let cfg = self
       .load_bucket_cfg::<S3BucketQuotaCfg>(res.resource_id, CFG_QUOTA)
@@ -385,7 +390,12 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:PutBucketQuota",
+        CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let (max_logical_bytes, max_object_count) = parse_quota_xml(body)?;
     let cfg = S3BucketQuotaCfg {
@@ -412,7 +422,12 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:PutBucketQuota",
+        CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     self.delete_bucket_cfg(res.resource_id, CFG_QUOTA).await?;
     self.quota.evict_bucket(QuotaScopeKey {
@@ -426,7 +441,12 @@ impl<
   /// `GET /{bucket}?usage`
   pub async fn get_bucket_usage(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket_action(
+        session,
+        bucket,
+        "s3:GetBucketUsage",
+        CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let scope_key = QuotaScopeKey {
       tenant_id: session.tenant_id,
