@@ -17,7 +17,7 @@ use crate::{
     open_sse_c_stored, seal_sse_c_chunk, ssec_object_aad, ssec_part_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{ObjectExtraMeta, S3Store},
+  meta::{ObjectExtraMeta, S3Store, etag_128_from_digest},
   sha256_stream::Sha256Hasher,
   ssec_mp::{SSEC_MP_MAGIC, SsecMpPartSpan, read_range_vec},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -223,32 +223,6 @@ impl CopyPlainSource {
       }
     }
   }
-}
-
-fn etag_128_from_digest(digest: &[u8; 32]) -> (u64, u64) {
-  let [
-    b0,
-    b1,
-    b2,
-    b3,
-    b4,
-    b5,
-    b6,
-    b7,
-    b8,
-    b9,
-    b10,
-    b11,
-    b12,
-    b13,
-    b14,
-    b15,
-    ..,
-  ] = *digest;
-  (
-    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
-    u64::from_be_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
-  )
 }
 
 impl<

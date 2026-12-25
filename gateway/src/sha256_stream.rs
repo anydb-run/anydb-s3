@@ -7,6 +7,7 @@ use hio::srv::Ctx;
 use crate::{
   checksum::{S3ChecksumAlg, base64_decode, base64_encode},
   error::{S3ErrCode, S3Error, S3Result},
+  meta::etag_128_from_digest,
   sigv4::hex_lower,
 };
 
@@ -349,13 +350,6 @@ impl PayloadDigestAcc {
       (0, String::new())
     };
     let digest = self.etag_hasher.finalize();
-    let mut hi_bytes = [0u8; 8];
-    let mut lo_bytes = [0u8; 8];
-    hi_bytes.copy_from_slice(&digest[0..8]);
-    lo_bytes.copy_from_slice(&digest[8..16]);
-    Ok((
-      (u64::from_be_bytes(hi_bytes), u64::from_be_bytes(lo_bytes)),
-      (csum_alg, csum_b64),
-    ))
+    Ok((etag_128_from_digest(&digest), (csum_alg, csum_b64)))
   }
 }

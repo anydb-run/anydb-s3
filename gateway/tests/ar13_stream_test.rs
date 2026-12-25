@@ -3,7 +3,7 @@
 
 mod common;
 
-use core::{cell::Cell, future::Future, net::SocketAddr};
+use core::{cell::Cell, future::Future, net::SocketAddr, str};
 use std::rc::Rc;
 
 use anydb_base::crypto::md5;
@@ -92,6 +92,14 @@ impl ObjStore for ProbeObjStore {
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.state.inner.delete(key).await
+  }
+
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    self
+      .state
+      .inner
+      .delete_if_version(key, expected_version)
+      .await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -289,9 +297,37 @@ async fn ar13_02_streaming_range_short_read_aborts_and_small_range_returns_500()
     !body_wire.ends_with(b"\r\n0\r\n\r\n"),
     "aborted streaming range must not emit terminal empty HTTP chunk"
   );
+  // Decode any complete HTTP chunk frames already flushed before `tx.abort()` discarded
+  // buffered items in `StreamBody::channel(8)`, and verify they match the payload prefix.
+  let mut cursor = body_wire;
+  let mut decoded_len = 0_usize;
+  while let Some(sz_end) = cursor.windows(2).position(|w| w == b"\r\n") {
+    let sz_str = str::from_utf8(&cursor[..sz_end]).expect("hex chunk size");
+    let chunk_len = usize::from_str_radix(sz_str.trim(), 16).expect("valid chunk hex");
+    assert!(
+      chunk_len > 0,
+      "aborted stream must not emit zero-length terminal chunk"
+    );
+    let data_start = sz_end + 2;
+    if cursor.len() < data_start + chunk_len + 2 {
+      let avail = cursor.len().saturating_sub(data_start).min(chunk_len);
+      assert_eq!(
+        &cursor[data_start..data_start + avail],
+        &payload[decoded_len..decoded_len + avail]
+      );
+      decoded_len += avail;
+      break;
+    }
+    assert_eq!(
+      &cursor[data_start..data_start + chunk_len],
+      &payload[decoded_len..decoded_len + chunk_len]
+    );
+    decoded_len += chunk_len;
+    cursor = &cursor[data_start + chunk_len + 2..];
+  }
   assert!(
-    body_wire.len() < 3_500_000 && body_wire.len() >= 1_500_000,
-    "stream must abort after window #2 short read without reading windows #3/#4, got {} wire bytes",
+    decoded_len < 3_500_000 && body_wire.len() < 3_500_000,
+    "stream must abort after window #2 short read without emitting windows #3/#4, got {decoded_len} payload ({} wire) bytes",
     body_wire.len()
   );
   assert_eq!(

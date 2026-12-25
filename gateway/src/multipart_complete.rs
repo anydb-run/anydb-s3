@@ -28,8 +28,9 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BlobEntry, DEFAULT_BUCKET_NS, MultipartPartRecord, ObjectExtraMeta, S3Store,
-    bucket_lifecycle_lock_key, cleanup_upload_key, format_etag_str, mp_part_key, mp_part_range,
-    mp_upload_index_key, mp_upload_key, push_unique_fence, scoped_obj_key,
+    bucket_lifecycle_lock_key, cleanup_upload_key, etag_128_from_digest, format_etag_str,
+    mp_part_key, mp_part_range, mp_upload_index_key, mp_upload_key, push_unique_fence,
+    scoped_obj_key,
   },
   multipart::{MAX_PART_NUMBER, apply_sse_headers},
   object::validate_object_key,
@@ -354,12 +355,7 @@ impl<
     }
 
     let final_hash = sha256(&etag_input);
-    let mut hi_bytes = [0u8; 8];
-    let mut lo_bytes = [0u8; 8];
-    hi_bytes.copy_from_slice(&final_hash[0..8]);
-    lo_bytes.copy_from_slice(&final_hash[8..16]);
-    let etag_hi = u64::from_be_bytes(hi_bytes);
-    let etag_lo = u64::from_be_bytes(lo_bytes);
+    let (etag_hi, etag_lo) = etag_128_from_digest(&final_hash);
     let part_cnt = u32::try_from(selected_parts.len()).map_err(|_| {
       S3Error::new(
         S3ErrCode::InvalidRequest,

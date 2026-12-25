@@ -13,7 +13,7 @@ use anydb_rel_sys::ResourceRow;
 use anydb_spi_kv::{CdcSource, KvStore, KvTxn, ShardFence};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_proto::{EventTxnSink, ProtoErr, ProtoResult};
-use anydb_spi_rel::{IdRange, RelAutoId, RelIndex, RelResult, RelRow, RelTable, RelTxn, ShardKey};
+use anydb_spi_rel::{IdRange, RelAutoId, RelIndex, RelResult, RelRow, RelTxn, ShardKey};
 use anydb_spi_tenant::{
   AuthSession, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineEnd, EngineHub,
   EngineLink, Error as SpiTenantError, ProvisionReq, ProvisionRes, Result as SpiTenantResult,
@@ -316,15 +316,38 @@ pub fn format_etag_str(hi: u64, lo: u64, multipart_parts: u32) -> String {
   out
 }
 
+/// Converts the leading 16 bytes of a SHA-256 digest into `(etag_hi, etag_lo)`.
+#[must_use]
+pub(crate) fn etag_128_from_digest(digest: &[u8; 32]) -> (u64, u64) {
+  let [
+    b0,
+    b1,
+    b2,
+    b3,
+    b4,
+    b5,
+    b6,
+    b7,
+    b8,
+    b9,
+    b10,
+    b11,
+    b12,
+    b13,
+    b14,
+    b15,
+    ..,
+  ] = *digest;
+  (
+    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+    u64::from_be_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+  )
+}
+
 /// Computes deterministic `(etag_hi, etag_lo)` from payload bytes via SHA-256.
 #[must_use]
 pub fn compute_etag_128(data: &[u8]) -> (u64, u64) {
-  let digest = sha256(data);
-  let mut hi_bytes = [0u8; 8];
-  let mut lo_bytes = [0u8; 8];
-  hi_bytes.copy_from_slice(&digest[0..8]);
-  lo_bytes.copy_from_slice(&digest[8..16]);
-  (u64::from_be_bytes(hi_bytes), u64::from_be_bytes(lo_bytes))
+  etag_128_from_digest(&sha256(data))
 }
 
 /// Transactional outbox sink forwarding `EventEmitSpi` writes into `KvStore::Txn` with shard fencing.
@@ -374,6 +397,12 @@ impl<'a, K: KvStore + Clone> TenantRel<'a, K> {
   pub const fn new(rel: &'a KvRelEngine<K>, tenant_id: TenantId) -> Self {
     Self { rel, tenant_id }
   }
+
+  /// Returns the tenant scope bound to this adapter.
+  #[must_use]
+  pub const fn tenant_id(&self) -> TenantId {
+    self.tenant_id
+  }
 }
 
 impl<K: KvStore + Clone> RelIndex for TenantRel<'_, K> {
@@ -381,24 +410,11 @@ impl<K: KvStore + Clone> RelIndex for TenantRel<'_, K> {
     &self,
     txn: &T,
     table: TableId,
+    shard: &ShardKey,
     index: IndexId,
     key_li: &[Datum<'_>],
   ) -> RelResult<Vec<anydb_spi_rel::Handle>> {
-    if table == ResourceRow::TABLE && index == IndexId::new(1) && key_li.len() == 4 {
-      let tbl = self.rel.table_handle(ResourceRow::TABLE)?;
-      let shard = ShardKey::from_u64(self.tenant_id.get());
-      let ukey = tbl.index_key(&shard, index, key_li)?;
-      if let Some(handle_raw) = self
-        .rel
-        .kv()
-        .get(ukey.as_slice(), Some(txn.start_ts().get()), None)
-        .await?
-      {
-        return Ok(vec![anydb_spi_rel::Handle::new(handle_raw)]);
-      }
-      return Ok(Vec::new());
-    }
-    self.rel.lookup(txn, table, index, key_li).await
+    self.rel.lookup(txn, table, shard, index, key_li).await
   }
 
   async fn range<T: RelTxn>(

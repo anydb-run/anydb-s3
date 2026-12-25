@@ -69,6 +69,15 @@ impl ObjStore for FailDeleteObjStore {
     self.inner.delete(key).await
   }
 
+  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
+    if let Some(sub) = self.fail_key_substr.borrow().as_deref()
+      && key.as_str().contains(sub)
+    {
+      return Err(ObjErr::InvalidKey);
+    }
+    self.inner.delete_if_version(key, expected_version).await
+  }
+
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }
