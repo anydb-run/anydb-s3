@@ -221,7 +221,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
       .status,
     200
   );
-  let puts_before_precond_cp = obj.put_calls.get();
+  let stream_puts_before_precond_cp = obj.stream_put_calls.get();
   let cp_precond = send_signed(
     addr,
     &host,
@@ -239,7 +239,7 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
   )
   .await;
   assert_eq!(cp_precond.status, 412);
-  assert!(obj.put_calls.get() > puts_before_precond_cp);
+  assert!(obj.stream_put_calls.get() > stream_puts_before_precond_cp);
   assert_eq!(
     obj
       .list_page(&ListPageReq::prefix("", 100))

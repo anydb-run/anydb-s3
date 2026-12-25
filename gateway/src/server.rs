@@ -10,13 +10,14 @@ use hio::{
   signal::ShutdownFlag,
   spawn_local,
   srv::{Ctx, Layer, Method, Response, Router, Server, Service, SrvCfg, StatusCode},
+  time::sleep,
 };
 use hio_trait::IoResult;
 
 use crate::{
   auth::{QueryParams, parse_s3_target},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::S3Store,
+  meta::{DEFAULT_STREAM_RANGE_WINDOW_BYTE, S3Store},
   multipart::PartTarget,
   sigv4::authenticate_sigv4_stream,
   usage_quota::{
@@ -87,7 +88,11 @@ const OBJECT_PARAMS: &[&str] = &[
 ];
 
 fn is_passthrough_param(key: &str) -> bool {
-  key == "x-id" || key.len() >= 6 && key[..6].eq_ignore_ascii_case("x-amz-")
+  key == "x-id"
+    || key
+      .as_bytes()
+      .get(..6)
+      .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"x-amz-"))
 }
 
 fn validate_query_params(method: Method, has_key: bool, query: &QueryParams) -> S3Result<()> {
@@ -130,6 +135,10 @@ pub struct S3GatewayCfg {
   pub drain_timeout: Duration,
   /// Allowed SigV4 clock skew in seconds (`None` disables skew enforcement).
   pub max_skew_secs: Option<u64>,
+  /// Window size in bytes for multi-window streaming `Range` reads.
+  pub stream_range_window_bytes: u64,
+  /// Interval for background `sweep_pending_cleanups` runs (`None` disables background sweeps).
+  pub cleanup_sweep_interval: Option<Duration>,
 }
 
 impl Default for S3GatewayCfg {
@@ -143,6 +152,8 @@ impl Default for S3GatewayCfg {
       read_timeout: Some(Duration::from_secs(30)),
       drain_timeout: Duration::from_secs(10),
       max_skew_secs: Some(900),
+      stream_range_window_bytes: DEFAULT_STREAM_RANGE_WINDOW_BYTE,
+      cleanup_sweep_interval: Some(Duration::from_secs(30)),
     }
   }
 }
@@ -194,6 +205,7 @@ impl<
     hooks: S3GatewayHooks<S, L>,
   ) -> S3Result<Self> {
     let store = Rc::new(S3Store::new_with_hooks(kv, obj, hooks.usage, hooks.quota)?);
+    store.set_stream_range_window_bytes(cfg.stream_range_window_bytes);
     Ok(Self {
       store,
       cfg,
@@ -606,14 +618,36 @@ impl<
   /// Serves incoming S3 HTTP/1.1 connections until `stop` triggers.
   pub async fn serve(self) -> IoResult<()> {
     let flag_bridge = self.flag;
+    let sweep_stop = self.stop.clone();
     let stop = self.stop;
     spawn_local(async move {
       stop.wait().await;
       flag_bridge.set();
     })
     .detach();
+    let sweep_task = self.gateway.cfg.cleanup_sweep_interval.map(|interval| {
+      let sweep_store = Rc::clone(&self.gateway.store);
+      let step = interval.max(Duration::from_millis(1));
+      spawn_local(async move {
+        loop {
+          if matches!(
+            hio::select(sweep_stop.wait(), sleep(step)).await,
+            hio::Either::Left(())
+          ) {
+            break;
+          }
+          if let Err(err) = sweep_store.sweep_pending_cleanups(None).await {
+            log::warn!("s3 background cleanup sweep failed: {err}");
+          }
+        }
+      })
+    });
     let router = Router::with_state(self.gateway).layer(S3Layer);
-    self.server.serve(router).await
+    let res = self.server.serve(router).await;
+    if let Some(task) = sweep_task {
+      let _ = task.await;
+    }
+    res
   }
 }
 

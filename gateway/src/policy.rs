@@ -162,16 +162,36 @@ impl<'a> JsonParser<'a> {
     if self.bytes.get(self.pos) == Some(&b'-') {
       self.pos += 1;
     }
-    let start = self.pos;
-    while let Some(&b) = self.bytes.get(self.pos) {
-      if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+    match self.bytes.get(self.pos).copied() {
+      Some(b'0') => self.pos += 1,
+      Some(b'1'..=b'9') => {
         self.pos += 1;
-      } else {
-        break;
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+          self.pos += 1;
+        }
+      }
+      _ => return Err(self.err("invalid JSON number in bucket policy")),
+    }
+    if self.bytes.get(self.pos) == Some(&b'.') {
+      self.pos += 1;
+      if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+        return Err(self.err("invalid fractional JSON number in bucket policy"));
+      }
+      while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+        self.pos += 1;
       }
     }
-    if self.pos == start {
-      return Err(self.err("invalid JSON number in bucket policy"));
+    if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+      self.pos += 1;
+      if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+        self.pos += 1;
+      }
+      if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+        return Err(self.err("invalid exponent JSON number in bucket policy"));
+      }
+      while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+        self.pos += 1;
+      }
     }
     Ok(JsonVal::Num)
   }
@@ -208,6 +228,9 @@ impl<'a> JsonParser<'a> {
     }
     loop {
       let key = self.parse_string()?;
+      if fields.iter().any(|(existing, _)| existing == &key) {
+        return Err(self.err("duplicate key in bucket policy object"));
+      }
       self.expect_byte(b':')?;
       let val = self.parse_value(depth)?;
       fields.push((key, val));
@@ -247,6 +270,9 @@ fn statement_is_public(stmt: &JsonVal) -> S3Result<bool> {
     .any(|(k, v)| k == "Effect" && matches!(v, JsonVal::Str(eff) if eff == "Allow"));
   if !is_allow {
     return Ok(false);
+  }
+  if fields.iter().any(|(k, _)| k == "NotPrincipal") {
+    return Ok(true);
   }
   Ok(
     fields

@@ -14,8 +14,8 @@ use crate::{
   auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms, percent_decode},
   bucket_cfg::BucketVersioningState,
   checksum::{
-    SSEC_CHUNK_BYTE, open_sse_c_stored, parse_sse_c_headers, seal_sse_c_chunked,
-    ssec_chunked_total_len, ssec_object_aad,
+    SSEC_CHUNK_BYTE, parse_sse_c_headers, seal_sse_c_chunked, ssec_chunked_total_len,
+    ssec_object_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
@@ -149,68 +149,70 @@ impl<
         sse_c_alg,
         sse_c_key_md5,
       ) = if needs_reencrypt {
-        let raw_stored = if src_cur.placement == Placement::Inline {
-          src_cur.inline_data.clone()
-        } else {
-          let ex = src_ex_opt.as_ref().ok_or_else(|| {
-            S3Error::new(S3ErrCode::InternalError, "missing source ObjectExtraMeta")
-          })?;
-          let ok = ObjKey::parse(&ex.obj_key)?;
-          self.obj.get(&ok).await?.data
-        };
-        let plain = if let Some(sk) = &src_ssec {
-          let mp_parts = src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts);
-          open_sse_c_stored(
-            &sk.key,
+        let mut source = self
+          .prepare_reencrypt_source(
             src_res.resource_id,
             &src_key,
-            mp_parts,
-            &raw_stored,
-          )?
+            &src_cur,
+            src_ex_opt.as_ref(),
+            src_ssec.as_ref(),
+          )
+          .await?;
+        let p_size = src_cur.size_byte;
+        let dst_stored_len = if dst_hdrs.sse_c.is_some() {
+          ssec_chunked_total_len(p_size, SSEC_CHUNK_BYTE)
         } else {
-          raw_stored
+          p_size
         };
-        let (ehi, elo) = compute_etag_128(&plain);
-        final_etag_hi = ehi;
-        final_etag_lo = elo;
-        let p_size = plain.len() as u64;
-        let (alg, md5, stored) = if let Some(dk) = &dst_hdrs.sse_c {
-          (
-            String::from("AES256"),
-            dk.key_md5_b64.clone(),
+        let plc = placement_for(dst_stored_len, false);
+        let (alg, md5) = if let Some(dk) = &dst_hdrs.sse_c {
+          (String::from("AES256"), dk.key_md5_b64.clone())
+        } else {
+          (String::new(), String::new())
+        };
+        if plc == Placement::Inline {
+          let mut plain = Vec::with_capacity(usize::try_from(p_size).unwrap_or(0));
+          while let Some(chunk) = source.next_plain_chunk(&self.obj).await? {
+            plain.extend_from_slice(&chunk);
+          }
+          let (ehi, elo) = compute_etag_128(&plain);
+          final_etag_hi = ehi;
+          final_etag_lo = elo;
+          let stored = if let Some(dk) = &dst_hdrs.sse_c {
             seal_sse_c_chunked(
               &dk.key,
               &ssec_object_aad(dst_res.resource_id, dst_key),
               &plain,
-            )?,
-          )
-        } else {
-          (String::new(), String::new(), plain)
-        };
-        let scrc = crc32c(&stored);
-        let plc = placement_for(
-          if dst_hdrs.sse_c.is_some() {
-            ssec_chunked_total_len(p_size, SSEC_CHUNK_BYTE)
+            )?
           } else {
-            p_size
-          },
-          false,
-        );
-        if plc == Placement::Inline {
+            plain
+          };
+          let scrc = crc32c(&stored);
           (stored, None, p_size, scrc, plc, alg, md5)
         } else {
           let bid = self.plane.alloc_global(b"s3_blob").await?;
           let ok = scoped_obj_key(session.tenant_id, dst_res.resource_id, "o", dst_key, bid)?;
           new_ok_cleanup = Some(ok.clone());
-          let vcrc = self.store_large_payload(&ok, &stored).await?;
+          let ((ehi, elo), vcrc, stored_len) = self
+            .stream_reencrypt_to_obj(
+              source,
+              &ok,
+              dst_hdrs.sse_c.as_ref(),
+              dst_res.resource_id,
+              dst_key,
+              p_size,
+            )
+            .await?;
+          final_etag_hi = ehi;
+          final_etag_lo = elo;
           let entry = BlobEntry {
             blob_id: bid,
             obj_key: ok.as_str().to_owned(),
             ref_cnt: 1,
             crc32c: vcrc,
-            size_byte: stored.len() as u64,
+            size_byte: stored_len,
           };
-          (Vec::new(), Some(entry), p_size, scrc, plc, alg, md5)
+          (Vec::new(), Some(entry), p_size, vcrc, plc, alg, md5)
         }
       } else {
         (

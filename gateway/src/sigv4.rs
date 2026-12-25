@@ -17,39 +17,51 @@ use crate::{
 };
 
 const MAX_PRESIGN_EXPIRES_SEC: u64 = 604_800;
-const MAX_UNSIGNED_HEADER_FALLBACK: usize = 16 * 1024 * 1024;
 pub(crate) const EMPTY_SHA256_HEX: &str =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const STREAMING_SIGNED: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
 const STREAMING_SIGNED_TRAILER: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
 const STREAMING_UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
 
+fn parse_ascii_digits_u8(b: &[u8]) -> Option<u8> {
+  if b.len() != 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
+    return None;
+  }
+  Some((b[0] - b'0') * 10 + (b[1] - b'0'))
+}
+
+fn parse_ascii_digits_year(b: &[u8]) -> Option<i64> {
+  if b.len() != 4 || !b.iter().all(u8::is_ascii_digit) {
+    return None;
+  }
+  let mut v = 0_i64;
+  for &ch in b {
+    v = v * 10 + i64::from(ch - b'0');
+  }
+  Some(v)
+}
+
 /// Parses an AWS SigV4 timestamp `YYYYMMDDTHHMMSSZ` into Unix seconds.
 pub fn parse_amz_date(raw: &str) -> S3Result<i64> {
-  if raw.len() != 16 || !raw.ends_with('Z') || raw.as_bytes()[8] != b'T' {
+  let b = raw.as_bytes();
+  if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
     return Err(S3Error::new(
       S3ErrCode::AuthorizationHeaderMalformed,
       "invalid x-amz-date format",
     ));
   }
-  let year = raw[0..4]
-    .parse::<i64>()
-    .map_err(|_| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid year"))?;
-  let month = raw[4..6]
-    .parse::<u8>()
-    .map_err(|_| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid month"))?;
-  let day = raw[6..8]
-    .parse::<u8>()
-    .map_err(|_| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid day"))?;
-  let hour = raw[9..11]
-    .parse::<u8>()
-    .map_err(|_| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid hour"))?;
-  let minute = raw[11..13]
-    .parse::<u8>()
-    .map_err(|_| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid minute"))?;
-  let second = raw[13..15]
-    .parse::<u8>()
-    .map_err(|_| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid second"))?;
+  let year = parse_ascii_digits_year(&b[0..4])
+    .ok_or_else(|| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid year"))?;
+  let month = parse_ascii_digits_u8(&b[4..6])
+    .ok_or_else(|| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid month"))?;
+  let day = parse_ascii_digits_u8(&b[6..8])
+    .ok_or_else(|| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid day"))?;
+  let hour = parse_ascii_digits_u8(&b[9..11])
+    .ok_or_else(|| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid hour"))?;
+  let minute = parse_ascii_digits_u8(&b[11..13])
+    .ok_or_else(|| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid minute"))?;
+  let second = parse_ascii_digits_u8(&b[13..15])
+    .ok_or_else(|| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid second"))?;
   unix_secs_from_utc(year, month, day, hour, minute, second).ok_or_else(|| {
     S3Error::new(
       S3ErrCode::AuthorizationHeaderMalformed,
@@ -396,7 +408,7 @@ pub(crate) async fn authenticate_sigv4_stream<G, S: KvStore + CdcSource + Clone>
   };
 
   let req_sec = parse_amz_date(parts.amz_date)?;
-  if &parts.amz_date[..8] != parts.date {
+  if parts.amz_date.as_bytes().get(..8) != Some(parts.date.as_bytes()) {
     return Err(S3Error::new(
       S3ErrCode::AuthorizationHeaderMalformed,
       "credential date does not match x-amz-date",
@@ -404,6 +416,15 @@ pub(crate) async fn authenticate_sigv4_stream<G, S: KvStore + CdcSource + Clone>
   }
   let now = now_secs();
   if parts.presigned {
+    if let Some(skew) = max_skew_secs {
+      let skew_i64 = i64::try_from(skew).unwrap_or(i64::MAX);
+      if req_sec > now.saturating_add(skew_i64) {
+        return Err(S3Error::new(
+          S3ErrCode::RequestTimeTooSkewed,
+          "presigned request timestamp is too far in the future",
+        ));
+      }
+    }
     let exp_i64 = i64::try_from(parts.expires_sec).unwrap_or(i64::MAX);
     if now > req_sec.saturating_add(exp_i64) {
       return Err(S3Error::new(
@@ -482,18 +503,10 @@ pub(crate) async fn authenticate_sigv4_stream<G, S: KvStore + CdcSource + Clone>
       computed
     }
   } else if ctx.has_stream_body() {
-    let buf = ctx
-      .read_body(MAX_UNSIGNED_HEADER_FALLBACK)
-      .await
-      .map_err(|err| {
-        S3Error::new(
-          S3ErrCode::InvalidRequest,
-          format!("failed reading unsigned request payload: {err}"),
-        )
-      })?;
-    let hash = sha256_hex(buf.as_slice());
-    prebuffered_body = Some(buf.as_slice().to_vec());
-    hash
+    return Err(S3Error::new(
+      S3ErrCode::MissingSecurityHeader,
+      "x-amz-content-sha256 header is required for header-signed streaming requests",
+    ));
   } else {
     sha256_hex(ctx.body())
   };

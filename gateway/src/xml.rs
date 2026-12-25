@@ -673,19 +673,35 @@ pub fn parse_http_or_iso_secs(raw: &str) -> Option<i64> {
   None
 }
 
+fn parse_ascii_u8_pair(b: &[u8]) -> Option<u8> {
+  if b.len() != 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
+    return None;
+  }
+  Some((b[0] - b'0') * 10 + (b[1] - b'0'))
+}
+
 fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
-  if s.len() < 20 || !s.ends_with('Z') || s.as_bytes()[10] != b'T' {
+  let b = s.as_bytes();
+  if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[b.len() - 1] != b'Z' {
     return None;
   }
-  let year = s[0..4].parse::<i64>().ok()?;
-  if s.as_bytes()[4] != b'-' || s.as_bytes()[7] != b'-' {
+  if !b[0..4].iter().all(u8::is_ascii_digit) {
     return None;
   }
-  let month = s[5..7].parse::<u8>().ok()?;
-  let day = s[8..10].parse::<u8>().ok()?;
-  let time_part = &s[11..s.len() - 1];
-  let hms_part = time_part.split('.').next()?;
-  let (h, m, sec) = parse_hms(hms_part)?;
+  let mut year = 0_i64;
+  for &ch in &b[0..4] {
+    year = year * 10 + i64::from(ch - b'0');
+  }
+  let month = parse_ascii_u8_pair(&b[5..7])?;
+  let day = parse_ascii_u8_pair(&b[8..10])?;
+  let time_bytes = &b[11..b.len() - 1];
+  let hms_bytes = time_bytes.split(|&ch| ch == b'.').next()?;
+  if hms_bytes.len() != 8 || hms_bytes[2] != b':' || hms_bytes[5] != b':' {
+    return None;
+  }
+  let h = parse_ascii_u8_pair(&hms_bytes[0..2])?;
+  let m = parse_ascii_u8_pair(&hms_bytes[3..5])?;
+  let sec = parse_ascii_u8_pair(&hms_bytes[6..8])?;
   unix_secs_from_utc(year, month, day, h, m, sec)
 }
 

@@ -62,7 +62,12 @@ impl<
   L: S3QuotaLeaseSpi + 'static,
 > S3Store<B, O, S, L>
 {
-  async fn read_range_checked(&self, obj_key: &ObjKey, off: u64, len: u32) -> S3Result<Vec<u8>> {
+  pub(crate) async fn read_range_checked(
+    &self,
+    obj_key: &ObjKey,
+    off: u64,
+    len: u32,
+  ) -> S3Result<Vec<u8>> {
     let bytes = self.obj.range_read(obj_key, RangeSpec { off, len }).await?;
     if bytes.len() != len as usize {
       return Err(S3Error::new(
@@ -111,7 +116,9 @@ impl<
         .get(p_start..=p_end)
         .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "SSE-C part slice out of bounds"))?;
       if let Some(tx) = out_tx {
-        let _ = tx.send(LocalBuf::from_vec(slice.to_vec())).await;
+        if tx.send(LocalBuf::from_vec(slice.to_vec())).await.is_err() {
+          return Ok(());
+        }
       } else {
         out_buf.extend_from_slice(slice);
       }
@@ -630,8 +637,8 @@ impl<
     let obj_key = ObjKey::parse(&extra.obj_key)?;
     if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
       let payload = match range_bounds {
-        Some((start, end)) => {
-          let len = u32::try_from(end - start + 1)
+        Some((start, _end)) => {
+          let len = u32::try_from(slice_len)
             .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "range exceeds u32"))?;
           self
             .obj
@@ -666,14 +673,6 @@ impl<
       ));
     }
 
-    let range_spec = match range_bounds {
-      Some((start, end)) => {
-        let len = u32::try_from(end - start + 1)
-          .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "streaming range exceeds u32"))?;
-        Some(RangeSpec { off: start, len })
-      }
-      None => None,
-    };
     let expected_crc = if range_bounds.is_none() && extra.crc32c != 0 {
       let obj_meta = self.obj.head(&obj_key).await?;
       if obj_meta.size_byte != cur.size_byte
@@ -690,30 +689,35 @@ impl<
     };
     let (tx, stream_body) = StreamBody::channel(8);
     let obj = self.obj.clone();
+    let window_byte = self.stream_range_window_bytes.get();
     spawn_local(async move {
       let hasher = Rc::new(RefCell::new(Crc32cHasher::new()));
-      let hasher_cb = Rc::clone(&hasher);
-      let tx_chunk = tx.clone();
-      let req = StreamGetReq {
-        key: obj_key,
-        range: range_spec,
-        chunk_byte: DEFAULT_CHUNK_BYTE,
-        max_inflight: MAX_INFLIGHT_CHUNKS,
+      let res = if let Some((start, end)) = range_bounds {
+        stream_obj_range_windows(&obj, &obj_key, start, end, window_byte, &tx).await
+      } else {
+        let hasher_cb = Rc::clone(&hasher);
+        let tx_chunk = tx.clone();
+        let req = StreamGetReq {
+          key: obj_key,
+          range: None,
+          chunk_byte: DEFAULT_CHUNK_BYTE,
+          max_inflight: MAX_INFLIGHT_CHUNKS,
+        };
+        obj
+          .get_stream(req, move |chunk| {
+            let tx_inner = tx_chunk.clone();
+            if expected_crc.is_some() {
+              hasher_cb.borrow_mut().update(&chunk);
+            }
+            async move {
+              tx_inner
+                .send(LocalBuf::from_vec(chunk))
+                .await
+                .map_err(|_| ObjErr::Cancelled)
+            }
+          })
+          .await
       };
-      let res = obj
-        .get_stream(req, move |chunk| {
-          let tx_inner = tx_chunk.clone();
-          if expected_crc.is_some() {
-            hasher_cb.borrow_mut().update(&chunk);
-          }
-          async move {
-            tx_inner
-              .send(LocalBuf::from_vec(chunk))
-              .await
-              .map_err(|_| ObjErr::Cancelled)
-          }
-        })
-        .await;
       if let Err(err) = res {
         if !matches!(err, ObjErr::Cancelled) {
           log::error!("s3 get_stream failed: {err}");
@@ -745,4 +749,46 @@ impl<
       Some(extra),
     ))
   }
+}
+
+async fn stream_obj_range_windows<O: ObjStore + ObjStreamStore + Clone + 'static>(
+  obj: &O,
+  obj_key: &ObjKey,
+  start: u64,
+  end: u64,
+  window_byte: u64,
+  tx: &ChunkTx,
+) -> Result<u64, ObjErr> {
+  let capped_win = window_byte.clamp(1, u64::from(u32::MAX));
+  let mut pos = start;
+  let mut sent_total = 0u64;
+  while pos <= end {
+    let win_len = (end - pos).min(capped_win - 1) + 1;
+    let len =
+      u32::try_from(win_len).map_err(|_| ObjErr::InvalidArg("range window overflow".into()))?;
+    let tx_chunk = tx.clone();
+    let req = StreamGetReq {
+      key: obj_key.clone(),
+      range: Some(RangeSpec { off: pos, len }),
+      chunk_byte: DEFAULT_CHUNK_BYTE,
+      max_inflight: MAX_INFLIGHT_CHUNKS,
+    };
+    let sent = obj
+      .get_stream(req, move |chunk| {
+        let tx_inner = tx_chunk.clone();
+        async move {
+          tx_inner
+            .send(LocalBuf::from_vec(chunk))
+            .await
+            .map_err(|_| ObjErr::Cancelled)
+        }
+      })
+      .await?;
+    sent_total = sent_total.saturating_add(sent);
+    match pos.checked_add(win_len) {
+      Some(next) if next <= end => pos = next,
+      _ => break,
+    }
+  }
+  Ok(sent_total)
 }

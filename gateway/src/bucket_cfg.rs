@@ -111,6 +111,9 @@ pub struct LifecycleRule {
 }
 
 /// Persisted bucket lifecycle configuration.
+///
+/// Rules are validated and persisted under `CFG_LIFECYCLE`; background object/version
+/// expiration execution is scheduled separately from gateway cleanup sweeps.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct LifecycleConfig {
   /// Ordered lifecycle rules.

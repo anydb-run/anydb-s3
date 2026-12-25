@@ -1,6 +1,6 @@
 //! Shared S3 gateway store, `EngineAdapterSpi`, KV `b'o'` keys, and authorization helpers.
 
-use core::fmt::Write as _;
+use core::{cell::Cell, fmt::Write as _};
 use std::rc::Rc;
 
 use anydb_base::crypto::sha256;
@@ -424,12 +424,16 @@ impl<K: KvStore + Clone> RelAutoId for TenantRel<'_, K> {
   }
 }
 
+/// Default streaming byte-range window per `ObjStreamStore::get_stream` call (256 MiB).
+pub(crate) const DEFAULT_STREAM_RANGE_WINDOW_BYTE: u64 = 256 * 1024 * 1024;
+
 /// Core S3 metadata and object store coordinator.
 pub struct S3Store<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
   pub(crate) plane: TenantPlane<B>,
   pub(crate) obj: O,
   pub(crate) usage: Rc<S3UsageAccumulator<S>>,
   pub(crate) quota: Rc<S3QuotaLedger<L>>,
+  pub(crate) stream_range_window_bytes: Cell<u64>,
 }
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
@@ -466,7 +470,14 @@ impl<
       obj,
       usage,
       quota,
+      stream_range_window_bytes: Cell::new(DEFAULT_STREAM_RANGE_WINDOW_BYTE),
     })
+  }
+
+  pub(crate) fn set_stream_range_window_bytes(&self, window_bytes: u64) {
+    self
+      .stream_range_window_bytes
+      .set(window_bytes.clamp(1, u64::from(u32::MAX)));
   }
 
   /// Borrows the per-core usage accumulator.
