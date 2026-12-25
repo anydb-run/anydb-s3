@@ -22,10 +22,8 @@ use crate::{
     bucket_lifecycle_lock_key, compute_etag_128, extra_meta_key, format_etag_str,
     push_unique_fence, scoped_obj_key,
   },
-  object::{check_write_preconditions, validate_object_key},
-  object_version::{
-    WriteObjectOutcome, WriteObjectSpec, check_read_preconditions, extract_put_headers,
-  },
+  object::{check_read_preconditions, check_write_preconditions, validate_object_key},
+  object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::render_copy_object,

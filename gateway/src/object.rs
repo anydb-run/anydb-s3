@@ -18,19 +18,22 @@ use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
-  auth::{CAP_S3_WRITE, now_ms},
+  auth::{CAP_S3_WRITE, QueryParams, now_ms},
   checksum::{
-    SSEC_CHUNK_BYTE, apply_checksum_header, encode_ssec_chunk_header, seal_sse_c_chunk,
-    seal_sse_c_chunked, ssec_chunked_total_len, ssec_object_aad, verify_payload_checksums,
+    SSEC_CHUNK_BYTE, apply_checksum_header, encode_ssec_chunk_header, parse_http_or_iso_secs,
+    seal_sse_c_chunk, seal_sse_c_chunked, ssec_chunked_total_len, ssec_object_aad,
+    verify_payload_checksums,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BlobEntry, DEFAULT_BUCKET_NS, ObjectExtraMeta, S3Store, bucket_lifecycle_lock_key,
-    compute_etag_128, etag_header_matches, extra_meta_key, format_etag_str, scoped_obj_key,
+    BlobEntry, DEFAULT_BUCKET_NS, ObjectExtraMeta, RETENTION_COMPLIANCE, RETENTION_NONE, S3Store,
+    bucket_lifecycle_lock_key, compute_etag_128, etag_header_matches, extra_meta_key,
+    format_etag_str, scoped_obj_key,
   },
   object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
+  xml::{format_http_date_ms, format_iso8601_ms},
 };
 
 pub(crate) fn validate_object_key(key: &str) -> S3Result<()> {
@@ -542,4 +545,176 @@ pub(crate) fn check_write_preconditions(
     }
   }
   Ok(())
+}
+
+pub(crate) fn apply_object_headers(
+  mut resp: Response,
+  query: &QueryParams,
+  etag: &str,
+  updated_ms: u64,
+  extra: Option<&ObjectExtraMeta>,
+) -> Response {
+  resp = resp
+    .header("etag", format!("\"{etag}\""))
+    .header("last-modified", format_http_date_ms(updated_ms))
+    .header("accept-ranges", "bytes");
+
+  let mut content_type = extra
+    .filter(|e| !e.content_type.is_empty())
+    .map_or("application/octet-stream", |e| e.content_type.as_str());
+  if let Some(ov) = query.get("response-content-type") {
+    content_type = ov;
+  }
+  resp = resp.header("content-type", content_type.to_owned());
+
+  if let Some(ex) = extra {
+    for (k, v) in &ex.user_meta {
+      resp = resp.header(format!("x-amz-meta-{k}"), v.clone());
+    }
+    if !ex.version_id.is_empty() {
+      resp = resp.header("x-amz-version-id", ex.version_id.clone());
+    }
+    if !ex.tags.is_empty() {
+      resp = resp.header("x-amz-tagging-count", ex.tags.len().to_string());
+    }
+    if !ex.sse_alg.is_empty() {
+      resp = resp.header("x-amz-server-side-encryption", ex.sse_alg.clone());
+      if !ex.sse_kms_key_id.is_empty() {
+        resp = resp.header(
+          "x-amz-server-side-encryption-aws-kms-key-id",
+          ex.sse_kms_key_id.clone(),
+        );
+      }
+    }
+    if !ex.sse_c_alg.is_empty() {
+      resp = resp
+        .header(
+          "x-amz-server-side-encryption-customer-algorithm",
+          ex.sse_c_alg.clone(),
+        )
+        .header(
+          "x-amz-server-side-encryption-customer-key-md5",
+          ex.sse_c_key_md5.clone(),
+        );
+    }
+    if ex.retention_mode != RETENTION_NONE {
+      let m = if ex.retention_mode == RETENTION_COMPLIANCE {
+        "COMPLIANCE"
+      } else {
+        "GOVERNANCE"
+      };
+      resp = resp.header("x-amz-object-lock-mode", m).header(
+        "x-amz-object-lock-retain-until-date",
+        format_iso8601_ms(ex.retain_until_ms),
+      );
+    }
+    if ex.legal_hold {
+      resp = resp.header("x-amz-object-lock-legal-hold", "ON");
+    }
+    resp = apply_checksum_header(resp, ex.checksum_alg, &ex.checksum_b64);
+  }
+
+  let opt_hdr = |q_name: &str, stored: Option<&str>| -> Option<String> {
+    query
+      .get(q_name)
+      .or_else(|| stored.filter(|s| !s.is_empty()))
+      .map(str::to_owned)
+  };
+  if let Some(v) = opt_hdr(
+    "response-cache-control",
+    extra.map(|e| e.cache_control.as_str()),
+  ) {
+    resp = resp.header("cache-control", v);
+  }
+  if let Some(v) = opt_hdr(
+    "response-content-disposition",
+    extra.map(|e| e.content_disposition.as_str()),
+  ) {
+    resp = resp.header("content-disposition", v);
+  }
+  if let Some(v) = opt_hdr(
+    "response-content-encoding",
+    extra.map(|e| e.content_encoding.as_str()),
+  ) {
+    resp = resp.header("content-encoding", v);
+  }
+  if let Some(v) = opt_hdr(
+    "response-content-language",
+    extra.map(|e| e.content_language.as_str()),
+  ) {
+    resp = resp.header("content-language", v);
+  }
+  if let Some(v) = opt_hdr("response-expires", extra.map(|e| e.expires.as_str())) {
+    resp = resp.header("expires", v);
+  }
+  resp
+}
+
+pub(crate) fn check_read_preconditions<G>(
+  ctx: &Ctx<G>,
+  etag: &str,
+  updated_ms: u64,
+  copy_source: bool,
+) -> S3Result<Option<Response>> {
+  let (h_match, h_none, h_mod_since, h_unmod_since) = if copy_source {
+    (
+      "x-amz-copy-source-if-match",
+      "x-amz-copy-source-if-none-match",
+      "x-amz-copy-source-if-modified-since",
+      "x-amz-copy-source-if-unmodified-since",
+    )
+  } else {
+    (
+      "if-match",
+      "if-none-match",
+      "if-modified-since",
+      "if-unmodified-since",
+    )
+  };
+  if let Some(m) = ctx.header(h_match)
+    && !etag_header_matches(m, etag)
+  {
+    return Err(S3Error::new(
+      S3ErrCode::PreconditionFailed,
+      "If-Match failed",
+    ));
+  }
+  if let Some(nm) = ctx.header(h_none)
+    && etag_header_matches(nm, etag)
+  {
+    if copy_source {
+      return Err(S3Error::new(
+        S3ErrCode::PreconditionFailed,
+        "copy source If-None-Match failed",
+      ));
+    }
+    return Ok(Some(
+      Response::new(StatusCode::NOT_MODIFIED).header("etag", format!("\"{etag}\"")),
+    ));
+  }
+  let obj_secs = i64::try_from(updated_ms / 1_000).unwrap_or(0);
+  if let Some(ims) = ctx.header(h_mod_since)
+    && let Some(since_secs) = parse_http_or_iso_secs(ims)
+    && obj_secs <= since_secs
+  {
+    if copy_source {
+      return Err(S3Error::new(
+        S3ErrCode::PreconditionFailed,
+        "copy source If-Modified-Since failed",
+      ));
+    }
+    return Ok(Some(
+      Response::new(StatusCode::NOT_MODIFIED).header("etag", format!("\"{etag}\"")),
+    ));
+  }
+  if let Some(ius) = ctx.header(h_unmod_since)
+    && let Some(unmod_secs) = parse_http_or_iso_secs(ius)
+    && obj_secs > unmod_secs
+  {
+    return Err(S3Error::new(
+      S3ErrCode::PreconditionFailed,
+      "If-Unmodified-Since failed",
+    ));
+  }
+  Ok(None)
 }

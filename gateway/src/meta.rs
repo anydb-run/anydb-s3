@@ -1,9 +1,10 @@
 //! Shared S3 gateway store, `EngineAdapterSpi`, KV `b'o'` keys, and authorization helpers.
 
-use core::{fmt::Write as _, net::Ipv4Addr};
+use core::fmt::Write as _;
 use std::rc::Rc;
 
 use anydb_base::crypto::sha256;
+pub use anydb_obj_s3::is_valid_bucket_name;
 use anydb_obj_s3::{
   BlobRef, BucketNotificationConfig, BucketRegisterCtx, ObjectCurrentRecord,
   key::object_current_key,
@@ -90,32 +91,6 @@ pub type S3Hub = EngineHub<EngineLink<S3BucketAdapter, EngineEnd>>;
 #[must_use]
 pub fn s3_hub() -> S3Hub {
   EngineHub::new(S3BucketAdapter)
-}
-
-/// Validates an S3 bucket name (`3..=63` lowercase alphanumeric, `-`, `.`, no `..`, not IPv4).
-#[must_use]
-pub fn is_valid_bucket_name(name: &str) -> bool {
-  let bytes = name.as_bytes();
-  if bytes.len() < 3 || bytes.len() > 63 {
-    return false;
-  }
-  let valid_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-  if !valid_edge(bytes[0]) || !valid_edge(bytes[bytes.len() - 1]) {
-    return false;
-  }
-  if bytes
-    .iter()
-    .any(|&b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'))
-  {
-    return false;
-  }
-  if name.contains("..") || name.contains(".-") || name.contains("-.") {
-    return false;
-  }
-  if name.parse::<Ipv4Addr>().is_ok() {
-    return false;
-  }
-  true
 }
 
 /// Extended per-object metadata stored alongside `ObjectCurrentRecord`.

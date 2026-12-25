@@ -26,8 +26,7 @@ use crate::{
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ObjectExtraMeta, S3Store},
-  object::validate_object_key,
-  object_version::{apply_object_headers, check_read_preconditions},
+  object::{apply_object_headers, check_read_preconditions, validate_object_key},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 

@@ -12,9 +12,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{MultipartPartRecord, ObjectExtraMeta, S3Store, compute_etag_128, format_etag_str},
   multipart::{MAX_PART_NUMBER, PartTarget, apply_sse_headers},
-  object::validate_object_key,
+  object::{check_read_preconditions, validate_object_key},
   object_copy::parse_copy_source,
-  object_version::check_read_preconditions,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_version::render_copy_part_result,
 };
