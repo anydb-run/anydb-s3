@@ -247,7 +247,7 @@ pub struct ListObjectsXml<'a> {
   pub common_prefix_li: &'a [String],
 }
 
-fn fmt_xml_val(raw: &str, url_encode: bool) -> String {
+pub(crate) fn fmt_xml_val(raw: &str, url_encode: bool) -> String {
   if url_encode {
     escape_xml(&uri_encode(raw, false))
   } else {
@@ -635,36 +635,142 @@ pub struct DeleteObjectsReq {
   pub target_li: Vec<DeleteTarget>,
 }
 
-/// Extracts every non-overlapping `<tag>...</tag>` (or self-closing `<tag/>`) inner slice in source order.
-pub(crate) fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a str>> {
-  let open = format!("<{tag}");
-  let close = format!("</{tag}>");
-  let mut out = Vec::new();
-  let mut rest = xml;
-  while let Some(pos) = rest.find(&open) {
-    let after_open = &rest[pos + open.len()..];
-    let Some(gt) = after_open.find('>') else {
-      return Err(S3Error::new(S3ErrCode::MalformedXml, "unclosed XML tag"));
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+  haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn reject_unsafe_xml_decls(xml: &str) -> S3Result<()> {
+  let bytes = xml.as_bytes();
+  if contains_ascii_ci(bytes, b"<!doctype") || contains_ascii_ci(bytes, b"<!entity") {
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "DOCTYPE and ENTITY declarations are forbidden",
+    ));
+  }
+  Ok(())
+}
+
+fn skip_comment_or_cdata(xml: &str, pos: usize) -> S3Result<Option<usize>> {
+  let rest = &xml[pos..];
+  if rest.starts_with("<!--") {
+    let Some(end) = rest[4..].find("-->") else {
+      return Err(S3Error::new(S3ErrCode::MalformedXml, "unclosed XML comment"));
     };
-    let next_byte = after_open.as_bytes().first().copied();
-    if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
-      rest = &after_open[1..];
-      continue;
-    }
-    if gt > 0 && after_open.as_bytes()[gt - 1] == b'/' {
-      out.push("");
-      rest = &after_open[gt + 1..];
-      continue;
-    }
-    let body_start = &after_open[gt + 1..];
-    let Some(end_pos) = body_start.find(&close) else {
+    return Ok(Some(pos + 4 + end + 3));
+  }
+  if rest.starts_with("<![CDATA[") {
+    let Some(end) = rest[9..].find("]]>") else {
       return Err(S3Error::new(
         S3ErrCode::MalformedXml,
-        "missing closing XML tag",
+        "unclosed XML CDATA section",
       ));
     };
-    out.push(&body_start[..end_pos]);
-    rest = &body_start[end_pos + close.len()..];
+    return Ok(Some(pos + 9 + end + 3));
+  }
+  Ok(None)
+}
+
+fn find_tag_end(xml: &str, start: usize) -> S3Result<usize> {
+  let bytes = xml.as_bytes();
+  let mut quote: Option<u8> = None;
+  let mut i = start;
+  while i < bytes.len() {
+    let b = bytes[i];
+    match quote {
+      Some(q) if b == q => quote = None,
+      Some(_) => {}
+      None if b == b'"' || b == b'\'' => quote = Some(b),
+      None if b == b'>' => return Ok(i),
+      None => {}
+    }
+    i += 1;
+  }
+  Err(S3Error::new(S3ErrCode::MalformedXml, "unclosed XML tag"))
+}
+
+fn is_tag_boundary(b: Option<u8>) -> bool {
+  matches!(b, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'))
+}
+
+/// Extracts every top-level `<tag>...</tag>` (or self-closing `<tag/>`) inner slice in source order.
+///
+/// Rejects `<!DOCTYPE`/`<!ENTITY`, skips comments and CDATA, and tracks nested same-name tags.
+pub(crate) fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a str>> {
+  reject_unsafe_xml_decls(xml)?;
+  let bytes = xml.as_bytes();
+  let tag_bytes = tag.as_bytes();
+  let mut out = Vec::new();
+  let mut i = 0usize;
+
+  while i < bytes.len() {
+    let Some(rel) = xml[i..].find('<') else {
+      break;
+    };
+    let lt = i + rel;
+    if let Some(next_i) = skip_comment_or_cdata(xml, lt)? {
+      i = next_i;
+      continue;
+    }
+    let after_lt = &bytes[lt + 1..];
+    if after_lt.starts_with(tag_bytes)
+      && is_tag_boundary(after_lt.get(tag_bytes.len()).copied())
+    {
+      let gt = find_tag_end(xml, lt + 1 + tag_bytes.len())?;
+      if gt > lt && bytes[gt - 1] == b'/' {
+        out.push("");
+        i = gt + 1;
+        continue;
+      }
+      let body_start = gt + 1;
+      let mut j = body_start;
+      let mut depth = 1usize;
+      while j < bytes.len() && depth > 0 {
+        let Some(inner_rel) = xml[j..].find('<') else {
+          break;
+        };
+        let inner_lt = j + inner_rel;
+        if let Some(next_j) = skip_comment_or_cdata(xml, inner_lt)? {
+          j = next_j;
+          continue;
+        }
+        let after_inner = &bytes[inner_lt + 1..];
+        if after_inner.first().copied() == Some(b'/')
+          && after_inner[1..].starts_with(tag_bytes)
+        {
+          let after_name = &xml[inner_lt + 2 + tag_bytes.len()..];
+          let trimmed = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
+          if trimmed.starts_with('>') {
+            let close_gt = inner_lt + 2 + tag_bytes.len() + (after_name.len() - trimmed.len());
+            depth -= 1;
+            if depth == 0 {
+              out.push(&xml[body_start..inner_lt]);
+              i = close_gt + 1;
+              break;
+            }
+            j = close_gt + 1;
+            continue;
+          }
+        } else if after_inner.starts_with(tag_bytes)
+          && is_tag_boundary(after_inner.get(tag_bytes.len()).copied())
+        {
+          let inner_gt = find_tag_end(xml, inner_lt + 1 + tag_bytes.len())?;
+          if inner_gt > inner_lt && bytes[inner_gt - 1] != b'/' {
+            depth += 1;
+          }
+          j = inner_gt + 1;
+          continue;
+        }
+        j = inner_lt + 1;
+      }
+      if depth > 0 {
+        return Err(S3Error::new(
+          S3ErrCode::MalformedXml,
+          "missing closing XML tag",
+        ));
+      }
+    } else {
+      i = lt + 1;
+    }
   }
   Ok(out)
 }

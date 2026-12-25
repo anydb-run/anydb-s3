@@ -3,6 +3,7 @@
 use core::str::from_utf8;
 
 use anydb_base::crypto::{ct_eq, hmac_sha256, md5, random_fill, sha1, sha256};
+use anydb_spi_obj::Checksum;
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response};
 
@@ -101,102 +102,11 @@ pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
   Some(out)
 }
 
-/// Computes IEEE 802.3 CRC-32 checksum.
-#[must_use]
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-  const TABLE: [u32; 256] = {
-    let mut tbl = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-      let mut crc = i as u32;
-      let mut j = 0;
-      while j < 8 {
-        if (crc & 1) != 0 {
-          crc = (crc >> 1) ^ 0xedb8_8320;
-        } else {
-          crc >>= 1;
-        }
-        j += 1;
-      }
-      tbl[i] = crc;
-      i += 1;
-    }
-    tbl
-  };
-  let mut crc = 0xffff_ffffu32;
-  for &b in data {
-    crc = TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
-  }
-  !crc
-}
-
-/// Supported S3 trailing/object checksum algorithms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum S3ChecksumAlg {
-  /// IEEE CRC32 (4 bytes).
-  Crc32 = 1,
-  /// Castagnoli CRC32C (4 bytes).
-  Crc32c = 2,
-  /// SHA-1 (20 bytes).
-  Sha1 = 3,
-  /// SHA-256 (32 bytes).
-  Sha256 = 4,
-}
-
-impl S3ChecksumAlg {
-  /// Parses `x-amz-checksum-algorithm` header text.
-  pub fn parse(raw: &str) -> S3Result<Self> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-      "CRC32" => Ok(Self::Crc32),
-      "CRC32C" => Ok(Self::Crc32c),
-      "SHA1" => Ok(Self::Sha1),
-      "SHA256" => Ok(Self::Sha256),
-      _ => Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "unsupported x-amz-checksum-algorithm",
-      )),
-    }
-  }
-
-  /// Decodes from persisted `u8` tag.
-  #[must_use]
-  pub const fn from_u8(tag: u8) -> Option<Self> {
-    match tag {
-      1 => Some(Self::Crc32),
-      2 => Some(Self::Crc32c),
-      3 => Some(Self::Sha1),
-      4 => Some(Self::Sha256),
-      _ => None,
-    }
-  }
-
-  /// Canonical response header name (`x-amz-checksum-*`).
-  #[must_use]
-  pub const fn header_name(self) -> &'static str {
-    match self {
-      Self::Crc32 => "x-amz-checksum-crc32",
-      Self::Crc32c => "x-amz-checksum-crc32c",
-      Self::Sha1 => "x-amz-checksum-sha1",
-      Self::Sha256 => "x-amz-checksum-sha256",
-    }
-  }
-
-  /// Expected raw digest width in bytes.
-  #[must_use]
-  pub const fn digest_len(self) -> usize {
-    match self {
-      Self::Crc32 | Self::Crc32c => 4,
-      Self::Sha1 => 20,
-      Self::Sha256 => 32,
-    }
-  }
-
   /// Computes base64-encoded checksum of `data`.
   #[must_use]
   pub fn compute_b64(self, data: &[u8]) -> String {
     match self {
-      Self::Crc32 => base64_encode(&crc32_ieee(data).to_be_bytes()),
+      Self::Crc32 => base64_encode(&Checksum::crc32(data).value.to_be_bytes()),
       Self::Crc32c => base64_encode(&crc32c(data).to_be_bytes()),
       Self::Sha1 => base64_encode(&sha1(data)),
       Self::Sha256 => base64_encode(&sha256(data)),
@@ -644,7 +554,158 @@ pub fn pack_sse_c_multipart(upload_id: &str, parts: &[(u32, Vec<u8>)]) -> Vec<u8
   out
 }
 
-/// Decrypts either a single-PUT SSE-C blob or a packed multipart SSE-C container.
+/// Plaintext chunk granularity for chunked SSE-C AEAD (`SSECCK01`).
+pub(crate) const SSEC_CHUNK_BYTE: usize = 64 * 1024;
+/// Fixed header size of `SSECCK01` (`magic(8) || chunk_plain_len(4) || plain_len(8)`).
+pub(crate) const SSEC_CHUNK_HDR_LEN: usize = 20;
+/// Per-chunk AEAD overhead (`nonce(16) || tag(32)`).
+pub(crate) const SSEC_SEALED_OVERHEAD: usize = 48;
+pub(crate) const SSEC_CHUNK_MAGIC: &[u8; 8] = b"SSECCK01";
+
+#[must_use]
+pub(crate) fn ssec_chunk_aad(base_aad: &[u8], chunk_idx: u64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(base_aad.len() + 8);
+  out.extend_from_slice(base_aad);
+  out.extend_from_slice(&chunk_idx.to_be_bytes());
+  out
+}
+
+#[must_use]
+pub(crate) fn encode_ssec_chunk_header(chunk_plain_len: u32, plain_len: u64) -> [u8; 20] {
+  let mut hdr = [0u8; 20];
+  hdr[0..8].copy_from_slice(SSEC_CHUNK_MAGIC);
+  hdr[8..12].copy_from_slice(&chunk_plain_len.to_be_bytes());
+  hdr[12..20].copy_from_slice(&plain_len.to_be_bytes());
+  hdr
+}
+
+pub(crate) fn decode_ssec_chunk_header(raw: &[u8]) -> S3Result<(u32, u64)> {
+  if raw.len() < SSEC_CHUNK_HDR_LEN || &raw[..8] != SSEC_CHUNK_MAGIC {
+    return Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "corrupt SSECCK01 header",
+    ));
+  }
+  let chunk_plain_len = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+  let plain_len = u64::from_be_bytes([
+    raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19],
+  ]);
+  if chunk_plain_len == 0 {
+    return Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "zero SSECCK01 chunk size",
+    ));
+  }
+  Ok((chunk_plain_len, plain_len))
+}
+
+#[must_use]
+pub(crate) fn ssec_chunked_total_len(plain_len: u64, chunk_plain_len: usize) -> u64 {
+  let chunk_cnt = if plain_len == 0 {
+    0
+  } else {
+    plain_len.div_ceil(chunk_plain_len as u64)
+  };
+  (SSEC_CHUNK_HDR_LEN as u64)
+    .saturating_add(plain_len)
+    .saturating_add(chunk_cnt.saturating_mul(SSEC_SEALED_OVERHEAD as u64))
+}
+
+#[must_use]
+pub(crate) fn ssec_chunk_range_span(
+  plain_len: u64,
+  chunk_plain_len: u32,
+  start: u64,
+  end: u64,
+) -> (u64, u64, u64, u64) {
+  let c = u64::from(chunk_plain_len);
+  let stride = (SSEC_SEALED_OVERHEAD as u64).saturating_add(c);
+  let first_chunk = start / c;
+  let last_chunk = end / c;
+  let sealed_off = (SSEC_CHUNK_HDR_LEN as u64).saturating_add(first_chunk.saturating_mul(stride));
+  let last_plain_len = plain_len.saturating_sub(last_chunk.saturating_mul(c)).min(c);
+  let sealed_end = (SSEC_CHUNK_HDR_LEN as u64)
+    .saturating_add(last_chunk.saturating_mul(stride))
+    .saturating_add(SSEC_SEALED_OVERHEAD as u64)
+    .saturating_add(last_plain_len);
+  (
+    first_chunk,
+    last_chunk,
+    sealed_off,
+    sealed_end.saturating_sub(sealed_off),
+  )
+}
+
+pub(crate) fn seal_sse_c_chunk(
+  key: &[u8; 32],
+  base_aad: &[u8],
+  chunk_idx: u64,
+  plain: &[u8],
+) -> S3Result<Vec<u8>> {
+  seal_sse_c(key, &ssec_chunk_aad(base_aad, chunk_idx), plain)
+}
+
+pub(crate) fn open_sse_c_chunk(
+  key: &[u8; 32],
+  base_aad: &[u8],
+  chunk_idx: u64,
+  sealed: &[u8],
+) -> S3Result<Vec<u8>> {
+  open_sse_c(key, &ssec_chunk_aad(base_aad, chunk_idx), sealed)
+}
+
+/// Encrypts `plain` as chunked SSE-C AEAD (`SSECCK01`) enabling O(Range) chunk decryption.
+pub fn seal_sse_c_chunked(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> S3Result<Vec<u8>> {
+  let hdr = encode_ssec_chunk_header(SSEC_CHUNK_BYTE as u32, plain.len() as u64);
+  let total = usize::try_from(ssec_chunked_total_len(plain.len() as u64, SSEC_CHUNK_BYTE))
+    .unwrap_or(SSEC_CHUNK_HDR_LEN);
+  let mut out = Vec::with_capacity(total);
+  out.extend_from_slice(&hdr);
+  for (idx, chunk) in plain.chunks(SSEC_CHUNK_BYTE).enumerate() {
+    let sealed = seal_sse_c_chunk(key, aad, idx as u64, chunk)?;
+    out.extend_from_slice(&sealed);
+  }
+  Ok(out)
+}
+
+pub(crate) fn open_sse_c_chunked_slice(
+  key: &[u8; 32],
+  base_aad: &[u8],
+  chunk_plain_len: u32,
+  plain_len: u64,
+  first_chunk: u64,
+  start: u64,
+  end: u64,
+  sealed_slice: &[u8],
+) -> S3Result<Vec<u8>> {
+  let c = u64::from(chunk_plain_len);
+  let mut off = 0usize;
+  let mut idx = first_chunk;
+  let mut out = Vec::with_capacity((end - start + 1) as usize);
+  let last_chunk = end / c;
+  while idx <= last_chunk {
+    let expect_plain = plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
+    let need = SSEC_SEALED_OVERHEAD + expect_plain;
+    if sealed_slice.len() < off + need {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "truncated SSECCK01 chunk slice",
+      ));
+    }
+    let plain_chunk = open_sse_c_chunk(key, base_aad, idx, &sealed_slice[off..off + need])?;
+    let chunk_base = idx.saturating_mul(c);
+    let lo = start.saturating_sub(chunk_base) as usize;
+    let hi = (end + 1).saturating_sub(chunk_base).min(plain_chunk.len() as u64) as usize;
+    if lo < hi {
+      out.extend_from_slice(&plain_chunk[lo..hi]);
+    }
+    off += need;
+    idx += 1;
+  }
+  Ok(out)
+}
+
+/// Decrypts either a chunked `SSECCK01` blob, a packed `SSECMP01` container, or a legacy SSE-C blob.
 pub fn open_sse_c_stored(
   key: &[u8; 32],
   bucket_id: u64,
@@ -652,6 +713,23 @@ pub fn open_sse_c_stored(
   multipart_parts: u32,
   raw: &[u8],
 ) -> S3Result<Vec<u8>> {
+  if raw.starts_with(SSEC_CHUNK_MAGIC) {
+    let (chunk_plain_len, plain_len) = decode_ssec_chunk_header(raw)?;
+    if plain_len == 0 {
+      return Ok(Vec::new());
+    }
+    let aad = ssec_object_aad(bucket_id, obj_key);
+    return open_sse_c_chunked_slice(
+      key,
+      &aad,
+      chunk_plain_len,
+      plain_len,
+      0,
+      0,
+      plain_len - 1,
+      &raw[SSEC_CHUNK_HDR_LEN..],
+    );
+  }
   if multipart_parts > 0 && raw.starts_with(b"SSECMP01") {
     if raw.len() < 14 {
       return Err(S3Error::new(
@@ -697,11 +775,27 @@ pub fn open_sse_c_stored(
           "truncated multipart SSE-C part body",
         ));
       }
-      let chunk = open_sse_c(
-        key,
-        &ssec_part_aad(bucket_id, upload_id, part_num),
-        &raw[off..off + plen],
-      )?;
+      let part_slice = &raw[off..off + plen];
+      let part_aad = ssec_part_aad(bucket_id, upload_id, part_num);
+      let chunk = if part_slice.starts_with(SSEC_CHUNK_MAGIC) {
+        let (cpl, ppl) = decode_ssec_chunk_header(part_slice)?;
+        if ppl == 0 {
+          Vec::new()
+        } else {
+          open_sse_c_chunked_slice(
+            key,
+            &part_aad,
+            cpl,
+            ppl,
+            0,
+            0,
+            ppl - 1,
+            &part_slice[SSEC_CHUNK_HDR_LEN..],
+          )?
+        }
+      } else {
+        open_sse_c(key, &part_aad, part_slice)?
+      };
       plain.extend_from_slice(&chunk);
       off += plen;
     }

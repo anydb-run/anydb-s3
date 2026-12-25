@@ -8,6 +8,7 @@ mod bucket_cfg;
 mod bucket_cors;
 pub mod checksum;
 pub mod error;
+mod keys;
 pub mod meta;
 mod multipart;
 mod multipart_copy;

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anydb_base::crypto::sha256;
 use anydb_obj_s3::{
   BlobRef, BucketNotificationConfig, BucketRegisterCtx, ObjectCurrentRecord,
-  key::{OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_UPPER, object_current_key},
+  key::object_current_key,
 };
 use anydb_rel_sys::ResourceRow;
 use anydb_spi_kv::{CdcSource, KvStore, KvTxn, ShardFence};
@@ -24,8 +24,8 @@ use anydb_spi_type::{
 use anydb_store::KvRelEngine;
 use anydb_tenant::TenantPlane;
 use icode::{Decode, Encode};
-use ordkey::{KeyCursor, KeyEncoder, prefix_end};
 
+pub use crate::keys::*;
 use crate::{
   auth::{CAP_S3_WRITE, now_ms, refresh_tenant_state},
   error::{S3ErrCode, S3Error, S3Result},
@@ -36,19 +36,6 @@ use crate::{
 
 /// Default bucket resource namespace inside a tenant.
 pub const DEFAULT_BUCKET_NS: &str = "default";
-
-/// Gateway KV `b'o'` subdomain for per-object extended metadata (`(bucket_id, key)`).
-pub const OBJ_EXTRA_META: u8 = 0x30;
-/// Gateway KV `b'o'` subdomain for active multipart uploads (`(bucket_id, upload_id)`).
-pub const OBJ_MP_UPLOAD: u8 = 0x31;
-/// Gateway KV `b'o'` subdomain for uploaded multipart parts (`(bucket_id, upload_id, part_num)`).
-pub const OBJ_MP_PART: u8 = 0x32;
-/// Gateway KV `b'o'` subdomain for shared blob reference counts (`blob_id`).
-pub const OBJ_BLOB_ENTRY: u8 = 0x33;
-/// Gateway KV `b'o'` subdomain for bucket-level protocol configurations (`(bucket_id, kind)`).
-pub const OBJ_BUCKET_CFG: u8 = 0x34;
-/// Gateway KV `b'o'` subdomain for per-version object metadata (`(bucket_id, key, version_id)`).
-pub const OBJ_VERSION_META: u8 = 0x35;
 
 /// Retention lock mode persisted on objects and defaults.
 pub const RETENTION_NONE: u8 = 0;
@@ -180,6 +167,10 @@ pub struct ObjectExtraMeta {
   pub tags: Vec<(String, String)>,
   /// Assigned S3 version id (empty when unversioned).
   pub version_id: String,
+  /// Plaintext logical size in bytes (co-located for zero-point-get listing).
+  pub size_byte: u64,
+  /// Last modification timestamp in epoch ms (co-located for zero-point-get listing).
+  pub updated_ms: u64,
 }
 
 impl ObjectExtraMeta {
@@ -197,6 +188,8 @@ pub struct ObjectVersionMeta {
   pub version_id: String,
   /// HLC physical ms used in `object_version_key`.
   pub hlc_ms: u64,
+  /// HLC logical counter used in `object_version_key`.
+  pub hlc_logical: u32,
   /// Monotonic sequence used in `object_version_key`.
   pub seq: u64,
   /// Whether this version represents a delete marker.
@@ -207,6 +200,39 @@ pub struct ObjectVersionMeta {
   pub size_byte: u64,
   /// Extended object metadata (unused for delete markers).
   pub extra: ObjectExtraMeta,
+}
+
+/// Compact latest-first version summary stored under `OBJ_VERSION_LIST` for zero-point-get listing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+pub struct VersionListEntry {
+  /// Version identifier (`"null"` or `"v..."`).
+  pub version_id: String,
+  /// HLC physical ms.
+  pub hlc_ms: u64,
+  /// HLC logical counter.
+  pub hlc_logical: u32,
+  /// Monotonic sequence.
+  pub seq: u64,
+  /// Whether this entry is a delete marker.
+  pub is_delete_marker: bool,
+  /// Creation/modification timestamp in epoch ms.
+  pub updated_ms: u64,
+  /// Plaintext logical size in bytes (`0` for delete markers).
+  pub size_byte: u64,
+  /// High 64 bits of ETag.
+  pub etag_hi: u64,
+  /// Low 64 bits of ETag.
+  pub etag_lo: u64,
+  /// Multipart part count (`0` for non-multipart).
+  pub multipart_parts: u32,
+}
+
+impl VersionListEntry {
+  /// Formats the unquoted S3 ETag string.
+  #[must_use]
+  pub fn etag_str(&self) -> String {
+    format_etag_str(self.etag_hi, self.etag_lo, self.multipart_parts)
+  }
 }
 
 /// Active multipart upload metadata row.
@@ -275,6 +301,8 @@ pub struct MultipartPartRecord {
   pub obj_key: String,
   /// Inline payload for parts `<= INLINE_MAX_BYTE`.
   pub inline_data: Vec<u8>,
+  /// Stored payload length in bytes (after optional SSE-C sealing).
+  pub stored_byte: u64,
   /// Upload timestamp in epoch ms.
   pub updated_ms: u64,
 }
@@ -322,178 +350,6 @@ pub fn compute_etag_128(data: &[u8]) -> (u64, u64) {
   hi_bytes.copy_from_slice(&digest[0..8]);
   lo_bytes.copy_from_slice(&digest[8..16]);
   (u64::from_be_bytes(hi_bytes), u64::from_be_bytes(lo_bytes))
-}
-
-/// Encodes `ObjectExtraMeta` key.
-#[must_use]
-pub fn extra_meta_key(bucket_id: u64, key: &str) -> Vec<u8> {
-  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_EXTRA_META])
-    .u64(bucket_id)
-    .bytes(key.as_bytes())
-    .finish()
-}
-
-/// Encodes `MultipartUploadRecord` key.
-#[must_use]
-pub fn mp_upload_key(bucket_id: u64, upload_id: &str) -> Vec<u8> {
-  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_MP_UPLOAD])
-    .u64(bucket_id)
-    .bytes(upload_id.as_bytes())
-    .finish()
-}
-
-/// Half-open bounds covering all active multipart uploads of `bucket_id`.
-#[must_use]
-pub fn mp_upload_bucket_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
-  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_MP_UPLOAD])
-    .u64(bucket_id)
-    .finish();
-  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
-  (start, end)
-}
-
-/// Encodes `MultipartPartRecord` key.
-#[must_use]
-pub fn mp_part_key(bucket_id: u64, upload_id: &str, part_number: u32) -> Vec<u8> {
-  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_MP_PART])
-    .u64(bucket_id)
-    .bytes(upload_id.as_bytes())
-    .u32(part_number)
-    .finish()
-}
-
-/// Half-open bounds covering all parts of `(bucket_id, upload_id)`.
-#[must_use]
-pub fn mp_part_range(bucket_id: u64, upload_id: &str) -> (Vec<u8>, Vec<u8>) {
-  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_MP_PART])
-    .u64(bucket_id)
-    .bytes(upload_id.as_bytes())
-    .finish();
-  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
-  (start, end)
-}
-
-/// Decodes part number from a `MultipartPartRecord` key.
-#[must_use]
-pub fn decode_mp_part_num(raw: &[u8]) -> Option<u32> {
-  if raw.len() < 2 || raw[0] != OBJ_PREFIX || raw[1] != OBJ_MP_PART {
-    return None;
-  }
-  let mut cur = KeyCursor::new(&raw[2..]);
-  let _ = cur.u64().ok()?;
-  let _ = cur.bytes().ok()?;
-  let part_num = cur.u32().ok()?;
-  cur.finish().ok()?;
-  Some(part_num)
-}
-
-/// Encodes `BlobEntry` key.
-#[must_use]
-pub fn blob_entry_key(blob_id: u64) -> Vec<u8> {
-  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_BLOB_ENTRY])
-    .u64(blob_id)
-    .finish()
-}
-
-/// Encodes a bucket configuration key under `OBJ_BUCKET_CFG`.
-#[must_use]
-pub fn bucket_cfg_key(bucket_id: u64, kind: u8) -> Vec<u8> {
-  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_BUCKET_CFG])
-    .u64(bucket_id)
-    .u8(kind)
-    .finish()
-}
-
-/// Half-open bounds covering all bucket configuration rows of `bucket_id`.
-#[must_use]
-pub fn bucket_cfg_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
-  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_BUCKET_CFG])
-    .u64(bucket_id)
-    .finish();
-  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
-  (start, end)
-}
-
-/// Encodes an `ObjectVersionMeta` key.
-#[must_use]
-pub fn version_meta_key(bucket_id: u64, key: &str, version_id: &str) -> Vec<u8> {
-  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_VERSION_META])
-    .u64(bucket_id)
-    .bytes(key.as_bytes())
-    .bytes(version_id.as_bytes())
-    .finish()
-}
-
-/// Half-open bounds covering all `ObjectVersionMeta` rows of `bucket_id`.
-#[must_use]
-pub fn version_meta_bucket_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
-  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_VERSION_META])
-    .u64(bucket_id)
-    .finish();
-  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
-  (start, end)
-}
-
-/// Half-open bounds covering all `ObjectVersionRecord` rows of `bucket_id`.
-#[must_use]
-pub fn bucket_version_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
-  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_OBJECT_VERSION])
-    .u64(bucket_id)
-    .finish();
-  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
-  (start, end)
-}
-
-/// Half-open bounds covering all `ObjectVersionRecord` rows for `(bucket_id, key)`, latest first.
-#[must_use]
-pub fn object_version_range(bucket_id: u64, key: &str) -> (Vec<u8>, Vec<u8>) {
-  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_OBJECT_VERSION])
-    .u64(bucket_id)
-    .bytes(key.as_bytes())
-    .finish();
-  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
-  (start, end)
-}
-
-/// Half-open bounds covering all `ObjectVersionRecord` rows of `(bucket_id, prefix*)`.
-#[must_use]
-pub fn version_prefix_bounds(bucket_id: u64, prefix: &str) -> Option<(Vec<u8>, Vec<u8>)> {
-  let head = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_OBJECT_VERSION])
-    .u64(bucket_id)
-    .finish();
-  ordkey::bytes_prefix_bounds(&head, prefix.as_bytes())
-}
-
-/// Builds a strictly tenant- and bucket-scoped `ObjKey`.
-pub fn scoped_obj_key(
-  tenant_id: TenantId,
-  bucket_id: u64,
-  kind: &str,
-  logical_key: &str,
-  ver: u64,
-) -> S3Result<ObjKey> {
-  let key_hash = ihash::hash128(logical_key.as_bytes());
-  let raw = format!(
-    "tenant/{}/bucket/{bucket_id}/{kind}/{key_hash:032x}/{ver}",
-    tenant_id.get()
-  );
-  ObjKey::parse(&raw).map_err(S3Error::from)
-}
-
-/// Appends a unique `ShardFence` for `key` into `fence_li`.
-pub fn push_unique_fence<K: KvStore>(
-  kv: &K,
-  fence_li: &mut Vec<ShardFence>,
-  key: &[u8],
-) -> S3Result<()> {
-  let fence = kv.shard_fence(key)?;
-  if !fence_li
-    .iter()
-    .any(|existing| existing.shard == fence.shard)
-  {
-    fence_li.push(fence);
-  }
-  Ok(())
 }
 
 /// Transactional outbox sink forwarding `EventEmitSpi` writes into `KvStore::Txn` with shard fencing.
@@ -727,6 +583,9 @@ impl<
     push_unique_fence(self.plane.store(), fence_li, &bkey)?;
     if entry.ref_cnt <= 1 {
       txn.delete(bkey)?;
+      if bref.packed {
+        return Ok(None);
+      }
       return ObjKey::parse(&entry.obj_key)
         .map(Some)
         .map_err(S3Error::from);

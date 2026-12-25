@@ -6,18 +6,12 @@ use anydb_obj_s3::{BucketNotificationConfig, BucketNotificationRule};
 use itoa::Buffer;
 
 use crate::{
-  auth::uri_encode,
   error::{S3ErrCode, S3Error, S3Result},
-  xml::{S3_XMLNS, escape_xml, first_tag_text, format_iso8601_ms, iter_tag_blocks, unescape_xml},
+  xml::{
+    S3_XMLNS, escape_xml, first_tag_text, fmt_xml_val, format_iso8601_ms, iter_tag_blocks,
+    unescape_xml,
+  },
 };
-
-fn opt_url_esc(raw: &str, url_encode: bool) -> String {
-  if url_encode {
-    escape_xml(&uri_encode(raw, false))
-  } else {
-    escape_xml(raw)
-  }
-}
 
 /// Renders `<LocationConstraint/>` XML (`GET /{bucket}?location`).
 #[must_use]
@@ -95,8 +89,8 @@ pub fn render_list_object_versions(spec: &ListVersionsXml<'_>) -> String {
     out,
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListVersionsResult xmlns=\"{S3_XMLNS}\"><Name>{}</Name><Prefix>{}</Prefix><KeyMarker>{}</KeyMarker><VersionIdMarker>{}</VersionIdMarker><MaxKeys>{}</MaxKeys>",
     escape_xml(spec.bucket),
-    opt_url_esc(spec.prefix, spec.url_encode),
-    opt_url_esc(spec.key_marker.unwrap_or(""), spec.url_encode),
+    fmt_xml_val(spec.prefix, spec.url_encode),
+    fmt_xml_val(spec.key_marker.unwrap_or(""), spec.url_encode),
     escape_xml(spec.version_id_marker.unwrap_or("")),
     ibuf.format(spec.max_keys),
   );
@@ -107,7 +101,7 @@ pub fn render_list_object_versions(spec: &ListVersionsXml<'_>) -> String {
     let _ = write!(
       out,
       "<Delimiter>{}</Delimiter>",
-      opt_url_esc(delim, spec.url_encode)
+      fmt_xml_val(delim, spec.url_encode)
     );
   }
   let _ = write!(
@@ -120,7 +114,7 @@ pub fn render_list_object_versions(spec: &ListVersionsXml<'_>) -> String {
       let _ = write!(
         out,
         "<NextKeyMarker>{}</NextKeyMarker>",
-        opt_url_esc(nkm, spec.url_encode)
+        fmt_xml_val(nkm, spec.url_encode)
       );
     }
     if let Some(nvm) = spec.next_version_id_marker {
@@ -136,7 +130,7 @@ pub fn render_list_object_versions(spec: &ListVersionsXml<'_>) -> String {
       let _ = write!(
         out,
         "<DeleteMarker><Key>{}</Key><VersionId>{}</VersionId><IsLatest>{}</IsLatest><LastModified>{}</LastModified></DeleteMarker>",
-        opt_url_esc(&item.key, spec.url_encode),
+        fmt_xml_val(&item.key, spec.url_encode),
         escape_xml(&item.version_id),
         item.is_latest,
         format_iso8601_ms(item.updated_ms),
@@ -145,7 +139,7 @@ pub fn render_list_object_versions(spec: &ListVersionsXml<'_>) -> String {
       let _ = write!(
         out,
         "<Version><Key>{}</Key><VersionId>{}</VersionId><IsLatest>{}</IsLatest><LastModified>{}</LastModified><ETag>&quot;{}&quot;</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Version>",
-        opt_url_esc(&item.key, spec.url_encode),
+        fmt_xml_val(&item.key, spec.url_encode),
         escape_xml(&item.version_id),
         item.is_latest,
         format_iso8601_ms(item.updated_ms),
@@ -158,7 +152,7 @@ pub fn render_list_object_versions(spec: &ListVersionsXml<'_>) -> String {
     let _ = write!(
       out,
       "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
-      opt_url_esc(cp, spec.url_encode)
+      fmt_xml_val(cp, spec.url_encode)
     );
   }
   out.push_str("</ListVersionsResult>");

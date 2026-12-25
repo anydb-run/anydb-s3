@@ -170,6 +170,19 @@ fn collapse_ows(raw: &str) -> String {
   out
 }
 
+fn canonical_uri_from_path(raw_path: &str) -> S3Result<String> {
+  if raw_path.is_empty() || raw_path == "/" {
+    return Ok(String::from("/"));
+  }
+  let decoded = percent_decode(raw_path)?;
+  let encoded = uri_encode(&decoded, false);
+  if encoded.starts_with('/') {
+    Ok(encoded)
+  } else {
+    Ok(format!("/{encoded}"))
+  }
+}
+
 fn canonical_headers_from_ctx<S>(ctx: &Ctx<S>, signed_headers: &str) -> S3Result<(String, String)> {
   if signed_headers.is_empty() {
     return Err(S3Error::new(
@@ -177,17 +190,24 @@ fn canonical_headers_from_ctx<S>(ctx: &Ctx<S>, signed_headers: &str) -> S3Result
       "empty SignedHeaders",
     ));
   }
-  let mut hdr_names: Vec<&str> = signed_headers.split(';').collect();
-  if hdr_names.iter().any(|h| h.is_empty()) {
-    return Err(S3Error::new(
-      S3ErrCode::AuthorizationHeaderMalformed,
-      "empty entry in SignedHeaders",
-    ));
-  }
   let mut canonical_hdrs = String::new();
-  let mut normalized_names = Vec::with_capacity(hdr_names.len());
-  for name in &mut hdr_names {
+  let mut normalized_names: Vec<String> = Vec::new();
+  for name in signed_headers.split(';') {
+    if name.is_empty() {
+      return Err(S3Error::new(
+        S3ErrCode::AuthorizationHeaderMalformed,
+        "empty entry in SignedHeaders",
+      ));
+    }
     let lower = name.to_ascii_lowercase();
+    if let Some(prev) = normalized_names.last()
+      && lower <= *prev
+    {
+      return Err(S3Error::new(
+        S3ErrCode::AuthorizationHeaderMalformed,
+        "SignedHeaders must be strictly ascending without duplicates",
+      ));
+    }
     let vals: Vec<String> = ctx.head().header_all(&lower).map(collapse_ows).collect();
     if vals.is_empty() {
       return Err(S3Error::new(
@@ -361,6 +381,10 @@ pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
 }
 
 /// Authenticates `ctx` and decodes `aws-chunked` streaming payloads when present.
+///
+/// Replay protection for non-idempotent requests relies on the bounded
+/// `max_skew_secs` timestamp window combined with S3 conditional headers
+/// (`If-Match` / `If-None-Match`), keeping per-core auth state stateless.
 pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
   ctx: &Ctx<G>,
   query: &QueryParams,
@@ -512,8 +536,7 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
     sha256_hex(ctx.body())
   };
 
-  let raw_path = ctx.head().path();
-  let canonical_uri = if raw_path.is_empty() { "/" } else { raw_path };
+  let canonical_uri = canonical_uri_from_path(ctx.head().path())?;
   let canonical_qs = canonical_query_string(query.raw_pairs(), parts.presigned)?;
   let (canonical_hdrs, signed_hdr_list) = canonical_headers_from_ctx(ctx, parts.signed_headers)?;
   let method_str = match ctx.method() {
@@ -613,7 +636,7 @@ pub fn sign_sigv4_headers(req: &SigV4SignReq<'_>) -> S3Result<(String, String, S
   let payload_hash = sha256_hex(req.body);
   let qp = QueryParams::parse(req.raw_query)?;
   let canonical_qs = canonical_query_string(qp.raw_pairs(), false)?;
-  let canonical_uri = if req.path.is_empty() { "/" } else { req.path };
+  let canonical_uri = canonical_uri_from_path(req.path)?;
   let canonical_hdrs = format!(
     "host:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n",
     collapse_ows(req.host),
@@ -652,7 +675,7 @@ pub fn presign_sigv4_query(req: &SigV4SignReq<'_>, expires_sec: u64) -> S3Result
     (String::from("X-Amz-SignedHeaders"), String::from("host")),
   ];
   let canonical_qs = canonical_query_string(&raw_pairs, false)?;
-  let canonical_uri = if req.path.is_empty() { "/" } else { req.path };
+  let canonical_uri = canonical_uri_from_path(req.path)?;
   let canonical_req = format!(
     "{}\n{canonical_uri}\n{canonical_qs}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
     req.method,
