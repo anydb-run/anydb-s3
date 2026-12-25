@@ -733,3 +733,13 @@ fn parse_month_abbr(raw: &str) -> Option<u8> {
     _ => None,
   }
 }
+
+/// Extracts the text content of the first `<tag>...</tag>` element in `xml`.
+#[must_use]
+pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+  let open = format!("<{tag}>");
+  let close = format!("</{tag}>");
+  let s = xml.find(&open)? + open.len();
+  let e = xml[s..].find(&close)? + s;
+  Some(xml[s..e].to_owned())
+}

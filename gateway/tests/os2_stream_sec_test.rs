@@ -17,7 +17,7 @@ use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
   checksum::base64_encode,
   meta::{ObjectExtraMeta, extra_meta_key, mp_part_range, mp_upload_key},
-  xml::utc_components_from_secs,
+  xml::{utc_components_from_secs, xml_tag},
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{
@@ -100,14 +100,6 @@ impl ObjStreamStore for CountingObjStore {
   {
     self.inner.get_stream(req, on_chunk).await
   }
-}
-
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-  let open = format!("<{tag}>");
-  let close = format!("</{tag}>");
-  let s = xml.find(&open)? + open.len();
-  let e = xml[s..].find(&close)? + s;
-  Some(xml[s..e].to_owned())
 }
 
 struct CustomSignReq<'a> {

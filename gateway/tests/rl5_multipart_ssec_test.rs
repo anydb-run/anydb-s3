@@ -17,6 +17,7 @@ use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, S3Store, bind_s3_gateway,
   checksum::base64_encode,
   meta::{ObjectExtraMeta, extra_meta_key, mp_part_range},
+  xml::xml_tag,
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{
@@ -113,14 +114,6 @@ impl ObjStreamStore for InstrumentedObjStore {
   {
     self.inner.get_stream(req, on_chunk).await
   }
-}
-
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-  let open = format!("<{tag}>");
-  let close = format!("</{tag}>");
-  let s = xml.find(&open)? + open.len();
-  let e = xml[s..].find(&close)? + s;
-  Some(xml[s..e].to_owned())
 }
 
 async fn setup_gateway() -> (

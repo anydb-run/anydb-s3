@@ -332,6 +332,41 @@ pub fn parse_sse_c_headers<G>(ctx: &Ctx<G>, copy_source: bool) -> S3Result<Optio
   }))
 }
 
+/// Validates request SSE-C headers against stored object encryption metadata.
+pub(crate) fn verify_ssec_object_headers(
+  req_ssec: Option<&SseCustomerKey>,
+  stored_alg: &str,
+  stored_key_md5: &str,
+  copy_source: bool,
+) -> S3Result<()> {
+  if !stored_alg.is_empty() || !stored_key_md5.is_empty() {
+    let Some(ssec) = req_ssec else {
+      let msg = if copy_source {
+        "copy source is SSE-C encrypted; copy-source customer key required"
+      } else {
+        "object was encrypted with SSE-C; customer key headers required"
+      };
+      return Err(S3Error::new(S3ErrCode::InvalidRequest, msg));
+    };
+    if ssec.key_md5_b64 != stored_key_md5 {
+      let msg = if copy_source {
+        "copy source SSE-C key MD5 mismatch"
+      } else {
+        "SSE-C customer key MD5 mismatch"
+      };
+      return Err(S3Error::new(S3ErrCode::AccessDenied, msg));
+    }
+  } else if req_ssec.is_some() {
+    let msg = if copy_source {
+      "copy source is not encrypted with SSE-C"
+    } else {
+      "object is not encrypted with SSE-C"
+    };
+    return Err(S3Error::new(S3ErrCode::InvalidRequest, msg));
+  }
+  Ok(())
+}
+
 /// Encrypts `plain` with customer key via HMAC-SHA256-CTR + MAC (`nonce(16) || tag(32) || ct`).
 pub fn seal_sse_c(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> S3Result<Vec<u8>> {
   let mut nonce = [0u8; 16];

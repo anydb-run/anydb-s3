@@ -22,7 +22,7 @@ use anydb_s3_gateway::{
   checksum::base64_encode,
   meta::{ObjectExtraMeta, extra_meta_key, mp_part_range},
   sign_sigv4_headers, uri_encode,
-  xml::utc_components_from_secs,
+  xml::{utc_components_from_secs, xml_tag},
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{
@@ -232,14 +232,6 @@ fn ssec_headers<'a>(key: &[u8; 32], copy_src: bool) -> (String, String, &'a str,
       "AES256",
     )
   }
-}
-
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-  let open = format!("<{tag}>");
-  let close = format!("</{tag}>");
-  let s = xml.find(&open)? + open.len();
-  let e = xml[s..].find(&close)? + s;
-  Some(xml[s..e].to_owned())
 }
 
 async fn setup_gateway(

@@ -11,7 +11,9 @@ use anydb_base::crypto::{md5, sha256};
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_s3_gateway::{S3GatewayCfg, bind_s3_gateway, checksum::base64_encode};
+use anydb_s3_gateway::{
+  S3GatewayCfg, bind_s3_gateway, checksum::base64_encode, sigv4::hex_lower, xml::xml_tag,
+};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
   RangeSpec, StreamGetReq, StreamPutInit,
@@ -107,23 +109,6 @@ impl ObjStreamStore for CopyRangeProbeStore {
   {
     self.inner.get_stream(req, on_chunk).await
   }
-}
-
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-  let open = format!("<{tag}>");
-  let close = format!("</{tag}>");
-  let s = xml.find(&open)? + open.len();
-  let e = xml[s..].find(&close)? + s;
-  Some(xml[s..e].to_owned())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for &b in bytes {
-    out.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
-    out.push(char::from_digit(u32::from(b & 0x0f), 16).unwrap_or('0'));
-  }
-  out
 }
 
 #[hio::test]

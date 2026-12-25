@@ -11,7 +11,7 @@ use anydb_spi_kv::{
 };
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamPutInit,
+  StreamPutInit,
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::EngineId;
@@ -35,7 +35,10 @@ use crate::{
   multipart::{MAX_PART_NUMBER, apply_sse_headers},
   object::validate_object_key,
   object_version::{WriteObjectOutcome, WriteObjectSpec},
-  ssec_mp::{SsecMpPartSpan, encode_ssec_mp_header, encode_ssec_mp_index_and_trailer},
+  ssec_mp::{
+    SsecMpPartSpan, encode_ssec_mp_header, encode_ssec_mp_index_and_trailer,
+    read_range_checked_with,
+  },
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{CompletePartReq, parse_complete_multipart_xml, render_complete_multipart},
@@ -93,16 +96,14 @@ impl<
       return Ok(0);
     }
     let ok = ObjKey::parse(&p.obj_key)?;
-    let hdr = self
-      .obj
-      .range_read(
-        &ok,
-        RangeSpec {
-          off: 0,
-          len: peek_len,
-        },
-      )
-      .await?;
+    let hdr = read_range_checked_with(
+      &self.obj,
+      &ok,
+      0,
+      peek_len,
+      "short read probing multipart part SSE-C header",
+    )
+    .await?;
     if hdr.starts_with(SSEC_CHUNK_MAGIC) {
       let (cpl, _) = decode_ssec_chunk_header(&hdr)?;
       Ok(cpl)
@@ -211,13 +212,14 @@ impl<
       let rem = (stored_len - off).min(DEFAULT_CHUNK_BYTE as u64);
       let len = u32::try_from(rem)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "chunk read length overflow"))?;
-      let chunk = self.obj.range_read(&ok, RangeSpec { off, len }).await?;
-      if chunk.is_empty() {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "unexpected empty multipart part range",
-        ));
-      }
+      let chunk = read_range_checked_with(
+        &self.obj,
+        &ok,
+        off,
+        len,
+        "short read assembling inline multipart object",
+      )
+      .await?;
       off = off.saturating_add(chunk.len() as u64);
       out.extend_from_slice(&chunk);
     }
@@ -290,12 +292,15 @@ impl<
 
           if let Some((obj_key, off, len)) = action {
             let ok = ObjKey::parse(&obj_key).map_err(|_| ObjErr::InvalidKey)?;
-            let chunk = self.obj.range_read(&ok, RangeSpec { off, len }).await?;
-            if chunk.is_empty() {
-              return Err(ObjErr::Backend(
-                "unexpected empty multipart part range".into(),
-              ));
-            }
+            let chunk = read_range_checked_with(
+              &self.obj,
+              &ok,
+              off,
+              len,
+              "short read assembling multipart stream",
+            )
+            .await
+            .map_err(|e| ObjErr::Backend(e.message().into()))?;
             state.borrow_mut().part_off += chunk.len() as u64;
             hasher.borrow_mut().update(&chunk);
             return Ok(Some(chunk));

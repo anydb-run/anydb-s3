@@ -19,6 +19,7 @@ use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, bind_s3_gateway,
   checksum::{S3ChecksumAlg, base64_encode},
   meta::{bucket_cfg_key, push_unique_fence},
+  sigv4::hex_lower,
   xml::utc_components_from_secs,
 };
 use anydb_spi_kv::{KvStore, KvTxn};
@@ -28,16 +29,6 @@ use common::{send_raw_http, send_signed, setup_tenant_owner};
 use hio::{spawn_local, time::sleep};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
-
-fn hex_lower(bytes: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut s = String::with_capacity(bytes.len() * 2);
-  for &b in bytes {
-    s.push(HEX[(b >> 4) as usize] as char);
-    s.push(HEX[(b & 0x0f) as usize] as char);
-  }
-  s
-}
 
 fn sha256_hex(data: &[u8]) -> String {
   let mut h = Sha256::new();

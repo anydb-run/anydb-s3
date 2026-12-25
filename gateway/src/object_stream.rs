@@ -1,12 +1,12 @@
 //! Bounded O(1)-memory streaming ingestion for `PutObject` and `UploadPart`.
 
-use core::{cell::RefCell, mem::take};
+use core::cell::RefCell;
 
 use anydb_obj_s3::{INLINE_MAX_BYTE, ObjectCurrentRecord};
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
-  StreamPutInit,
+  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjMeta, ObjStore, ObjStreamStore,
+  PutCond, StreamPutInit,
 };
 use anydb_spi_tenant::AuthSession;
 use anydb_tenant::ResourceRecord;
@@ -16,14 +16,12 @@ use hio::srv::Ctx;
 use crate::{
   auth::refresh_tenant_state,
   bucket_cfg::BucketVersioningState,
-  checksum::{
-    SSEC_CHUNK_BYTE, SseCustomerKey, encode_ssec_chunk_header, seal_sse_c_chunk,
-    seal_sse_c_chunked, ssec_chunked_total_len,
-  },
+  checksum::{SSEC_CHUNK_BYTE, SseCustomerKey, seal_sse_c_chunked, ssec_chunked_total_len},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{S3Store, scoped_obj_key},
   sha256_stream::PayloadDigestAcc,
   sigv4_chunked::ReqPayloadStream,
+  ssec_mp::SsecChunkCoalescer,
   usage_ops::WriteQuotaReq,
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -61,6 +59,8 @@ struct SsecStreamWriteReq<'a> {
   plain_len: u64,
   head_buf: Vec<u8>,
 }
+
+type StreamWriteParts = (u32, u64, u64, (u64, u64), (u8, String));
 
 pub(crate) enum IngestedPayload<L: S3QuotaLeaseSpi + 'static> {
   Inline {
@@ -333,7 +333,7 @@ impl<
     head_buf: Vec<u8>,
     payload: ReqPayloadStream,
     digest_acc: PayloadDigestAcc,
-  ) -> S3Result<(u32, u64, u64, (u64, u64), (u8, String))> {
+  ) -> S3Result<StreamWriteParts> {
     let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
     let init = StreamPutInit::new(ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
     let payload_cell = RefCell::new(Some(payload));
@@ -411,31 +411,15 @@ impl<
       ));
     }
     let crc = crc_cell.into_inner().finalize();
-    if meta.size_byte != plain_size {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "object store size mismatch after streaming write",
-      ));
-    }
-    if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != crc {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "object store CRC32C mismatch after streaming write",
-      ));
-    }
-    let acc = digest_cell
-      .into_inner()
-      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing digest accumulator"))?;
-    let (etag, csum) = acc.finish()?;
-    Ok((crc, plain_size, plain_size, etag, csum))
+    verify_stream_meta_and_digest(&meta, crc, plain_size, plain_size, digest_cell)
   }
 
   async fn stream_ssec_into_obj(
     &self,
     req: SsecStreamWriteReq<'_>,
     payload: ReqPayloadStream,
-    digest_acc: PayloadDigestAcc,
-  ) -> S3Result<(u32, u64, u64, (u64, u64), (u8, String))> {
+    mut digest_acc: PayloadDigestAcc,
+  ) -> S3Result<StreamWriteParts> {
     let SsecStreamWriteReq {
       ok,
       sk,
@@ -444,171 +428,38 @@ impl<
       head_buf,
     } = req;
     let expected_stored = ssec_chunked_total_len(plain_len, SSEC_CHUNK_BYTE);
-    let hdr = encode_ssec_chunk_header(SSEC_CHUNK_BYTE as u32, plain_len);
     let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
     let init = StreamPutInit::new(ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
 
+    let mut coalescer_init = SsecChunkCoalescer::new(Some((sk.key, aad.to_vec())), plain_len);
+    if !head_buf.is_empty() {
+      digest_acc.update(&head_buf);
+      coalescer_init.push_plain(&head_buf)?;
+    }
     let payload_cell = RefCell::new(Some(payload));
-    let head_cell = RefCell::new((head_buf, 0usize));
     let digest_cell = RefCell::new(Some(digest_acc));
-    let crc_cell = RefCell::new(Crc32cHasher::new());
-    let plain_acc = RefCell::new(Vec::<u8>::with_capacity(SSEC_CHUNK_BYTE));
-    let plain_off = RefCell::new(0usize);
-    let mut out_init = Vec::with_capacity(DEFAULT_CHUNK_BYTE + SSEC_CHUNK_BYTE + 64);
-    out_init.extend_from_slice(&hdr);
-    let out_pending = RefCell::new(out_init);
-    let out_pending_off = RefCell::new(0usize);
-    let chunk_idx = RefCell::new(0u64);
-    let total_plain_cell = RefCell::new(0u64);
-    let source_eof = RefCell::new(false);
+    let coalescer = RefCell::new(coalescer_init);
     let err_cell: RefCell<Option<S3Error>> = RefCell::new(None);
 
     let put_res = self
       .obj
       .put_stream(init, || async {
         loop {
-          let stage_drained =
-            *source_eof.borrow() && *plain_off.borrow() >= plain_acc.borrow().len();
-          {
-            let mut out = out_pending.borrow_mut();
-            let mut off = out_pending_off.borrow_mut();
-            let avail = out.len().saturating_sub(*off);
-            let flush_ready = avail >= DEFAULT_CHUNK_BYTE || (avail > 0 && stage_drained);
-            if flush_ready {
-              let slice = if *off == 0 && out.len() <= DEFAULT_CHUNK_BYTE {
-                take(&mut *out)
-              } else {
-                let end = (*off + DEFAULT_CHUNK_BYTE).min(out.len());
-                let part = out[*off..end].to_vec();
-                *off = end;
-                if end == out.len() {
-                  out.clear();
-                  *off = 0;
-                }
-                part
-              };
-              crc_cell.borrow_mut().update(&slice);
-              return Ok(Some(slice));
-            }
+          if let Some(chunk) = coalescer.borrow_mut().pop_ready_chunk() {
+            return Ok(Some(chunk));
           }
-
-          while !*source_eof.borrow()
-            && plain_acc.borrow().len().saturating_sub(*plain_off.borrow()) < SSEC_CHUNK_BYTE
-          {
-            let head_slice = {
-              let mut h = head_cell.borrow_mut();
-              if h.1 < h.0.len() {
-                let end = (h.1 + SSEC_CHUNK_BYTE).min(h.0.len());
-                let slice = h.0[h.1..end].to_vec();
-                h.1 = end;
-                if h.1 >= h.0.len() {
-                  h.0.clear();
-                  h.1 = 0;
-                }
-                Some(slice)
-              } else {
-                None
-              }
-            };
-
-            let next_chunk = match head_slice {
-              Some(s) => Some(s),
-              None => {
-                let Some(mut src) = payload_cell.borrow_mut().take() else {
-                  return Err(ObjErr::Cancelled);
-                };
-                let res = src.next_plain_chunk().await;
-                *payload_cell.borrow_mut() = Some(src);
-                match res {
-                  Ok(chunk) => chunk,
-                  Err(err) => {
-                    *err_cell.borrow_mut() = Some(err);
-                    return Err(ObjErr::Cancelled);
-                  }
-                }
-              }
-            };
-
-            match next_chunk {
-              Some(chunk) => {
-                if chunk.is_empty() {
-                  continue;
-                }
-                let new_plain = *total_plain_cell.borrow() + chunk.len() as u64;
-                if new_plain > plain_len {
-                  *err_cell.borrow_mut() = Some(S3Error::new(
-                    S3ErrCode::InvalidArgument,
-                    "SSE-C payload exceeds declared Content-Length",
-                  ));
-                  return Err(ObjErr::Cancelled);
-                }
-                *total_plain_cell.borrow_mut() = new_plain;
-                if let Some(acc) = digest_cell.borrow_mut().as_mut() {
-                  acc.update(&chunk);
-                }
-                let mut acc = plain_acc.borrow_mut();
-                let mut off = plain_off.borrow_mut();
-                if *off > 0 {
-                  if *off == acc.len() {
-                    acc.clear();
-                  } else {
-                    acc.drain(..*off);
-                  }
-                  *off = 0;
-                }
-                acc.extend_from_slice(&chunk);
-              }
-              None => {
-                *source_eof.borrow_mut() = true;
-              }
-            }
-          }
-
-          let sealed_opt = {
-            let mut acc = plain_acc.borrow_mut();
-            let mut off = plain_off.borrow_mut();
-            let avail = acc.len().saturating_sub(*off);
-            let block_ready = avail >= SSEC_CHUNK_BYTE || (avail > 0 && *source_eof.borrow());
-            if block_ready {
-              let take_n = avail.min(SSEC_CHUNK_BYTE);
-              let idx = *chunk_idx.borrow();
-              *chunk_idx.borrow_mut() = idx + 1;
-              let sealed = seal_sse_c_chunk(&sk.key, aad, idx, &acc[*off..*off + take_n]);
-              *off += take_n;
-              if *off == acc.len() {
-                acc.clear();
-                *off = 0;
-              }
-              Some(sealed)
-            } else {
-              None
-            }
-          };
-
-          let Some(sealed_res) = sealed_opt else {
-            if *out_pending_off.borrow() < out_pending.borrow().len() {
-              continue;
-            }
+          if coalescer.borrow().is_eof() {
             return Ok(None);
-          };
-          let sealed = match sealed_res {
-            Ok(s) => s,
-            Err(err) => {
-              *err_cell.borrow_mut() = Some(err);
-              return Err(ObjErr::Cancelled);
-            }
-          };
-          let mut out = out_pending.borrow_mut();
-          let mut off = out_pending_off.borrow_mut();
-          if *off > 0 {
-            if *off == out.len() {
-              out.clear();
-            } else {
-              out.drain(..*off);
-            }
-            *off = 0;
           }
-          out.extend_from_slice(&sealed);
+          let Some(mut src) = payload_cell.borrow_mut().take() else {
+            return Err(ObjErr::Cancelled);
+          };
+          let res = src.next_plain_chunk().await;
+          *payload_cell.borrow_mut() = Some(src);
+          if let Err(err) = push_ssec_chunk_step(res, plain_len, &coalescer, &digest_cell) {
+            *err_cell.borrow_mut() = Some(err);
+            return Err(ObjErr::Cancelled);
+          }
         }
       })
       .await;
@@ -617,30 +468,63 @@ impl<
       return Err(err);
     }
     let meta = put_res?;
-    let total_plain = total_plain_cell.into_inner();
+    let (crc, total_plain, _stored_total) = coalescer.into_inner().into_stats();
     if total_plain != plain_len {
       return Err(S3Error::new(
         S3ErrCode::InvalidArgument,
         "SSE-C payload size does not match declared Content-Length",
       ));
     }
-    let crc = crc_cell.into_inner().finalize();
-    if meta.size_byte != expected_stored {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "SSE-C streamed object size mismatch after write",
-      ));
-    }
-    if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != crc {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "SSE-C streamed object CRC32C mismatch after write",
-      ));
-    }
-    let acc = digest_cell
-      .into_inner()
-      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing digest accumulator"))?;
-    let (etag, csum) = acc.finish()?;
-    Ok((crc, plain_len, expected_stored, etag, csum))
+    verify_stream_meta_and_digest(&meta, crc, plain_len, expected_stored, digest_cell)
   }
+}
+
+fn push_ssec_chunk_step(
+  res: S3Result<Option<Vec<u8>>>,
+  plain_len: u64,
+  coalescer: &RefCell<SsecChunkCoalescer>,
+  digest_cell: &RefCell<Option<PayloadDigestAcc>>,
+) -> S3Result<()> {
+  match res? {
+    Some(chunk) => {
+      let mut co = coalescer.borrow_mut();
+      if co.plain_total() + chunk.len() as u64 > plain_len {
+        return Err(S3Error::new(
+          S3ErrCode::InvalidArgument,
+          "SSE-C payload exceeds declared Content-Length",
+        ));
+      }
+      if let Some(acc) = digest_cell.borrow_mut().as_mut() {
+        acc.update(&chunk);
+      }
+      co.push_plain(&chunk)
+    }
+    None => coalescer.borrow_mut().finish(),
+  }
+}
+
+fn verify_stream_meta_and_digest(
+  meta: &ObjMeta,
+  crc: u32,
+  plain_size: u64,
+  expected_stored: u64,
+  digest_cell: RefCell<Option<PayloadDigestAcc>>,
+) -> S3Result<StreamWriteParts> {
+  if meta.size_byte != expected_stored {
+    return Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "object store size mismatch after streaming write",
+    ));
+  }
+  if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != crc {
+    return Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "object store CRC32C mismatch after streaming write",
+    ));
+  }
+  let acc = digest_cell
+    .into_inner()
+    .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing digest accumulator"))?;
+  let (etag, csum) = acc.finish()?;
+  Ok((crc, plain_size, expected_stored, etag, csum))
 }

@@ -15,7 +15,7 @@ use crate::{
   bucket_cfg::BucketVersioningState,
   checksum::{
     SSEC_CHUNK_BYTE, parse_sse_c_headers, seal_sse_c_chunked, ssec_chunked_total_len,
-    ssec_object_aad,
+    ssec_object_aad, verify_ssec_object_headers,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
@@ -73,20 +73,12 @@ impl<
     }
 
     let src_ssec = parse_sse_c_headers(ctx, true)?;
-    if let Some(src_ex) = src_ex_opt.as_ref().filter(|e| !e.sse_c_alg.is_empty()) {
-      let Some(k) = &src_ssec else {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidRequest,
-          "copy source is SSE-C encrypted; copy-source customer key required",
-        ));
-      };
-      if k.key_md5_b64 != src_ex.sse_c_key_md5 {
-        return Err(S3Error::new(
-          S3ErrCode::AccessDenied,
-          "copy source SSE-C key MD5 mismatch",
-        ));
-      }
-    }
+    verify_ssec_object_headers(
+      src_ssec.as_ref(),
+      src_ex_opt.as_ref().map_or("", |e| e.sse_c_alg.as_str()),
+      src_ex_opt.as_ref().map_or("", |e| e.sse_c_key_md5.as_str()),
+      true,
+    )?;
 
     let src_etag = src_ex_opt.as_ref().map_or_else(
       || format!("{:016x}", src_cur.etag),

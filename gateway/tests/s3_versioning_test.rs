@@ -8,19 +8,11 @@ use std::net::SocketAddr;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_s3_gateway::{BoundS3Server, S3GatewayCfg, bind_s3_gateway};
+use anydb_s3_gateway::{BoundS3Server, S3GatewayCfg, bind_s3_gateway, xml::xml_tag};
 use anydb_spi_type::{EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner};
 use hio::{spawn_local, time::sleep};
-
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-  let open = format!("<{tag}>");
-  let close = format!("</{tag}>");
-  let s = xml.find(&open)? + open.len();
-  let e = xml[s..].find(&close)? + s;
-  Some(xml[s..e].to_owned())
-}
 
 async fn setup_gateway() -> (
   MemKvStore,

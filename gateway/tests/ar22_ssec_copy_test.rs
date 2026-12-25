@@ -13,7 +13,7 @@ use anydb_base::crypto::md5;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_s3_gateway::{S3GatewayCfg, bind_s3_gateway, checksum::base64_encode};
+use anydb_s3_gateway::{S3GatewayCfg, bind_s3_gateway, checksum::base64_encode, xml::xml_tag};
 use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond,
   RangeSpec, StreamGetReq, StreamPutInit,
@@ -153,14 +153,6 @@ impl ObjStreamStore for CopyProbeObjStore {
   {
     self.state.inner.get_stream(req, on_chunk).await
   }
-}
-
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-  let open = format!("<{tag}>");
-  let close = format!("</{tag}>");
-  let s = xml.find(&open)? + open.len();
-  let e = xml[s..].find(&close)? + s;
-  Some(xml[s..e].to_owned())
 }
 
 #[hio::test]

@@ -4,12 +4,14 @@ use core::str::from_utf8;
 
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{DEFAULT_CHUNK_BYTE, ObjKey, ObjStore, ObjStreamStore, RangeSpec};
-use crc32c_simd::crc32c;
+use crc32c_simd::{Crc32cHasher, crc32c};
+use hio::{buf::LocalBuf, srv::ChunkTx};
 
 use crate::{
   checksum::{
-    SSEC_CHUNK_HDR_LEN, SSEC_CHUNK_MAGIC, SsecChunkSliceReq, decode_ssec_chunk_header, open_sse_c,
-    open_sse_c_chunked_slice, ssec_part_aad,
+    SSEC_CHUNK_BYTE, SSEC_CHUNK_HDR_LEN, SSEC_CHUNK_MAGIC, SSEC_SEALED_OVERHEAD, SsecChunkSliceReq,
+    decode_ssec_chunk_header, encode_ssec_chunk_header, open_sse_c, open_sse_c_chunk,
+    open_sse_c_chunked_slice, seal_sse_c_chunk, ssec_part_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::S3Store,
@@ -300,6 +302,119 @@ pub(crate) async fn read_range_vec<O: ObjStore>(
   Ok(out)
 }
 
+pub(crate) struct SsecChunkSpanReq<'a> {
+  pub obj_key: &'a ObjKey,
+  pub ssec_key: &'a [u8; 32],
+  pub aad: &'a [u8],
+  pub data_off: u64,
+  pub chunk_plain_len: u32,
+  pub plain_len: u64,
+  pub p_start: u64,
+  pub p_end: u64,
+}
+
+enum SsecChunkSink<'a> {
+  Buf(&'a mut Vec<u8>),
+  Stream(&'a ChunkTx),
+}
+
+async fn emit_ssec_chunk_span<O: ObjStore>(
+  obj: &O,
+  req: &SsecChunkSpanReq<'_>,
+  mut sink: SsecChunkSink<'_>,
+) -> S3Result<bool> {
+  if req.plain_len == 0 || req.p_start > req.p_end {
+    return Ok(true);
+  }
+  let c = u64::from(req.chunk_plain_len);
+  if c == 0 {
+    return Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "invalid zero SSE-C chunk size",
+    ));
+  }
+  let stride = (SSEC_SEALED_OVERHEAD as u64).saturating_add(c);
+  let first_chunk = req.p_start / c;
+  let last_chunk = req.p_end / c;
+  for idx in first_chunk..=last_chunk {
+    let chunk_off = req
+      .data_off
+      .saturating_add(SSEC_CHUNK_HDR_LEN as u64)
+      .saturating_add(idx.saturating_mul(stride));
+    let expect_plain = req.plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
+    let need = u32::try_from(SSEC_SEALED_OVERHEAD + expect_plain)
+      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSE-C chunk size overflow"))?;
+    let sealed = read_range_checked_with(
+      obj,
+      req.obj_key,
+      chunk_off,
+      need,
+      "short read for SSE-C chunk",
+    )
+    .await?;
+    let plain_chunk = open_sse_c_chunk(req.ssec_key, req.aad, idx, &sealed)?;
+    let chunk_base = idx.saturating_mul(c);
+    let lo = req.p_start.saturating_sub(chunk_base) as usize;
+    let hi = (req.p_end + 1)
+      .saturating_sub(chunk_base)
+      .min(plain_chunk.len() as u64) as usize;
+    if lo < hi {
+      match &mut sink {
+        SsecChunkSink::Stream(tx) => {
+          let slice = plain_chunk.get(lo..hi).ok_or_else(|| {
+            S3Error::new(S3ErrCode::InternalError, "SSE-C chunk slice out of bounds")
+          })?;
+          if tx.send(LocalBuf::from_vec(slice.to_vec())).await.is_err() {
+            return Ok(false);
+          }
+        }
+        SsecChunkSink::Buf(out_buf) => {
+          if first_chunk == last_chunk && out_buf.is_empty() && lo == 0 && hi == plain_chunk.len() {
+            **out_buf = plain_chunk;
+          } else {
+            let slice = plain_chunk.get(lo..hi).ok_or_else(|| {
+              S3Error::new(S3ErrCode::InternalError, "SSE-C chunk slice out of bounds")
+            })?;
+            out_buf.extend_from_slice(slice);
+          }
+        }
+      }
+    }
+  }
+  Ok(true)
+}
+
+pub(crate) async fn read_ssec_chunk_span<O: ObjStore>(
+  obj: &O,
+  req: &SsecChunkSpanReq<'_>,
+  out_buf: &mut Vec<u8>,
+) -> S3Result<()> {
+  let _completed = emit_ssec_chunk_span(obj, req, SsecChunkSink::Buf(out_buf)).await?;
+  Ok(())
+}
+
+pub(crate) async fn stream_ssec_chunk_span<O: ObjStore>(
+  obj: &O,
+  req: &SsecChunkSpanReq<'_>,
+  out_tx: &ChunkTx,
+) -> S3Result<bool> {
+  emit_ssec_chunk_span(obj, req, SsecChunkSink::Stream(out_tx)).await
+}
+
+pub(crate) enum SsecObjLayout {
+  Chunked {
+    chunk_plain_len: u32,
+    plain_len: u64,
+  },
+  Multipart {
+    upload_id: String,
+    spans: Vec<SsecMpPartSpan>,
+  },
+  Legacy {
+    total_blob_len: u64,
+  },
+}
+
 impl<
   B: KvStore + CdcSource + Clone + 'static,
   O: ObjStore + ObjStreamStore + Clone + 'static,
@@ -374,5 +489,193 @@ impl<
     .await?;
     let spans = decode_ssec_mp_index(&idx_bytes, part_cnt, index_crc, hdr_len as u64, index_off)?;
     Ok((upload_id, spans))
+  }
+
+  pub(crate) async fn probe_ssec_layout(
+    &self,
+    obj_key: &ObjKey,
+    multipart_parts: u32,
+    expected_plain_len: u64,
+  ) -> S3Result<SsecObjLayout> {
+    let obj_meta = self.obj.head(obj_key).await?;
+    let peek_len = u32::try_from(obj_meta.size_byte.min(SSEC_CHUNK_HDR_LEN as u64))
+      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSE-C peek length overflow"))?;
+    let hdr = if peek_len > 0 {
+      read_range_checked_with(
+        &self.obj,
+        obj_key,
+        0,
+        peek_len,
+        "short read probing SSE-C container header",
+      )
+      .await?
+    } else {
+      Vec::new()
+    };
+    if hdr.starts_with(SSEC_CHUNK_MAGIC) {
+      let (chunk_plain_len, plain_len) = decode_ssec_chunk_header(&hdr)?;
+      if plain_len != expected_plain_len {
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "SSECCK01 header plain_len mismatch against ObjectCurrentRecord.size_byte",
+        ));
+      }
+      return Ok(SsecObjLayout::Chunked {
+        chunk_plain_len,
+        plain_len,
+      });
+    }
+    if multipart_parts > 0 && hdr.starts_with(SSEC_MP_MAGIC) {
+      let (upload_id, spans) = self
+        .load_ssec_mp_manifest(obj_key, obj_meta.size_byte)
+        .await?;
+      let total_plain = spans
+        .last()
+        .map_or(0, |s| s.plain_off.saturating_add(s.plain_len));
+      if total_plain != expected_plain_len {
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "SSECMP01 manifest plain length mismatch against ObjectCurrentRecord.size_byte",
+        ));
+      }
+      return Ok(SsecObjLayout::Multipart { upload_id, spans });
+    }
+    Ok(SsecObjLayout::Legacy {
+      total_blob_len: obj_meta.size_byte,
+    })
+  }
+}
+
+fn compact_stage(buf: &mut Vec<u8>, off: &mut usize) {
+  if *off > 0 {
+    if *off >= buf.len() {
+      buf.clear();
+    } else {
+      buf.drain(..*off);
+    }
+    *off = 0;
+  }
+}
+
+/// Synchronous 64 KiB SSE-C sealer and 256 KiB stream output coalescer.
+pub(crate) struct SsecChunkCoalescer {
+  ssec: Option<([u8; 32], Vec<u8>)>,
+  plain_buf: Vec<u8>,
+  plain_off: usize,
+  out_buf: Vec<u8>,
+  out_off: usize,
+  chunk_idx: u64,
+  eof: bool,
+  plain_total: u64,
+  stored_total: u64,
+  crc: Crc32cHasher,
+}
+
+impl SsecChunkCoalescer {
+  pub(crate) fn new(ssec: Option<([u8; 32], Vec<u8>)>, expected_plain_len: u64) -> Self {
+    let mut out_buf = Vec::with_capacity(DEFAULT_CHUNK_BYTE + SSEC_CHUNK_BYTE + 64);
+    let plain_buf = if ssec.is_some() {
+      let hdr = encode_ssec_chunk_header(SSEC_CHUNK_BYTE as u32, expected_plain_len);
+      out_buf.extend_from_slice(&hdr);
+      Vec::with_capacity(SSEC_CHUNK_BYTE)
+    } else {
+      Vec::new()
+    };
+    Self {
+      ssec,
+      plain_buf,
+      plain_off: 0,
+      out_buf,
+      out_off: 0,
+      chunk_idx: 0,
+      eof: false,
+      plain_total: 0,
+      stored_total: 0,
+      crc: Crc32cHasher::new(),
+    }
+  }
+
+  #[must_use]
+  pub(crate) const fn is_eof(&self) -> bool {
+    self.eof
+  }
+
+  #[must_use]
+  pub(crate) const fn plain_total(&self) -> u64 {
+    self.plain_total
+  }
+
+  fn seal_pending_blocks(&mut self, flush_tail: bool) -> S3Result<()> {
+    let Some((key, aad)) = &self.ssec else {
+      return Ok(());
+    };
+    compact_stage(&mut self.out_buf, &mut self.out_off);
+    loop {
+      let avail = self.plain_buf.len().saturating_sub(self.plain_off);
+      let ready = avail >= SSEC_CHUNK_BYTE || (flush_tail && avail > 0);
+      if !ready {
+        break;
+      }
+      let take = avail.min(SSEC_CHUNK_BYTE);
+      let idx = self.chunk_idx;
+      self.chunk_idx += 1;
+      let sealed = seal_sse_c_chunk(
+        key,
+        aad,
+        idx,
+        &self.plain_buf[self.plain_off..self.plain_off + take],
+      )?;
+      self.plain_off += take;
+      self.out_buf.extend_from_slice(&sealed);
+    }
+    if self.plain_off >= self.plain_buf.len() {
+      self.plain_buf.clear();
+      self.plain_off = 0;
+    }
+    Ok(())
+  }
+
+  pub(crate) fn push_plain(&mut self, bytes: &[u8]) -> S3Result<()> {
+    if bytes.is_empty() {
+      return Ok(());
+    }
+    self.plain_total = self.plain_total.saturating_add(bytes.len() as u64);
+    if self.ssec.is_some() {
+      compact_stage(&mut self.plain_buf, &mut self.plain_off);
+      self.plain_buf.extend_from_slice(bytes);
+      self.seal_pending_blocks(false)
+    } else {
+      compact_stage(&mut self.out_buf, &mut self.out_off);
+      self.out_buf.extend_from_slice(bytes);
+      Ok(())
+    }
+  }
+
+  pub(crate) fn finish(&mut self) -> S3Result<()> {
+    self.eof = true;
+    self.seal_pending_blocks(true)
+  }
+
+  pub(crate) fn pop_ready_chunk(&mut self) -> Option<Vec<u8>> {
+    let avail = self.out_buf.len().saturating_sub(self.out_off);
+    if avail >= DEFAULT_CHUNK_BYTE || (avail > 0 && self.eof) {
+      let take = avail.min(DEFAULT_CHUNK_BYTE);
+      let chunk = self.out_buf[self.out_off..self.out_off + take].to_vec();
+      self.out_off += take;
+      if self.out_off >= self.out_buf.len() {
+        self.out_buf.clear();
+        self.out_off = 0;
+      }
+      self.crc.update(&chunk);
+      self.stored_total = self.stored_total.saturating_add(chunk.len() as u64);
+      Some(chunk)
+    } else {
+      None
+    }
+  }
+
+  #[must_use]
+  pub(crate) fn into_stats(self) -> (u32, u64, u64) {
+    (self.crc.finalize(), self.plain_total, self.stored_total)
   }
 }

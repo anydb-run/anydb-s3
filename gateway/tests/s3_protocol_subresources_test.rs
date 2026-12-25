@@ -10,7 +10,7 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
-  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, sign_sigv4_headers,
+  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, sign_sigv4_headers, sigv4::hex_lower,
 };
 use anydb_spi_type::EngineMask;
 use anydb_tenant::TenantPlane;
@@ -23,15 +23,6 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
-
-fn hex_lower(bytes: &[u8]) -> String {
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for b in bytes {
-    use core::fmt::Write as _;
-    let _ = write!(out, "{b:02x}");
-  }
-  out
-}
 
 fn hmac_raw(key: &[u8], msg: &[u8]) -> [u8; 32] {
   let mut mac = HmacSha256::new_from_slice(key).expect("hmac");

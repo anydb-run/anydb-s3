@@ -5,6 +5,7 @@
 pub mod auth;
 mod bucket;
 mod bucket_cfg;
+mod bucket_cleanup;
 mod bucket_cors;
 pub mod checksum;
 pub mod error;

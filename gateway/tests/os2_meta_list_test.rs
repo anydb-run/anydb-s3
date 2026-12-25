@@ -17,6 +17,7 @@ use anydb_s3_gateway::{
     extra_meta_key, mp_part_key, mp_upload_bucket_range, mp_upload_index_bucket_range,
     mp_upload_index_key, mp_upload_key, version_meta_key,
   },
+  xml::xml_tag,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{ListPageReq, ObjStore};
@@ -24,14 +25,6 @@ use anydb_spi_type::{EngineId, EngineMask};
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner};
 use hio::spawn_local;
-
-fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-  let open = format!("<{tag}>");
-  let close = format!("</{tag}>");
-  let s = xml.find(&open)? + open.len();
-  let e = xml[s..].find(&close)? + s;
-  Some(xml[s..e].to_owned())
-}
 
 #[hio::test]
 async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_placement() {

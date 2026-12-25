@@ -1,6 +1,9 @@
 //! Shared S3 gateway store, `EngineAdapterSpi`, KV `b'o'` keys, and authorization helpers.
 
-use core::{cell::Cell, fmt::Write as _};
+use core::{
+  cell::{Cell, RefCell},
+  fmt::Write as _,
+};
 use std::rc::Rc;
 
 use anydb_base::crypto::sha256;
@@ -391,6 +394,7 @@ pub struct S3Store<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
   pub(crate) usage: Rc<S3UsageAccumulator<S>>,
   pub(crate) quota: Rc<S3QuotaLedger<L>>,
   pub(crate) stream_range_window_bytes: Cell<u64>,
+  pub(crate) sweep_cursors: RefCell<[Option<Vec<u8>>; 2]>,
 }
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
@@ -428,6 +432,7 @@ impl<
       usage,
       quota,
       stream_range_window_bytes: Cell::new(DEFAULT_STREAM_RANGE_WINDOW_BYTE),
+      sweep_cursors: RefCell::new([None, None]),
     })
   }
 
