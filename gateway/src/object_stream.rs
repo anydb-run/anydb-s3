@@ -1,9 +1,6 @@
 //! Bounded O(1)-memory streaming ingestion for `PutObject` and `UploadPart`.
 
-use core::{
-  cell::RefCell,
-  mem::{replace, take},
-};
+use core::{cell::RefCell, mem::take};
 
 use anydb_obj_s3::{INLINE_MAX_BYTE, ObjectCurrentRecord};
 use anydb_spi_kv::{CdcSource, KvStore};
@@ -456,121 +453,162 @@ impl<
     let digest_cell = RefCell::new(Some(digest_acc));
     let crc_cell = RefCell::new(Crc32cHasher::new());
     let plain_acc = RefCell::new(Vec::<u8>::with_capacity(SSEC_CHUNK_BYTE));
-    let state_cell = RefCell::new((false, 0u64, 0u64, false));
+    let plain_off = RefCell::new(0usize);
+    let mut out_init = Vec::with_capacity(DEFAULT_CHUNK_BYTE + SSEC_CHUNK_BYTE + 64);
+    out_init.extend_from_slice(&hdr);
+    let out_pending = RefCell::new(out_init);
+    let out_pending_off = RefCell::new(0usize);
+    let chunk_idx = RefCell::new(0u64);
+    let total_plain_cell = RefCell::new(0u64);
+    let source_eof = RefCell::new(false);
     let err_cell: RefCell<Option<S3Error>> = RefCell::new(None);
 
     let put_res = self
       .obj
       .put_stream(init, || async {
-        {
-          let mut st = state_cell.borrow_mut();
-          if !st.0 {
-            st.0 = true;
-            crc_cell.borrow_mut().update(&hdr);
-            return Ok(Some(hdr.to_vec()));
-          }
-        }
         loop {
-          let flush_full = plain_acc.borrow().len() >= SSEC_CHUNK_BYTE;
-          if flush_full {
-            let chunk = {
-              let mut p = plain_acc.borrow_mut();
-              let tail = p.split_off(SSEC_CHUNK_BYTE);
-              replace(&mut *p, tail)
-            };
-            let idx = {
-              let mut st = state_cell.borrow_mut();
-              let cur = st.1;
-              st.1 += 1;
-              cur
-            };
-            let sealed = match seal_sse_c_chunk(&sk.key, aad, idx, &chunk) {
-              Ok(s) => s,
-              Err(err) => {
-                *err_cell.borrow_mut() = Some(err);
-                return Err(ObjErr::Cancelled);
-              }
-            };
-            crc_cell.borrow_mut().update(&sealed);
-            return Ok(Some(sealed));
-          }
-
-          if state_cell.borrow().3 {
-            let rem = take(&mut *plain_acc.borrow_mut());
-            if rem.is_empty() {
-              return Ok(None);
+          let stage_drained =
+            *source_eof.borrow() && *plain_off.borrow() >= plain_acc.borrow().len();
+          {
+            let mut out = out_pending.borrow_mut();
+            let mut off = out_pending_off.borrow_mut();
+            let avail = out.len().saturating_sub(*off);
+            let flush_ready = avail >= DEFAULT_CHUNK_BYTE || (avail > 0 && stage_drained);
+            if flush_ready {
+              let slice = if *off == 0 && out.len() <= DEFAULT_CHUNK_BYTE {
+                take(&mut *out)
+              } else {
+                let end = (*off + DEFAULT_CHUNK_BYTE).min(out.len());
+                let part = out[*off..end].to_vec();
+                *off = end;
+                if end == out.len() {
+                  out.clear();
+                  *off = 0;
+                }
+                part
+              };
+              crc_cell.borrow_mut().update(&slice);
+              return Ok(Some(slice));
             }
-            let idx = {
-              let mut st = state_cell.borrow_mut();
-              let cur = st.1;
-              st.1 += 1;
-              cur
-            };
-            let sealed = match seal_sse_c_chunk(&sk.key, aad, idx, &rem) {
-              Ok(s) => s,
-              Err(err) => {
-                *err_cell.borrow_mut() = Some(err);
-                return Err(ObjErr::Cancelled);
-              }
-            };
-            crc_cell.borrow_mut().update(&sealed);
-            return Ok(Some(sealed));
           }
 
-          let slice_opt = {
-            let mut h = head_cell.borrow_mut();
-            if h.1 < h.0.len() {
-              let end = (h.1 + SSEC_CHUNK_BYTE).min(h.0.len());
-              let slice = h.0[h.1..end].to_vec();
-              h.1 = end;
-              if h.1 >= h.0.len() {
-                h.0.clear();
-                h.1 = 0;
+          while !*source_eof.borrow()
+            && plain_acc.borrow().len().saturating_sub(*plain_off.borrow()) < SSEC_CHUNK_BYTE
+          {
+            let head_slice = {
+              let mut h = head_cell.borrow_mut();
+              if h.1 < h.0.len() {
+                let end = (h.1 + SSEC_CHUNK_BYTE).min(h.0.len());
+                let slice = h.0[h.1..end].to_vec();
+                h.1 = end;
+                if h.1 >= h.0.len() {
+                  h.0.clear();
+                  h.1 = 0;
+                }
+                Some(slice)
+              } else {
+                None
               }
-              Some(slice)
+            };
+
+            let next_chunk = match head_slice {
+              Some(s) => Some(s),
+              None => {
+                let Some(mut src) = payload_cell.borrow_mut().take() else {
+                  return Err(ObjErr::Cancelled);
+                };
+                let res = src.next_plain_chunk().await;
+                *payload_cell.borrow_mut() = Some(src);
+                match res {
+                  Ok(chunk) => chunk,
+                  Err(err) => {
+                    *err_cell.borrow_mut() = Some(err);
+                    return Err(ObjErr::Cancelled);
+                  }
+                }
+              }
+            };
+
+            match next_chunk {
+              Some(chunk) => {
+                if chunk.is_empty() {
+                  continue;
+                }
+                let new_plain = *total_plain_cell.borrow() + chunk.len() as u64;
+                if new_plain > plain_len {
+                  *err_cell.borrow_mut() = Some(S3Error::new(
+                    S3ErrCode::InvalidArgument,
+                    "SSE-C payload exceeds declared Content-Length",
+                  ));
+                  return Err(ObjErr::Cancelled);
+                }
+                *total_plain_cell.borrow_mut() = new_plain;
+                if let Some(acc) = digest_cell.borrow_mut().as_mut() {
+                  acc.update(&chunk);
+                }
+                let mut acc = plain_acc.borrow_mut();
+                let mut off = plain_off.borrow_mut();
+                if *off > 0 {
+                  if *off == acc.len() {
+                    acc.clear();
+                  } else {
+                    acc.drain(..*off);
+                  }
+                  *off = 0;
+                }
+                acc.extend_from_slice(&chunk);
+              }
+              None => {
+                *source_eof.borrow_mut() = true;
+              }
+            }
+          }
+
+          let sealed_opt = {
+            let mut acc = plain_acc.borrow_mut();
+            let mut off = plain_off.borrow_mut();
+            let avail = acc.len().saturating_sub(*off);
+            let block_ready = avail >= SSEC_CHUNK_BYTE || (avail > 0 && *source_eof.borrow());
+            if block_ready {
+              let take_n = avail.min(SSEC_CHUNK_BYTE);
+              let idx = *chunk_idx.borrow();
+              *chunk_idx.borrow_mut() = idx + 1;
+              let sealed = seal_sse_c_chunk(&sk.key, aad, idx, &acc[*off..*off + take_n]);
+              *off += take_n;
+              if *off == acc.len() {
+                acc.clear();
+                *off = 0;
+              }
+              Some(sealed)
             } else {
               None
             }
           };
 
-          let next_chunk = match slice_opt {
-            Some(s) => Some(s),
-            None => {
-              let Some(mut src) = payload_cell.borrow_mut().take() else {
-                return Err(ObjErr::Cancelled);
-              };
-              let res = src.next_plain_chunk().await;
-              *payload_cell.borrow_mut() = Some(src);
-              match res {
-                Ok(chunk) => chunk,
-                Err(err) => {
-                  *err_cell.borrow_mut() = Some(err);
-                  return Err(ObjErr::Cancelled);
-                }
-              }
+          let Some(sealed_res) = sealed_opt else {
+            if *out_pending_off.borrow() < out_pending.borrow().len() {
+              continue;
+            }
+            return Ok(None);
+          };
+          let sealed = match sealed_res {
+            Ok(s) => s,
+            Err(err) => {
+              *err_cell.borrow_mut() = Some(err);
+              return Err(ObjErr::Cancelled);
             }
           };
-
-          match next_chunk {
-            Some(chunk) => {
-              let new_plain = state_cell.borrow().2 + chunk.len() as u64;
-              if new_plain > plain_len {
-                *err_cell.borrow_mut() = Some(S3Error::new(
-                  S3ErrCode::InvalidArgument,
-                  "SSE-C payload exceeds declared Content-Length",
-                ));
-                return Err(ObjErr::Cancelled);
-              }
-              state_cell.borrow_mut().2 = new_plain;
-              if let Some(acc) = digest_cell.borrow_mut().as_mut() {
-                acc.update(&chunk);
-              }
-              plain_acc.borrow_mut().extend_from_slice(&chunk);
+          let mut out = out_pending.borrow_mut();
+          let mut off = out_pending_off.borrow_mut();
+          if *off > 0 {
+            if *off == out.len() {
+              out.clear();
+            } else {
+              out.drain(..*off);
             }
-            None => {
-              state_cell.borrow_mut().3 = true;
-            }
+            *off = 0;
           }
+          out.extend_from_slice(&sealed);
         }
       })
       .await;
@@ -579,7 +617,7 @@ impl<
       return Err(err);
     }
     let meta = put_res?;
-    let total_plain = state_cell.into_inner().2;
+    let total_plain = total_plain_cell.into_inner();
     if total_plain != plain_len {
       return Err(S3Error::new(
         S3ErrCode::InvalidArgument,

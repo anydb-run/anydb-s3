@@ -41,6 +41,17 @@ struct SsecMpRangeReq<'a> {
   p_end: u64,
 }
 
+struct SsecChunkSpanReq<'a> {
+  obj_key: &'a ObjKey,
+  ssec_key: &'a [u8; 32],
+  aad: &'a [u8],
+  data_off: u64,
+  chunk_plain_len: u32,
+  plain_len: u64,
+  p_start: u64,
+  p_end: u64,
+}
+
 struct SsecMpServeSpec {
   obj_key: ObjKey,
   total_blob_len: u64,
@@ -73,7 +84,7 @@ impl<
     req: &SsecMpRangeReq<'_>,
     out_tx: Option<&ChunkTx>,
     out_buf: &mut Vec<u8>,
-  ) -> S3Result<()> {
+  ) -> S3Result<bool> {
     let span = req.span;
     if span.chunk_plain_len == 0 {
       let len = u32::try_from(span.stored_len).map_err(|_| {
@@ -100,53 +111,29 @@ impl<
         .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "SSE-C part slice out of bounds"))?;
       if let Some(tx) = out_tx {
         if tx.send(LocalBuf::from_vec(slice.to_vec())).await.is_err() {
-          return Ok(());
+          return Ok(false);
         }
       } else {
         out_buf.extend_from_slice(slice);
       }
-      return Ok(());
+      return Ok(true);
     }
-    let c = u64::from(span.chunk_plain_len);
-    let stride = (SSEC_SEALED_OVERHEAD as u64).saturating_add(c);
-    let first_chunk = req.p_start / c;
-    let last_chunk = req.p_end / c;
-    for idx in first_chunk..=last_chunk {
-      let chunk_off = span
-        .data_off
-        .saturating_add(SSEC_CHUNK_HDR_LEN as u64)
-        .saturating_add(idx.saturating_mul(stride));
-      let expect_plain = span.plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
-      let need = u32::try_from(SSEC_SEALED_OVERHEAD + expect_plain)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSE-C chunk size overflow"))?;
-      let sealed = read_range_checked_with(
-        obj,
-        req.obj_key,
-        chunk_off,
-        need,
-        "short read for SSE-C chunk",
-      )
-      .await?;
-      let plain_chunk = open_sse_c_chunk(req.ssec_key, req.part_aad, idx, &sealed)?;
-      let chunk_base = idx.saturating_mul(c);
-      let lo = req.p_start.saturating_sub(chunk_base) as usize;
-      let hi = (req.p_end + 1)
-        .saturating_sub(chunk_base)
-        .min(plain_chunk.len() as u64) as usize;
-      if lo < hi {
-        let slice = plain_chunk.get(lo..hi).ok_or_else(|| {
-          S3Error::new(S3ErrCode::InternalError, "SSE-C chunk slice out of bounds")
-        })?;
-        if let Some(tx) = out_tx {
-          if tx.send(LocalBuf::from_vec(slice.to_vec())).await.is_err() {
-            return Ok(());
-          }
-        } else {
-          out_buf.extend_from_slice(slice);
-        }
-      }
-    }
-    Ok(())
+    stream_ssec_chunk_span(
+      obj,
+      &SsecChunkSpanReq {
+        obj_key: req.obj_key,
+        ssec_key: req.ssec_key,
+        aad: req.part_aad,
+        data_off: span.data_off,
+        chunk_plain_len: span.chunk_plain_len,
+        plain_len: span.plain_len,
+        p_start: req.p_start,
+        p_end: req.p_end,
+      },
+      out_tx,
+      out_buf,
+    )
+    .await
   }
 
   async fn serve_ssec_multipart_object(&self, spec: SsecMpServeSpec) -> S3Result<Response> {
@@ -183,7 +170,7 @@ impl<
         let p_start = start.saturating_sub(span.plain_off);
         let p_end = end.saturating_sub(span.plain_off).min(span.plain_len - 1);
         let part_aad = ssec_part_aad(bucket_id, &upload_id, span.part_num);
-        Self::read_ssec_mp_part_chunk(
+        let _ = Self::read_ssec_mp_part_chunk(
           &self.obj,
           &SsecMpRangeReq {
             obj_key: &obj_key,
@@ -209,7 +196,7 @@ impl<
         let p_start = start.saturating_sub(span.plain_off);
         let p_end = end.saturating_sub(span.plain_off).min(span.plain_len - 1);
         let part_aad = ssec_part_aad(bucket_id, &upload_id, span.part_num);
-        if let Err(err) = Self::read_ssec_mp_part_chunk(
+        match Self::read_ssec_mp_part_chunk(
           &obj,
           &SsecMpRangeReq {
             obj_key: &obj_key,
@@ -224,9 +211,13 @@ impl<
         )
         .await
         {
-          log::error!("s3 SSE-C multipart stream read failed: {}", err.message());
-          tx.abort();
-          break;
+          Ok(true) => {}
+          Ok(false) => break,
+          Err(err) => {
+            log::error!("s3 SSE-C multipart stream read failed: {}", err.message());
+            tx.abort();
+            break;
+          }
         }
       }
       drop(tx);
@@ -401,64 +392,30 @@ impl<
             )?;
             Response::from_vec(status, payload)
           } else {
-            let (first_chunk, last_chunk, _off, _len) =
-              ssec_chunk_range_span(plain_len, chunk_plain_len, start, end);
             let (tx, stream_body) = StreamBody::channel(8);
             let obj = self.obj.clone();
             let ssec_key = ssec.key;
             spawn_local(async move {
-              let c = u64::from(chunk_plain_len);
-              let stride = (SSEC_SEALED_OVERHEAD as u64).saturating_add(c);
-              for idx in first_chunk..=last_chunk {
-                let chunk_off =
-                  (SSEC_CHUNK_HDR_LEN as u64).saturating_add(idx.saturating_mul(stride));
-                let expect_plain = plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
-                let Ok(need) = u32::try_from(SSEC_SEALED_OVERHEAD + expect_plain) else {
-                  log::error!("s3 SSE-C stream chunk size overflow");
-                  tx.abort();
-                  break;
-                };
-                let sealed = match obj
-                  .range_read(
-                    &obj_key,
-                    RangeSpec {
-                      off: chunk_off,
-                      len: need,
-                    },
-                  )
-                  .await
-                {
-                  Ok(buf) if buf.len() == need as usize => buf,
-                  Ok(_) => {
-                    log::error!("s3 SSE-C stream short read");
-                    tx.abort();
-                    break;
-                  }
-                  Err(err) => {
-                    log::error!("s3 SSE-C stream read failed: {err}");
-                    tx.abort();
-                    break;
-                  }
-                };
-                let plain_chunk = match open_sse_c_chunk(&ssec_key, &base_aad, idx, &sealed) {
-                  Ok(p) => p,
-                  Err(err) => {
-                    log::error!("s3 SSE-C stream decrypt failed: {}", err.message());
-                    tx.abort();
-                    break;
-                  }
-                };
-                let chunk_base = idx.saturating_mul(c);
-                let lo = start.saturating_sub(chunk_base) as usize;
-                let hi = (end + 1)
-                  .saturating_sub(chunk_base)
-                  .min(plain_chunk.len() as u64) as usize;
-                if lo < hi
-                  && let Some(slice) = plain_chunk.get(lo..hi)
-                  && tx.send(LocalBuf::from_vec(slice.to_vec())).await.is_err()
-                {
-                  break;
-                }
+              let mut unused = Vec::new();
+              if let Err(err) = stream_ssec_chunk_span(
+                &obj,
+                &SsecChunkSpanReq {
+                  obj_key: &obj_key,
+                  ssec_key: &ssec_key,
+                  aad: &base_aad,
+                  data_off: 0,
+                  chunk_plain_len,
+                  plain_len,
+                  p_start: start,
+                  p_end: end,
+                },
+                Some(&tx),
+                &mut unused,
+              )
+              .await
+              {
+                log::error!("s3 SSE-C stream read failed: {}", err.message());
+                tx.abort();
               }
               drop(tx);
             })
@@ -658,6 +615,61 @@ impl<
       Some(extra),
     ))
   }
+}
+
+/// Reads, authenticates, decrypts, and emits `[p_start..=p_end]` from a chunked SSE-C span.
+async fn stream_ssec_chunk_span<O: ObjStore>(
+  obj: &O,
+  req: &SsecChunkSpanReq<'_>,
+  out_tx: Option<&ChunkTx>,
+  out_buf: &mut Vec<u8>,
+) -> S3Result<bool> {
+  if req.chunk_plain_len == 0 {
+    return Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "invalid zero SSE-C chunk size",
+    ));
+  }
+  let c = u64::from(req.chunk_plain_len);
+  let stride = (SSEC_SEALED_OVERHEAD as u64).saturating_add(c);
+  let first_chunk = req.p_start / c;
+  let last_chunk = req.p_end / c;
+  for idx in first_chunk..=last_chunk {
+    let chunk_off = req
+      .data_off
+      .saturating_add(SSEC_CHUNK_HDR_LEN as u64)
+      .saturating_add(idx.saturating_mul(stride));
+    let expect_plain = req.plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
+    let need = u32::try_from(SSEC_SEALED_OVERHEAD + expect_plain)
+      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSE-C chunk size overflow"))?;
+    let sealed = read_range_checked_with(
+      obj,
+      req.obj_key,
+      chunk_off,
+      need,
+      "short read for SSE-C chunk",
+    )
+    .await?;
+    let plain_chunk = open_sse_c_chunk(req.ssec_key, req.aad, idx, &sealed)?;
+    let chunk_base = idx.saturating_mul(c);
+    let lo = req.p_start.saturating_sub(chunk_base) as usize;
+    let hi = (req.p_end + 1)
+      .saturating_sub(chunk_base)
+      .min(plain_chunk.len() as u64) as usize;
+    if lo < hi {
+      let slice = plain_chunk
+        .get(lo..hi)
+        .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSE-C chunk slice out of bounds"))?;
+      if let Some(tx) = out_tx {
+        if tx.send(LocalBuf::from_vec(slice.to_vec())).await.is_err() {
+          return Ok(false);
+        }
+      } else {
+        out_buf.extend_from_slice(slice);
+      }
+    }
+  }
+  Ok(true)
 }
 
 async fn stream_obj_range_windows<O: ObjStore + ObjStreamStore + Clone + 'static>(
