@@ -5,7 +5,7 @@ use anydb_obj_s3::{
   ObjectCurrentRecord,
   key::{ObjKey as S3MetaKey, bucket_object_range, decode_obj_key},
 };
-use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvStore, KvTxn};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::TenantId;
@@ -14,9 +14,9 @@ use hio::srv::{Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
-  bucket_cfg::{BucketVersioningState, CFG_QUOTA},
+  bucket_cfg::{BucketVersioningState, CFG_QUOTA, CFG_VERSIONING},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{ObjectVersionMeta, S3Store, version_meta_bucket_range},
+  meta::{ObjectVersionMeta, S3Store, bucket_cfg_key, version_meta_bucket_range},
   usage_quota::{
     QuotaReservation, QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageAccumulator,
     S3UsageBucketKey, S3UsageCounters, S3UsageSink,
@@ -43,6 +43,17 @@ pub(crate) struct WriteQuotaReq<'a> {
   pub new_size: u64,
 }
 
+/// Committed object write metadata recorded into quota ledger and usage accumulator.
+pub(crate) struct WriteUsageCommit<'a> {
+  pub tenant_id: TenantId,
+  pub res: &'a ResourceRecord,
+  pub commit_ts: KeyVersion,
+  pub delta: UsageDeltaSummary,
+  pub ingress_bytes: u64,
+  pub now_ms: u64,
+  pub had_quota_guard: bool,
+}
+
 impl<
   B: KvStore + CdcSource + Clone + 'static,
   O: ObjStore + ObjStreamStore + Clone + 'static,
@@ -50,85 +61,93 @@ impl<
   L: S3QuotaLeaseSpi + 'static,
 > S3Store<B, O, S, L>
 {
-  /// Scans live logical usage for `bucket_id`, optionally pinned to an MVCC snapshot.
+  /// Scans live logical usage for `bucket_id` under a single active MVCC read transaction snapshot.
   pub(crate) async fn scan_bucket_logical_usage_at(
     &self,
     bucket_id: u64,
-    use_snapshot: bool,
-  ) -> S3Result<(u64, u64)> {
+  ) -> S3Result<(u64, u64, KeyVersion)> {
     let kv = self.plane.store();
-    let read_ts = if use_snapshot {
-      let snap = kv.begin(None).await?;
-      let ts = snap.start_ts();
-      let _ = snap.rollback().await;
-      Some(ts)
-    } else {
-      None
-    };
-    let versioning = self.load_versioning_state(bucket_id).await?;
-    let mut bytes = 0u64;
-    let mut objs = 0u64;
-    if versioning == BucketVersioningState::Unversioned {
-      let (mut lower, upper) = bucket_object_range(bucket_id);
-      loop {
-        if lower >= upper {
-          break;
-        }
-        let batch = kv
-          .scan(&KeyRange::forward(lower, upper.clone(), 256), read_ts, None)
-          .await?;
-        if batch.is_empty() {
-          break;
-        }
-        let n = batch.len();
-        let mut last = Vec::new();
-        for pair in batch {
-          last = pair.key.clone();
-          if let Ok(S3MetaKey::ObjectCurrent { bucket_id: bid, .. }) = decode_obj_key(&pair.key)
-            && bid == bucket_id
-            && let Ok(cur) = icode::decode::<ObjectCurrentRecord>(&pair.val)
-          {
-            bytes = bytes.saturating_add(cur.size_byte);
-            objs = objs.saturating_add(1);
+    let snap = kv.begin(None).await?;
+    let snapshot_ts = KeyVersion::new(snap.start_ts());
+    let scan_res: S3Result<(u64, u64)> = async {
+      let versioning = match snap
+        .get(&bucket_cfg_key(bucket_id, CFG_VERSIONING), None)
+        .await?
+      {
+        Some(raw) => icode::decode::<BucketVersioningState>(&raw)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt BucketVersioningState"))?,
+        None => BucketVersioningState::Unversioned,
+      };
+      let mut bytes = 0u64;
+      let mut objs = 0u64;
+      if versioning == BucketVersioningState::Unversioned {
+        let (mut lower, upper) = bucket_object_range(bucket_id);
+        loop {
+          if lower >= upper {
+            break;
           }
-        }
-        if n < 256 {
-          break;
-        }
-        last.push(0);
-        lower = last;
-      }
-    } else {
-      let (mut lower, upper) = version_meta_bucket_range(bucket_id);
-      loop {
-        if lower >= upper {
-          break;
-        }
-        let batch = kv
-          .scan(&KeyRange::forward(lower, upper.clone(), 256), read_ts, None)
-          .await?;
-        if batch.is_empty() {
-          break;
-        }
-        let n = batch.len();
-        let mut last = Vec::new();
-        for pair in batch {
-          last = pair.key.clone();
-          if let Ok(vm) = icode::decode::<ObjectVersionMeta>(&pair.val)
-            && !vm.is_delete_marker
-          {
-            bytes = bytes.saturating_add(vm.size_byte);
-            objs = objs.saturating_add(1);
+          let batch = snap
+            .scan(&KeyRange::forward(lower, upper.clone(), 256), None)
+            .await?;
+          if batch.is_empty() {
+            break;
           }
+          let n = batch.len();
+          let mut last = Vec::new();
+          for pair in batch {
+            last = pair.key.clone();
+            if let Ok(S3MetaKey::ObjectCurrent { bucket_id: bid, .. }) = decode_obj_key(&pair.key)
+              && bid == bucket_id
+              && let Ok(cur) = icode::decode::<ObjectCurrentRecord>(&pair.val)
+            {
+              bytes = bytes.saturating_add(cur.size_byte);
+              objs = objs.saturating_add(1);
+            }
+          }
+          if n < 256 {
+            break;
+          }
+          last.push(0);
+          lower = last;
         }
-        if n < 256 {
-          break;
+      } else {
+        let (mut lower, upper) = version_meta_bucket_range(bucket_id);
+        loop {
+          if lower >= upper {
+            break;
+          }
+          let batch = snap
+            .scan(&KeyRange::forward(lower, upper.clone(), 256), None)
+            .await?;
+          if batch.is_empty() {
+            break;
+          }
+          let n = batch.len();
+          let mut last = Vec::new();
+          for pair in batch {
+            last = pair.key.clone();
+            if let Ok(vm) = icode::decode::<ObjectVersionMeta>(&pair.val)
+              && !vm.is_delete_marker
+            {
+              bytes = bytes.saturating_add(vm.size_byte);
+              objs = objs.saturating_add(1);
+            }
+          }
+          if n < 256 {
+            break;
+          }
+          last.push(0);
+          lower = last;
         }
-        last.push(0);
-        lower = last;
       }
+      Ok((bytes, objs))
     }
-    Ok((bytes, objs))
+    .await;
+
+    let rb = snap.rollback().await;
+    let (bytes, objs) = scan_res?;
+    rb?;
+    Ok((bytes, objs, snapshot_ts))
   }
 
   async fn ensure_quota_seeded(
@@ -154,16 +173,20 @@ impl<
       }
 
       let (guard, seed_gen) = self.quota.begin_seed(scope_key);
-      let (used_bytes, used_objs) = self
-        .scan_bucket_logical_usage_at(scope_key.bucket_id, true)
-        .await?;
+      let (used_bytes, used_objs, snapshot_ts) =
+        self.scan_bucket_logical_usage_at(scope_key.bucket_id).await?;
       let fresh_cfg = self
         .load_bucket_cfg::<S3BucketQuotaCfg>(scope_key.bucket_id, CFG_QUOTA)
         .await?
         .filter(|c| c.incarnation == scope_key.incarnation);
-      self
-        .quota
-        .complete_seed(guard, seed_gen, fresh_cfg, used_bytes, used_objs);
+      self.quota.complete_seed(
+        guard,
+        seed_gen,
+        fresh_cfg,
+        snapshot_ts,
+        used_bytes,
+        used_objs,
+      );
 
       if self.quota.is_seeded(scope_key) {
         return Ok(fresh_cfg);
@@ -238,37 +261,31 @@ impl<
   }
 
   /// Records committed write deltas into the usage accumulator (after KV commit).
-  pub(crate) fn record_write_usage(
-    &self,
-    tenant_id: TenantId,
-    res: &ResourceRecord,
-    delta: UsageDeltaSummary,
-    ingress_bytes: u64,
-    now_ms: u64,
-    had_quota_guard: bool,
-  ) {
-    if !had_quota_guard {
+  pub(crate) fn record_write_usage(&self, commit: WriteUsageCommit<'_>) {
+    if !commit.had_quota_guard {
       self.quota.apply_untracked_commit(
         QuotaScopeKey {
-          tenant_id,
-          bucket_id: res.resource_id,
-          incarnation: res.incarnation,
+          tenant_id: commit.tenant_id,
+          bucket_id: commit.res.resource_id,
+          incarnation: commit.res.incarnation,
         },
-        delta.logical_bytes,
-        delta.obj_cnt,
+        commit.commit_ts,
+        commit.delta.logical_bytes,
+        commit.delta.obj_cnt,
       );
     }
     let key = S3UsageBucketKey {
-      tenant_id,
-      bucket_id: res.resource_id,
-      incarnation: res.incarnation,
-      hour_ts: S3UsageAccumulator::<S>::hour_bucket(now_ms),
+      tenant_id: commit.tenant_id,
+      bucket_id: commit.res.resource_id,
+      incarnation: commit.res.incarnation,
+      hour_ts: S3UsageAccumulator::<S>::hour_bucket(commit.now_ms),
     };
     self.usage.record(
       key,
       S3UsageCounters {
-        raw: RawUsageDelta::new(0, 1, delta.logical_bytes).with_io_byte(0, ingress_bytes),
-        meta: MetaUsageDelta::new(delta.meta_bytes, 0, 0, delta.obj_cnt),
+        raw: RawUsageDelta::new(0, 1, commit.delta.logical_bytes)
+          .with_io_byte(0, commit.ingress_bytes),
+        meta: MetaUsageDelta::new(commit.delta.meta_bytes, 0, 0, commit.delta.obj_cnt),
       },
     );
   }
@@ -301,6 +318,7 @@ impl<
     &self,
     tenant_id: TenantId,
     res: &ResourceRecord,
+    commit_ts: KeyVersion,
     delta: UsageDeltaSummary,
     now_ms: u64,
   ) {
@@ -311,6 +329,7 @@ impl<
     };
     self.quota.apply_delete_commit(
       scope_key,
+      Some(commit_ts),
       delta.logical_bytes,
       delta.obj_cnt,
       self.quota.lease_spi().now_ms(),
@@ -408,7 +427,10 @@ impl<
     };
     let (logical_bytes, object_count) = match self.quota.committed_usage(scope_key) {
       Some(pair) => pair,
-      None => self.scan_bucket_logical_usage_at(res.resource_id, false).await?,
+      None => {
+        let (bytes, objs, _) = self.scan_bucket_logical_usage_at(res.resource_id).await?;
+        (bytes, objs)
+      }
     };
     let (pending_bytes, pending_objs) = self.usage.pending_bucket_delta(
       session.tenant_id,

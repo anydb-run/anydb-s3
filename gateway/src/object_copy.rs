@@ -3,7 +3,7 @@
 use anydb_obj_s3::{
   ObjectCurrentRecord, Placement, key::object_current_key, placement_for,
 };
-use anydb_spi_kv::{CdcSource, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{CdcSource, KeyVersion, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use crc32c_simd::crc32c;
@@ -19,7 +19,7 @@ use crate::{
   },
   object::{check_write_preconditions, validate_object_key},
   object_version::{WriteObjectOutcome, WriteObjectSpec, check_read_preconditions, extract_put_headers},
-  usage_ops::WriteQuotaReq,
+  usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::render_copy_object,
   xml_config::parse_tagging_header,
@@ -126,7 +126,7 @@ impl<
 
     let kv = self.plane.store();
     let dst_cur_key = object_current_key(dst_res.resource_id, dst_key);
-    let commit_res: S3Result<WriteObjectOutcome> = async {
+    let commit_res: S3Result<(WriteObjectOutcome, KeyVersion)> = async {
       let (new_inline, new_blob_entry, final_size, final_crc, final_placement, sse_c_alg, sse_c_key_md5) =
         if needs_reencrypt {
           let raw_stored = if src_cur.placement == Placement::Inline {
@@ -314,13 +314,13 @@ impl<
           },
         )
         .await?;
-      txn.commit(&fence_li, None).await?;
-      Ok(out)
+      let commit = txn.commit(&fence_li, None).await?;
+      Ok((out, KeyVersion::new(commit.commit_ts)))
     }
     .await;
 
     match commit_res {
-      Ok(outcome) => {
+      Ok((outcome, commit_ts)) => {
         let had_quota_guard = quota_guard.is_some();
         if let Some(guard) = quota_guard {
           guard.commit(
@@ -329,14 +329,15 @@ impl<
             self.quota.lease_spi().now_ms(),
           );
         }
-        self.record_write_usage(
-          session.tenant_id,
-          &dst_res,
-          outcome.delta,
-          0,
-          now,
+        self.record_write_usage(WriteUsageCommit {
+          tenant_id: session.tenant_id,
+          res: &dst_res,
+          commit_ts,
+          delta: outcome.delta,
+          ingress_bytes: 0,
+          now_ms: now,
           had_quota_guard,
-        );
+        });
         if !outcome.orphan_blobs.is_empty() {
           self.delete_orphan_blobs(outcome.orphan_blobs).await;
         }

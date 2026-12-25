@@ -6,7 +6,7 @@ use anydb_base::crypto::sha256;
 use anydb_obj_s3::{
   BlobRef, INLINE_MAX_BYTE, ObjectCurrentRecord, Placement, key::object_current_key, placement_for,
 };
-use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
   StreamPutInit,
@@ -29,7 +29,7 @@ use crate::{
   },
   object::validate_object_key,
   object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
-  usage_ops::WriteQuotaReq,
+  usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{parse_complete_multipart_xml, render_complete_multipart, render_create_multipart},
 };
@@ -421,7 +421,7 @@ impl<
     let mut new_obj_key: Option<ObjKey> = None;
     let cur_key = object_current_key(bucket_id, key);
 
-    let commit_res: S3Result<(WriteObjectOutcome, Vec<ObjKey>)> = async {
+    let commit_res: S3Result<(WriteObjectOutcome, Vec<ObjKey>, KeyVersion)> = async {
       let (placement, inline_data, blob_entry, crc) = if !upload.sse_c_alg.is_empty() {
         let mut sealed_parts = Vec::with_capacity(selected_parts.len());
         for p in &selected_parts {
@@ -632,13 +632,13 @@ impl<
         }
       }
 
-      txn.commit(&fence_li, None).await?;
-      Ok((outcome, part_blobs))
+      let commit = txn.commit(&fence_li, None).await?;
+      Ok((outcome, part_blobs, KeyVersion::new(commit.commit_ts)))
     }
     .await;
 
     match commit_res {
-      Ok((mut outcome, mut part_blobs)) => {
+      Ok((mut outcome, mut part_blobs, commit_ts)) => {
         let had_quota_guard = quota_guard.is_some();
         if let Some(guard) = quota_guard {
           guard.commit(
@@ -647,14 +647,15 @@ impl<
             self.quota.lease_spi().now_ms(),
           );
         }
-        self.record_write_usage(
-          session.tenant_id,
-          &res,
-          outcome.delta,
-          0,
-          now,
+        self.record_write_usage(WriteUsageCommit {
+          tenant_id: session.tenant_id,
+          res: &res,
+          commit_ts,
+          delta: outcome.delta,
+          ingress_bytes: 0,
+          now_ms: now,
           had_quota_guard,
-        );
+        });
         part_blobs.append(&mut outcome.orphan_blobs);
         self.delete_orphan_blobs(part_blobs).await;
         let xml = render_complete_multipart(bucket, key, &etag_str);

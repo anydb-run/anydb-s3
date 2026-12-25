@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use anydb_obj_s3::{
   BlobRef, ObjectCurrentRecord, Placement, key::object_current_key, placement_for,
 };
-use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr,
   ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
@@ -34,7 +34,7 @@ use crate::{
     WriteObjectOutcome, WriteObjectSpec, apply_object_headers, check_read_preconditions,
     extract_put_headers,
   },
-  usage_ops::WriteQuotaReq,
+  usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -215,7 +215,7 @@ impl<
     let cur_key = object_current_key(bucket_id, key);
     let ex_key = extra_meta_key(bucket_id, key);
 
-    let commit_res: S3Result<WriteObjectOutcome> = async {
+    let commit_res: S3Result<(WriteObjectOutcome, KeyVersion)> = async {
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
       let prev_cur = match txn.get(&cur_key, None).await? {
@@ -303,7 +303,7 @@ impl<
         )
         .await?;
 
-      txn.commit(&fence_li, None).await.map_err(|err| {
+      let commit = txn.commit(&fence_li, None).await.map_err(|err| {
         if matches!(err, KvErr::Conflict | KvErr::AlreadyExists)
           && (if_match.is_some() || if_none_match.is_some())
         {
@@ -312,12 +312,12 @@ impl<
           S3Error::from(err)
         }
       })?;
-      Ok(out)
+      Ok((out, KeyVersion::new(commit.commit_ts)))
     }
     .await;
 
     match commit_res {
-      Ok(outcome) => {
+      Ok((outcome, commit_ts)) => {
         let had_quota_guard = quota_guard.is_some();
         if let Some(guard) = quota_guard {
           guard.commit(
@@ -326,14 +326,15 @@ impl<
             self.quota.lease_spi().now_ms(),
           );
         }
-        self.record_write_usage(
-          session.tenant_id,
-          &res,
-          outcome.delta,
-          size_byte,
-          now,
+        self.record_write_usage(WriteUsageCommit {
+          tenant_id: session.tenant_id,
+          res: &res,
+          commit_ts,
+          delta: outcome.delta,
+          ingress_bytes: size_byte,
+          now_ms: now,
           had_quota_guard,
-        );
+        });
         if !outcome.orphan_blobs.is_empty() {
           self.delete_orphan_blobs(outcome.orphan_blobs).await;
         }

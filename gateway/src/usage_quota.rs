@@ -7,6 +7,7 @@ use core::{
 };
 use std::rc::Rc;
 
+use anydb_spi_kv::KeyVersion;
 use ihash::HashMap;
 
 pub use crate::usage_acc::{
@@ -28,13 +29,26 @@ struct QuotaEntry {
   leased_objs_avail: u64,
   lease_epoch: u64,
   lease_expires_at_ms: u64,
+  seed_snapshot_ts: Option<KeyVersion>,
+}
+
+impl QuotaEntry {
+  #[inline]
+  const fn active_lease_epoch(&self, now_ms: u64) -> Option<u64> {
+    if self.lease_epoch > 0
+      && (self.lease_expires_at_ms == 0 || now_ms < self.lease_expires_at_ms)
+    {
+      Some(self.lease_epoch)
+    } else {
+      None
+    }
+  }
 }
 
 #[derive(Default)]
 struct SeedInflight {
   seed_gen: u64,
-  delta_bytes: i64,
-  delta_objs: i64,
+  commits: Vec<(KeyVersion, i64, i64)>,
   waiters: Vec<Waker>,
 }
 
@@ -107,8 +121,7 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
       key,
       SeedInflight {
         seed_gen,
-        delta_bytes: 0,
-        delta_objs: 0,
+        commits: Vec::new(),
         waiters: Vec::new(),
       },
     );
@@ -128,6 +141,7 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     mut guard: SeedGuard<L>,
     seed_gen: u64,
     cfg: Option<S3BucketQuotaCfg>,
+    snapshot_ts: KeyVersion,
     scanned_bytes: u64,
     scanned_objs: u64,
   ) {
@@ -140,7 +154,14 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
         && inflight.as_ref().is_some_and(|i| i.seed_gen == seed_gen)
         && let Some(c) = cfg.filter(|q| q.incarnation == guard.key.incarnation)
       {
-        let (db, dobj) = inflight.as_ref().map_or((0, 0), |i| (i.delta_bytes, i.delta_objs));
+        let (db, dobj) = inflight.as_ref().map_or((0, 0), |i| {
+          i.commits
+            .iter()
+            .filter(|(ts, _, _)| *ts > snapshot_ts)
+            .fold((0i64, 0i64), |(acc_b, acc_o), &(_, b, o)| {
+              (acc_b.saturating_add(b), acc_o.saturating_add(o))
+            })
+        });
         let final_b = apply_signed(scanned_bytes, db);
         let final_o = apply_signed(scanned_objs, dobj);
         st.entries.insert(
@@ -155,6 +176,7 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
             leased_objs_avail: 0,
             lease_epoch: 0,
             lease_expires_at_ms: 0,
+            seed_snapshot_ts: Some(snapshot_ts),
           },
         );
       }
@@ -211,6 +233,7 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
           leased_objs_avail: 0,
           lease_epoch: 0,
           lease_expires_at_ms: 0,
+          seed_snapshot_ts: None,
         },
       );
     }
@@ -274,13 +297,20 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     }
   }
 
-  /// Applies an uncommitted-path committed delta (e.g. a pre-quota write finishing during seed scan).
-  pub fn apply_untracked_commit(&self, key: QuotaScopeKey, delta_bytes: i64, delta_objs: i64) {
+  /// Applies an uncommitted-path committed delta (e.g. a pre-quota write finishing during/after seed).
+  pub fn apply_untracked_commit(
+    &self,
+    key: QuotaScopeKey,
+    commit_ts: KeyVersion,
+    delta_bytes: i64,
+    delta_objs: i64,
+  ) {
     let mut st = self.state.borrow_mut();
     if let Some(inflight) = st.seeding.get_mut(&key) {
-      inflight.delta_bytes = inflight.delta_bytes.saturating_add(delta_bytes);
-      inflight.delta_objs = inflight.delta_objs.saturating_add(delta_objs);
-    } else if let Some(entry) = st.entries.get_mut(&key) {
+      inflight.commits.push((commit_ts, delta_bytes, delta_objs));
+    } else if let Some(entry) = st.entries.get_mut(&key)
+      && entry.seed_snapshot_ts.is_none_or(|snap| commit_ts > snap)
+    {
       entry.committed_bytes = apply_signed(entry.committed_bytes, delta_bytes);
       entry.committed_objs = apply_signed(entry.committed_objs, delta_objs);
     }
@@ -328,7 +358,8 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
               "bucket distributed quota lease exhausted",
             )
           })?;
-        let mut release_orphaned = None;
+        let mut release_credit = None;
+        let mut stale_reject = false;
         {
           let mut st = self.state.borrow_mut();
           if let Some(entry) = st.entries.get_mut(&key) {
@@ -337,8 +368,13 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
               entry.leased_objs_avail = 0;
             }
             if grant.lease_epoch > entry.lease_epoch {
-              entry.leased_bytes_avail = entry.leased_bytes_avail.saturating_add(grant.granted_bytes);
-              entry.leased_objs_avail = entry.leased_objs_avail.saturating_add(grant.granted_objs);
+              if let Some(old_epoch) = entry.active_lease_epoch(now_ms)
+                && (entry.leased_bytes_avail > 0 || entry.leased_objs_avail > 0)
+              {
+                release_credit = Some((entry.leased_bytes_avail, entry.leased_objs_avail, old_epoch));
+              }
+              entry.leased_bytes_avail = grant.granted_bytes;
+              entry.leased_objs_avail = grant.granted_objs;
               entry.lease_epoch = grant.lease_epoch;
               entry.lease_expires_at_ms = grant.expires_at_ms;
             } else if grant.lease_epoch == entry.lease_epoch {
@@ -346,14 +382,18 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
               entry.leased_objs_avail = entry.leased_objs_avail.saturating_add(grant.granted_objs);
               entry.lease_expires_at_ms = entry.lease_expires_at_ms.max(grant.expires_at_ms);
             } else {
-              release_orphaned = Some((grant.granted_bytes, grant.granted_objs, grant.lease_epoch));
+              release_credit = Some((grant.granted_bytes, grant.granted_objs, grant.lease_epoch));
+              stale_reject = true;
             }
           } else {
-            release_orphaned = Some((grant.granted_bytes, grant.granted_objs, grant.lease_epoch));
+            release_credit = Some((grant.granted_bytes, grant.granted_objs, grant.lease_epoch));
+            stale_reject = true;
           }
         }
-        if let Some((gb, go, ep)) = release_orphaned {
+        if let Some((gb, go, ep)) = release_credit {
           self.lease_spi.release_lease(key, gb, go, ep);
+        }
+        if stale_reject {
           return Err(S3Error::new(
             S3ErrCode::QuotaExceeded,
             "quota entry evicted or superseded during lease acquire",
@@ -475,11 +515,11 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
         entry.leased_objs_avail = 0;
       }
 
+      let active_epoch = entry.active_lease_epoch(now);
       let same_valid_lease = L::USE_LEASES
         && spec.lease_epoch > 0
-        && entry.lease_epoch == spec.lease_epoch
-        && (spec.lease_expires_at_ms == 0 || now < spec.lease_expires_at_ms)
-        && (entry.lease_expires_at_ms == 0 || now < entry.lease_expires_at_ms);
+        && active_epoch == Some(spec.lease_epoch)
+        && (spec.lease_expires_at_ms == 0 || now < spec.lease_expires_at_ms);
 
       match spec.actual {
         Some((delta_bytes, delta_objs, _)) => {
@@ -511,8 +551,8 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
           } else {
             0
           };
-          if L::USE_LEASES && (freed_b > 0 || freed_o > 0) && entry.lease_epoch > 0 {
-            release_pool = Some((freed_b, freed_o, entry.lease_epoch));
+          if L::USE_LEASES && (freed_b > 0 || freed_o > 0) && let Some(ep) = active_epoch {
+            release_pool = Some((freed_b, freed_o, ep));
           }
         }
         None => {
@@ -533,6 +573,7 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
   pub fn apply_delete_commit(
     &self,
     key: QuotaScopeKey,
+    commit_ts: Option<KeyVersion>,
     delta_bytes: i64,
     delta_objs: i64,
     now_ms: u64,
@@ -541,13 +582,17 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     {
       let mut st = self.state.borrow_mut();
       if let Some(inflight) = st.seeding.get_mut(&key) {
-        inflight.delta_bytes = inflight.delta_bytes.saturating_add(delta_bytes);
-        inflight.delta_objs = inflight.delta_objs.saturating_add(delta_objs);
+        if let Some(ts) = commit_ts {
+          inflight.commits.push((ts, delta_bytes, delta_objs));
+        }
         return;
       }
       let Some(entry) = st.entries.get_mut(&key) else {
         return;
       };
+      if !commit_ts.is_none_or(|ts| entry.seed_snapshot_ts.is_none_or(|snap| ts > snap)) {
+        return;
+      }
       entry.committed_bytes = apply_signed(entry.committed_bytes, delta_bytes);
       entry.committed_objs = apply_signed(entry.committed_objs, delta_objs);
       let freed_b = if delta_bytes < 0 {
@@ -561,15 +606,13 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
         0
       };
       if L::USE_LEASES
-        && entry.lease_epoch > 0
-        && (entry.lease_expires_at_ms == 0 || now_ms < entry.lease_expires_at_ms)
+        && (freed_b > 0 || freed_o > 0)
+        && let Some(epoch) = entry.active_lease_epoch(now_ms)
       {
-        release_info = Some((freed_b, freed_o, entry.lease_epoch));
+        release_info = Some((freed_b, freed_o, epoch));
       }
     }
-    if let Some((fb, fo, epoch)) = release_info
-      && (fb > 0 || fo > 0)
-    {
+    if let Some((fb, fo, epoch)) = release_info {
       self.lease_spi.release_lease(key, fb, fo, epoch);
     }
   }

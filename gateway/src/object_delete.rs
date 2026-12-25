@@ -5,7 +5,7 @@ use anydb_obj_s3::{
   key::{ObjKey as S3MetaKey, decode_obj_key, object_current_key, object_version_key},
   stage_bucket_event,
 };
-use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn, ShardFence};
+use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvStore, KvTxn, ShardFence};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use hio::srv::{Ctx, Response, StatusCode};
@@ -453,8 +453,14 @@ impl<
       }
     };
     if !fence_li.is_empty() {
-      txn.commit(&fence_li, None).await?;
-      self.record_delete_usage(session.tenant_id, &res, outcome.delta, now);
+      let commit = txn.commit(&fence_li, None).await?;
+      self.record_delete_usage(
+        session.tenant_id,
+        &res,
+        KeyVersion::new(commit.commit_ts),
+        outcome.delta,
+        now,
+      );
     } else {
       txn.rollback().await?;
     }
@@ -543,8 +549,14 @@ impl<
       }
     }
     if !fence_li.is_empty() {
-      txn.commit(&fence_li, None).await?;
-      self.record_delete_usage(session.tenant_id, &res, total_delta, now);
+      let commit = txn.commit(&fence_li, None).await?;
+      self.record_delete_usage(
+        session.tenant_id,
+        &res,
+        KeyVersion::new(commit.commit_ts),
+        total_delta,
+        now,
+      );
     } else {
       txn.rollback().await?;
     }

@@ -15,10 +15,12 @@ use anydb_net::Shutdown;
 use anydb_rel_sys::USAGE_SUBJECT_DB;
 use anydb_s3_gateway::{
   BoundS3Server, NoopQuotaLease, NoopUsageSink, QuotaLeaseGrant, QuotaScopeKey, S3BucketQuotaCfg,
-  S3GatewayCfg, S3GatewayHooks, S3QuotaLeaseSpi, S3QuotaLedger, S3Result, S3UsageAccumulator,
-  S3UsageBucketKey, S3UsageCounters, S3UsageFlushEntry, S3UsageSink, SigV4SignReq,
-  bind_s3_gateway, bind_s3_gateway_with_hooks, provision_s3_credential, sign_sigv4_headers,
+  S3ErrCode, S3GatewayCfg, S3GatewayHooks, S3QuotaLeaseSpi, S3QuotaLedger, S3Result,
+  S3UsageAccumulator, S3UsageBucketKey, S3UsageCounters, S3UsageFlushEntry, S3UsageSink,
+  SigV4SignReq, bind_s3_gateway, bind_s3_gateway_with_hooks, provision_s3_credential,
+  sign_sigv4_headers,
 };
+use anydb_spi_kv::{KeyVersion, KvStore, KvTxn};
 use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
 use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
 use anydb_tenant::TenantPlane;
@@ -776,5 +778,251 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
 
   stop_b.trigger();
   let _ = srv_b.await;
+  sleep(Duration::from_millis(10)).await;
+}
+
+#[hio::test]
+async fn epoch_upgrade_resets_stale_credit_and_blocks_double_grant() {
+  let scope = QuotaScopeKey {
+    tenant_id: TenantId::new(1).expect("tid"),
+    bucket_id: 201,
+    incarnation: 1,
+  };
+  let cfg = S3BucketQuotaCfg {
+    max_logical_bytes: 200,
+    max_object_count: 50,
+    incarnation: 1,
+  };
+  struct MockUpgradeSpi {
+    clock: Rc<Cell<u64>>,
+    next_grant: RefCell<Option<QuotaLeaseGrant>>,
+    released: RefCell<Vec<(u64, u64, u64)>>,
+  }
+  impl S3QuotaLeaseSpi for MockUpgradeSpi {
+    async fn acquire_lease(
+      &self,
+      _key: QuotaScopeKey,
+      _need_bytes: u64,
+      _need_objs: u64,
+      _now_ms: u64,
+    ) -> S3Result<Option<QuotaLeaseGrant>> {
+      Ok(self.next_grant.borrow_mut().take())
+    }
+    fn release_lease(&self, _key: QuotaScopeKey, unused_bytes: u64, unused_objs: u64, epoch: u64) {
+      self
+        .released
+        .borrow_mut()
+        .push((unused_bytes, unused_objs, epoch));
+    }
+    fn now_ms(&self) -> u64 {
+      self.clock.get()
+    }
+  }
+
+  let clock = Rc::new(Cell::new(1_000u64));
+  let spi = MockUpgradeSpi {
+    clock: Rc::clone(&clock),
+    next_grant: RefCell::new(Some(QuotaLeaseGrant {
+      granted_bytes: 50,
+      granted_objs: 10,
+      lease_epoch: 1,
+      expires_at_ms: 5_000,
+    })),
+    released: RefCell::new(Vec::new()),
+  };
+  let ledger = Rc::new(S3QuotaLedger::new(spi));
+  ledger.upsert_seeded(scope, cfg, 0, 0);
+
+  // Write 20B under epoch=1 -> 30B and 9 objs remain unexpired under epoch=1.
+  let r1 = ledger.reserve_write(scope, 20, 1, 1_000).await.expect("r1");
+  r1.commit(20, 1, 1_000);
+  assert_eq!(ledger.leased_headroom(scope), Some((30, 9, 1)));
+
+  // Before epoch=1 expires (t=2_000 < 5_000), coordinator revokes/rotates to epoch=2 with 40B.
+  clock.set(2_000);
+  *ledger.lease_spi().next_grant.borrow_mut() = Some(QuotaLeaseGrant {
+    granted_bytes: 40,
+    granted_objs: 10,
+    lease_epoch: 2,
+    expires_at_ms: 8_000,
+  });
+
+  // Requesting 70B triggers acquire_lease (need 40B). Old 30B MUST NOT merge into epoch=2!
+  let err = match ledger.reserve_write(scope, 70, 1, 2_000).await {
+    Ok(_) => panic!("70B write must fail QuotaExceeded when epoch=2 grants only 40B"),
+    Err(e) => e,
+  };
+  assert_eq!(err.code(), S3ErrCode::QuotaExceeded);
+  assert_eq!(ledger.leased_headroom(scope), Some((40, 10, 2)));
+  assert_eq!(ledger.lease_spi().released.borrow().as_slice(), &[(30, 9, 1)]);
+
+  // A 40B write fits strictly within epoch=2's 40B slice.
+  let r2 = ledger.reserve_write(scope, 40, 1, 2_000).await.expect("r2");
+  r2.commit(40, 1, 2_000);
+  assert_eq!(ledger.leased_headroom(scope), Some((0, 9, 2)));
+}
+
+#[hio::test]
+async fn shrinking_overwrite_and_delete_share_expired_lease_guard() {
+  let scope = QuotaScopeKey {
+    tenant_id: TenantId::new(1).expect("tid"),
+    bucket_id: 202,
+    incarnation: 1,
+  };
+  let cfg = S3BucketQuotaCfg {
+    max_logical_bytes: 500,
+    max_object_count: 50,
+    incarnation: 1,
+  };
+  struct MockReleaseSpi {
+    clock: Rc<Cell<u64>>,
+    grant: RefCell<Option<QuotaLeaseGrant>>,
+    released: RefCell<Vec<(u64, u64, u64)>>,
+  }
+  impl S3QuotaLeaseSpi for MockReleaseSpi {
+    async fn acquire_lease(
+      &self,
+      _key: QuotaScopeKey,
+      _need_bytes: u64,
+      _need_objs: u64,
+      _now_ms: u64,
+    ) -> S3Result<Option<QuotaLeaseGrant>> {
+      Ok(self.grant.borrow_mut().take())
+    }
+    fn release_lease(&self, _key: QuotaScopeKey, unused_bytes: u64, unused_objs: u64, epoch: u64) {
+      self
+        .released
+        .borrow_mut()
+        .push((unused_bytes, unused_objs, epoch));
+    }
+    fn now_ms(&self) -> u64 {
+      self.clock.get()
+    }
+  }
+
+  let clock = Rc::new(Cell::new(1_000u64));
+  let spi = MockReleaseSpi {
+    clock: Rc::clone(&clock),
+    grant: RefCell::new(Some(QuotaLeaseGrant {
+      granted_bytes: 100,
+      granted_objs: 10,
+      lease_epoch: 1,
+      expires_at_ms: 5_000,
+    })),
+    released: RefCell::new(Vec::new()),
+  };
+  let ledger = Rc::new(S3QuotaLedger::new(spi));
+  ledger.upsert_seeded(scope, cfg, 100, 2);
+
+  // Warm up active epoch=1 lease via a zero-delta reservation.
+  let warm = ledger.reserve_write(scope, 10, 1, 1_000).await.expect("warm");
+  warm.commit(10, 1, 1_000);
+  ledger.lease_spi().released.borrow_mut().clear();
+
+  // While lease is active (t=2_000 < 5_000), both shrink and delete release freed credit.
+  let shrink_active = ledger.reserve_write(scope, 0, 0, 2_000).await.expect("sa");
+  shrink_active.commit(-20, 0, 2_000);
+  ledger.apply_delete_commit(scope, None, -15, -1, 2_000);
+  assert_eq!(
+    ledger.lease_spi().released.borrow().as_slice(),
+    &[(20, 0, 1), (15, 1, 1)]
+  );
+  ledger.lease_spi().released.borrow_mut().clear();
+
+  // Once lease expires (t=5_000 >= 5_000), neither shrinking overwrite nor delete emits release_lease!
+  clock.set(5_000);
+  let shrink_expired = ledger.reserve_write(scope, 0, 0, 5_000).await.expect("se");
+  shrink_expired.commit(-10, 0, 5_000);
+  ledger.apply_delete_commit(scope, None, -10, -1, 5_000);
+  assert!(
+    ledger.lease_spi().released.borrow().is_empty(),
+    "expired lease must not emit release_lease on shrink or delete"
+  );
+  assert_eq!(ledger.committed_usage(scope), Some((55, 1)));
+}
+
+#[hio::test]
+async fn cold_seed_snapshot_excludes_pre_snapshot_untracked_commit_no_double_count() {
+  let kv = MemKvStore::new();
+  let obj = MemObjStore::new();
+  let plane = TenantPlane::new(kv.clone()).expect("plane");
+  plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+  let meta = plane
+    .create_tenant(TenantId::ROOT, TenantId::ROOT, "rv28snap", Some("rv28snap"))
+    .await
+    .expect("tenant");
+  let tid = TenantId::new(meta.tenant_id).expect("tid");
+
+  // Part A: Produce real HLC timestamps T1 < T_snap < T2 on MemKvStore.
+  let mut txn1 = kv.begin(None).await.expect("t1");
+  txn1.put(b"rv28/a".to_vec(), vec![1u8; 50]).expect("put a");
+  let f1 = kv.shard_fence(b"rv28/a").expect("f1");
+  let c1 = txn1.commit(&[f1], None).await.expect("commit1");
+  let t1 = KeyVersion::new(c1.commit_ts);
+
+  let snap = kv.begin(None).await.expect("snap");
+  let t_snap = KeyVersion::new(snap.start_ts());
+  snap.rollback().await.expect("rb");
+
+  let mut txn2 = kv.begin(None).await.expect("t2");
+  txn2.put(b"rv28/b".to_vec(), vec![2u8; 25]).expect("put b");
+  let f2 = kv.shard_fence(b"rv28/b").expect("f2");
+  let c2 = txn2.commit(&[f2], None).await.expect("commit2");
+  let t2 = KeyVersion::new(c2.commit_ts);
+  assert!(t1 < t_snap && t_snap < t2);
+
+  let scope = QuotaScopeKey {
+    tenant_id: tid,
+    bucket_id: 303,
+    incarnation: 1,
+  };
+  let cfg = S3BucketQuotaCfg {
+    max_logical_bytes: 90,
+    max_object_count: 10,
+    incarnation: 1,
+  };
+
+  // Case 1: T1 untracked write finishes AFTER complete_seed -> excluded; T2 -> included!
+  let ledger1 = Rc::new(S3QuotaLedger::<NoopQuotaLease>::default());
+  let (guard1, gen1) = ledger1.begin_seed(scope);
+  ledger1.complete_seed(guard1, gen1, Some(cfg), t_snap, 50, 1);
+  ledger1.apply_untracked_commit(scope, t1, 50, 1);
+  assert_eq!(ledger1.committed_usage(scope), Some((50, 1)));
+  ledger1.apply_untracked_commit(scope, t2, 25, 1);
+  assert_eq!(ledger1.committed_usage(scope), Some((75, 2)));
+  ledger1.apply_delete_commit(scope, Some(t1), -50, -1, 1_000);
+  assert_eq!(ledger1.committed_usage(scope), Some((75, 2)));
+  ledger1.apply_delete_commit(scope, Some(t2), -25, -1, 1_000);
+  assert_eq!(ledger1.committed_usage(scope), Some((50, 1)));
+
+  // Case 2: T1 untracked write arrives WHILE seeding is still in flight -> still excluded at complete_seed!
+  let ledger2 = Rc::new(S3QuotaLedger::<NoopQuotaLease>::default());
+  let (guard2, gen2) = ledger2.begin_seed(scope);
+  ledger2.apply_untracked_commit(scope, t1, 50, 1);
+  ledger2.apply_untracked_commit(scope, t2, 25, 1);
+  ledger2.complete_seed(guard2, gen2, Some(cfg), t_snap, 50, 1);
+  assert_eq!(ledger2.committed_usage(scope), Some((75, 2)));
+
+  // Part B: End-to-end HTTP cold seed consistency check (pre-quota 50B + 40B fits 90B quota).
+  let (_t2, ak, sk) = init_tenant_and_creds(&plane, "rv28e2e").await;
+  let (addr, stop, bound) = spawn_gateway(kv, obj);
+  let srv = spawn_local(async move {
+    let _ = bound.serve().await;
+  });
+  let host = addr.to_string();
+  let creds = (ak.as_str(), sk.as_slice());
+
+  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt", creds, b"").await.status, 200);
+  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt/pre.bin", creds, &[0x11u8; 50]).await.status, 200);
+  let q90 = b"<QuotaConfiguration><MaxLogicalBytes>90</MaxLogicalBytes><MaxObjectCount>10</MaxObjectCount></QuotaConfiguration>";
+  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt?quota", creds, q90).await.status, 200);
+  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt/after.bin", creds, &[0x22u8; 40]).await.status, 200);
+  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt/over.bin", creds, b"x").await.status, 507);
+  let u = send_signed(addr, &host, "GET", "/snap-bkt?usage", creds, b"").await;
+  assert_eq!(xml_tag(u.body_str(), "LogicalBytes").as_deref(), Some("90"));
+  assert_eq!(xml_tag(u.body_str(), "ObjectCount").as_deref(), Some("2"));
+
+  stop.trigger();
+  let _ = srv.await;
   sleep(Duration::from_millis(10)).await;
 }
