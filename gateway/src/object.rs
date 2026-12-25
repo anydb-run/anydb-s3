@@ -18,20 +18,20 @@ use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
-  auth::{CAP_S3_WRITE, QueryParams, now_ms},
+  auth::{CAP_S3_WRITE, QueryParams, now_ms, refresh_tenant_state},
   checksum::{
     SSEC_CHUNK_BYTE, apply_checksum_header, encode_ssec_chunk_header, parse_http_or_iso_secs,
-    seal_sse_c_chunk, seal_sse_c_chunked, ssec_chunked_total_len, ssec_object_aad,
-    verify_payload_checksums,
+    seal_sse_c_chunk, ssec_chunked_total_len, ssec_object_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BlobEntry, DEFAULT_BUCKET_NS, ObjectExtraMeta, RETENTION_COMPLIANCE, RETENTION_NONE, S3Store,
-    bucket_lifecycle_lock_key, compute_etag_128, etag_header_matches, extra_meta_key,
-    format_etag_str, scoped_obj_key,
+    bucket_lifecycle_lock_key, etag_header_matches, extra_meta_key, format_etag_str,
   },
+  object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget, StreamQuotaCtx},
   object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
-  usage_ops::{WriteQuotaReq, WriteUsageCommit},
+  sigv4_chunked::ReqPayloadStream,
+  usage_ops::WriteUsageCommit,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{format_http_date_ms, format_iso8601_ms},
 };
@@ -209,6 +209,26 @@ impl<
     key: &str,
     data: &[u8],
   ) -> S3Result<Response> {
+    self
+      .put_object_stream(
+        ctx,
+        session,
+        bucket,
+        key,
+        ReqPayloadStream::from_slice(data.to_vec()),
+      )
+      .await
+  }
+
+  /// `PUT /{bucket}/{key}` accepting a bounded streaming request payload.
+  pub(crate) async fn put_object_stream<G>(
+    &self,
+    ctx: &Ctx<G>,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    payload: ReqPayloadStream,
+  ) -> S3Result<Response> {
     validate_object_key(key)?;
     let res = self
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_WRITE))
@@ -225,77 +245,116 @@ impl<
       None
     };
 
-    let (checksum_alg, checksum_b64) = verify_payload_checksums(ctx, data)?;
     let (versioning, lock_cfg, enc_cfg) = self.load_bucket_write_cfgs(bucket_id).await?;
     let now = now_ms();
     let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
-
-    let size_byte = data.len() as u64;
-    let known_prev = existing.as_ref().map(|opt| opt.as_ref().map(|(c, _)| c));
-    let quota_guard = self
-      .reserve_object_write_quota(WriteQuotaReq {
-        session,
-        res: &res,
-        versioning,
-        key,
-        known_prev,
-        new_size: size_byte,
-      })
-      .await?;
-    let (etag_hi, etag_lo) = compute_etag_128(data);
-    let etag_str = format_etag_str(etag_hi, etag_lo, 0);
 
     let (sse_c_alg, sse_c_key_md5) = match &hdrs.sse_c {
       Some(ssec) => (String::from("AES256"), ssec.key_md5_b64.clone()),
       None => (String::new(), String::new()),
     };
+    let ssec_aad = hdrs.sse_c.as_ref().map(|_| ssec_object_aad(bucket_id, key));
+    let ssec_arg = hdrs.sse_c.as_ref().zip(ssec_aad.as_deref());
+    let known_prev = existing.as_ref().map(|opt| opt.as_ref().map(|(c, _)| c));
+    let ingested = self
+      .ingest_payload_stream(
+        ctx,
+        IngestStreamReq {
+          session,
+          bucket_id,
+          target: StreamBlobTarget::Object { key },
+          ssec: ssec_arg,
+          quota: Some(StreamQuotaCtx {
+            session,
+            res: &res,
+            versioning,
+            key,
+            known_prev,
+          }),
+        },
+        payload,
+      )
+      .await?;
 
-    let (placement, crc, inline_data, blob_entry, new_obj_key) = if let Some(ssec) = &hdrs.sse_c {
-      let aad = ssec_object_aad(bucket_id, key);
-      let est_len = ssec_chunked_total_len(size_byte, SSEC_CHUNK_BYTE);
-      let plc = placement_for(est_len, false);
-      if plc == Placement::Inline {
-        let sealed = seal_sse_c_chunked(&ssec.key, &aad, data)?;
-        let c = crc32c(&sealed);
-        (plc, c, sealed, None, None)
-      } else {
-        let blob_id = self.plane.alloc_global(b"s3_blob").await?;
-        let ok = scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?;
-        let (vcrc, stored_len) = if est_len <= MAX_SMALL_OBJ_BYTE as u64 {
-          let sealed = seal_sse_c_chunked(&ssec.key, &aad, data)?;
-          let c = self.store_large_payload(&ok, &sealed).await?;
-          (c, sealed.len() as u64)
-        } else {
-          self.store_sse_c_stream(&ok, &ssec.key, &aad, data).await?
-        };
+    let (
+      placement,
+      crc,
+      size_byte,
+      etag_hi,
+      etag_lo,
+      checksum_alg,
+      checksum_b64,
+      quota_guard,
+      inline_data,
+      blob_entry,
+      new_obj_key,
+    ) = match ingested {
+      IngestedPayload::Inline {
+        data,
+        crc32c: vcrc,
+        plain_size,
+        etag_hi,
+        etag_lo,
+        checksum_alg,
+        checksum_b64,
+        quota_guard,
+        ..
+      } => (
+        Placement::Inline,
+        vcrc,
+        plain_size,
+        etag_hi,
+        etag_lo,
+        checksum_alg,
+        checksum_b64,
+        quota_guard,
+        data,
+        None,
+        None,
+      ),
+      IngestedPayload::OutOfLine {
+        blob_id,
+        obj_key,
+        crc32c: vcrc,
+        plain_size,
+        stored_size,
+        etag_hi,
+        etag_lo,
+        checksum_alg,
+        checksum_b64,
+        quota_guard,
+      } => {
         let entry = BlobEntry {
           blob_id,
-          obj_key: ok.as_str().to_owned(),
+          obj_key: obj_key.as_str().to_owned(),
           ref_cnt: 1,
           crc32c: vcrc,
-          size_byte: stored_len,
+          size_byte: stored_size,
         };
-        (plc, vcrc, Vec::new(), Some(entry), Some(ok))
-      }
-    } else {
-      let c = crc32c(data);
-      let plc = placement_for(size_byte, false);
-      if plc == Placement::Inline {
-        (plc, c, data.to_vec(), None, None)
-      } else {
-        let blob_id = self.plane.alloc_global(b"s3_blob").await?;
-        let ok = scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?;
-        let vcrc = self.store_large_payload(&ok, data).await?;
-        let entry = BlobEntry {
-          blob_id,
-          obj_key: ok.as_str().to_owned(),
-          ref_cnt: 1,
-          crc32c: vcrc,
-          size_byte,
-        };
-        (plc, vcrc, Vec::new(), Some(entry), Some(ok))
+        (
+          placement_for(stored_size, false),
+          vcrc,
+          plain_size,
+          etag_hi,
+          etag_lo,
+          checksum_alg,
+          checksum_b64,
+          quota_guard,
+          Vec::new(),
+          Some(entry),
+          Some(obj_key),
+        )
       }
     };
+    let etag_str = format_etag_str(etag_hi, etag_lo, 0);
+
+    // Streaming >50ms payloads can outlive the 50ms CDC freshness window; refresh before event staging.
+    if let Err(err) = refresh_tenant_state(&self.plane, session.tenant_id).await {
+      if let Some(new_ok) = new_obj_key {
+        self.delete_orphan_blobs(vec![new_ok]).await;
+      }
+      return Err(err);
+    }
 
     let kv = self.plane.store();
     let cur_key = object_current_key(bucket_id, key);

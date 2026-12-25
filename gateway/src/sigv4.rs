@@ -12,11 +12,12 @@ use hio::srv::{Ctx, Method};
 use crate::{
   auth::{QueryParams, now_secs, percent_decode, resolve_s3_credential, uri_encode},
   error::{S3ErrCode, S3Error, S3Result},
-  sigv4_chunked::{StreamingKind, decode_aws_chunked},
+  sigv4_chunked::{AwsChunkedCfg, ReqPayloadStream, StreamingKind},
   xml::{unix_secs_from_utc, utc_components_from_secs},
 };
 
 const MAX_PRESIGN_EXPIRES_SEC: u64 = 604_800;
+const MAX_UNSIGNED_HEADER_FALLBACK: usize = 16 * 1024 * 1024;
 pub(crate) const EMPTY_SHA256_HEX: &str =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const STREAMING_SIGNED: &str = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
@@ -270,6 +271,20 @@ fn compute_sigv4_signature(
   hex_lower(&sig)
 }
 
+fn parse_sha256_hex(raw: &str) -> Option<[u8; 32]> {
+  let bytes = raw.as_bytes();
+  if bytes.len() != 64 {
+    return None;
+  }
+  let mut out = [0u8; 32];
+  for (dst, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+    let hi = (pair[0] as char).to_digit(16)? as u8;
+    let lo = (pair[1] as char).to_digit(16)? as u8;
+    *dst = (hi << 4) | lo;
+  }
+  Some(out)
+}
+
 /// Authenticates an incoming `hio::srv::Ctx` via AWS SigV4 headers or presigned query params.
 pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
   ctx: &Ctx<G>,
@@ -278,22 +293,22 @@ pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
   max_skew_secs: Option<u64>,
   trace_id: u64,
 ) -> S3Result<AuthSession> {
-  let (session, _) = authenticate_sigv4_body(ctx, query, plane, max_skew_secs, trace_id).await?;
+  let (session, _) = authenticate_sigv4_stream(ctx, query, plane, max_skew_secs, trace_id).await?;
   Ok(session)
 }
 
-/// Authenticates `ctx` and decodes `aws-chunked` streaming payloads when present.
+/// Authenticates `ctx` and yields a streaming [`ReqPayloadStream`] without full-body buffering.
 ///
 /// Replay protection for non-idempotent requests relies on the bounded
 /// `max_skew_secs` timestamp window combined with S3 conditional headers
 /// (`If-Match` / `If-None-Match`), keeping per-core auth state stateless.
-pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
+pub(crate) async fn authenticate_sigv4_stream<G, S: KvStore + CdcSource + Clone>(
   ctx: &Ctx<G>,
   query: &QueryParams,
   plane: &TenantPlane<S>,
   max_skew_secs: Option<u64>,
   trace_id: u64,
-) -> S3Result<(AuthSession, Option<Vec<u8>>)> {
+) -> S3Result<(AuthSession, ReqPayloadStream)> {
   let parts = if let Some(algo) = query.get("X-Amz-Algorithm") {
     if algo != "AWS4-HMAC-SHA256" {
       return Err(S3Error::new(
@@ -407,6 +422,8 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
   }
 
   let mut streaming: Option<StreamingKind> = None;
+  let mut stream_sha256: Option<[u8; 32]> = None;
+  let mut prebuffered_body: Option<Vec<u8>> = None;
   let payload_hash = if parts.presigned {
     String::from("UNSIGNED-PAYLOAD")
   } else if let Some(hdr_hash) = ctx.header("x-amz-content-sha256") {
@@ -421,6 +438,36 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
     } else if hdr_hash == STREAMING_UNSIGNED_TRAILER {
       streaming = Some(StreamingKind::UnsignedTrailer);
       String::from(STREAMING_UNSIGNED_TRAILER)
+    } else if ctx.has_stream_body() {
+      if ctx.body_len_hint().is_some_and(|n| n <= 64 * 1024) {
+        let buf = ctx.read_body(64 * 1024).await.map_err(|err| {
+          S3Error::new(
+            S3ErrCode::InvalidRequest,
+            format!("failed reading request payload: {err}"),
+          )
+        })?;
+        let computed = sha256_hex(buf.as_slice());
+        if !ct_eq(
+          hdr_hash.to_ascii_lowercase().as_bytes(),
+          computed.as_bytes(),
+        ) {
+          return Err(S3Error::new(
+            S3ErrCode::ContentSha256Mismatch,
+            "x-amz-content-sha256 does not match body digest",
+          ));
+        }
+        prebuffered_body = Some(buf.as_slice().to_vec());
+        computed
+      } else {
+        let parsed = parse_sha256_hex(hdr_hash).ok_or_else(|| {
+          S3Error::new(
+            S3ErrCode::ContentSha256Mismatch,
+            "x-amz-content-sha256 does not match body digest",
+          )
+        })?;
+        stream_sha256 = Some(parsed);
+        hdr_hash.to_ascii_lowercase()
+      }
     } else {
       let computed = sha256_hex(ctx.body());
       if !ct_eq(
@@ -434,6 +481,19 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
       }
       computed
     }
+  } else if ctx.has_stream_body() {
+    let buf = ctx
+      .read_body(MAX_UNSIGNED_HEADER_FALLBACK)
+      .await
+      .map_err(|err| {
+        S3Error::new(
+          S3ErrCode::InvalidRequest,
+          format!("failed reading unsigned request payload: {err}"),
+        )
+      })?;
+    let hash = sha256_hex(buf.as_slice());
+    prebuffered_body = Some(buf.as_slice().to_vec());
+    hash
   } else {
     sha256_hex(ctx.body())
   };
@@ -467,20 +527,22 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
     ));
   }
 
-  let decoded_body = if let Some(kind) = streaming {
-    let k_signing = derive_signing_key(&secret, parts.date, parts.region);
-    let scope = format!("{}/{}/s3/aws4_request", parts.date, parts.region);
-    Some(decode_aws_chunked(
-      ctx.body(),
-      kind,
-      ctx.header("x-amz-trailer"),
-      &k_signing,
-      parts.amz_date,
-      &scope,
-      &expected_sig,
-    )?)
+  let payload_stream = if let Some(buf) = prebuffered_body {
+    ReqPayloadStream::with_prebuffered(buf)
   } else {
-    None
+    let chunked_cfg = streaming.map(|kind| {
+      let k_signing = derive_signing_key(&secret, parts.date, parts.region);
+      let scope = format!("{}/{}/s3/aws4_request", parts.date, parts.region);
+      AwsChunkedCfg {
+        kind,
+        trailer_hdr: ctx.header("x-amz-trailer").map(str::to_owned),
+        k_signing,
+        amz_date: parts.amz_date.to_owned(),
+        scope,
+        seed_sig: expected_sig,
+      }
+    });
+    ReqPayloadStream::from_ctx(ctx, stream_sha256, chunked_cfg)?
   };
 
   let Some(principal_id) = PrincipalId::new(principal.principal_id) else {
@@ -505,7 +567,7 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
       trigger_ctx: TriggerCtx::new(trace_id),
       is_system: false,
     },
-    decoded_body,
+    payload_stream,
   ))
 }
 

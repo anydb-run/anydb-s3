@@ -1,5 +1,8 @@
 //! S3 `GetObject` and `HeadObject` execution, byte ranges, and streaming SSE-C decryption.
 
+use core::cell::RefCell;
+use std::rc::Rc;
+
 use anydb_obj_s3::Placement;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{
@@ -31,9 +34,6 @@ use crate::{
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
-
-/// Shared zero-filled static slice for `HEAD` responses up to `MAX_SMALL_OBJ_BYTE` with zero heap allocation.
-static HEAD_ZERO_PAGE: [u8; MAX_SMALL_OBJ_BYTE] = [0u8; MAX_SMALL_OBJ_BYTE];
 
 struct SsecMpRangeReq<'a> {
   obj_key: &'a ObjKey,
@@ -307,6 +307,7 @@ impl<
         .await
         {
           log::error!("s3 SSE-C multipart stream read failed: {}", err.message());
+          tx.abort();
           break;
         }
       }
@@ -411,14 +412,7 @@ impl<
     };
 
     if is_head {
-      let mut resp = Response::new(status);
-      if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
-        resp = resp.body(LocalBuf::from_static(&HEAD_ZERO_PAGE[..slice_len as usize]));
-      } else {
-        let (tx, stream) = StreamBody::channel(1);
-        drop(tx);
-        resp = resp.stream_body(stream);
-      }
+      let mut resp = Response::new(status).without_body_content_length(slice_len);
       if let Some((start, end)) = range_bounds {
         resp = resp.header(
           "content-range",
@@ -503,6 +497,7 @@ impl<
                 let expect_plain = plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
                 let Ok(need) = u32::try_from(SSEC_SEALED_OVERHEAD + expect_plain) else {
                   log::error!("s3 SSE-C stream chunk size overflow");
+                  tx.abort();
                   break;
                 };
                 let sealed = match obj
@@ -518,10 +513,12 @@ impl<
                   Ok(buf) if buf.len() == need as usize => buf,
                   Ok(_) => {
                     log::error!("s3 SSE-C stream short read");
+                    tx.abort();
                     break;
                   }
                   Err(err) => {
                     log::error!("s3 SSE-C stream read failed: {err}");
+                    tx.abort();
                     break;
                   }
                 };
@@ -529,6 +526,7 @@ impl<
                   Ok(p) => p,
                   Err(err) => {
                     log::error!("s3 SSE-C stream decrypt failed: {}", err.message());
+                    tx.abort();
                     break;
                   }
                 };
@@ -693,7 +691,8 @@ impl<
     let (tx, stream_body) = StreamBody::channel(8);
     let obj = self.obj.clone();
     spawn_local(async move {
-      let mut hasher = Crc32cHasher::new();
+      let hasher = Rc::new(RefCell::new(Crc32cHasher::new()));
+      let hasher_cb = Rc::clone(&hasher);
       let tx_chunk = tx.clone();
       let req = StreamGetReq {
         key: obj_key,
@@ -705,7 +704,7 @@ impl<
         .get_stream(req, move |chunk| {
           let tx_inner = tx_chunk.clone();
           if expected_crc.is_some() {
-            hasher.update(&chunk);
+            hasher_cb.borrow_mut().update(&chunk);
           }
           async move {
             tx_inner
@@ -716,11 +715,15 @@ impl<
         })
         .await;
       if let Err(err) = res {
-        log::error!("s3 get_stream failed: {err}");
+        if !matches!(err, ObjErr::Cancelled) {
+          log::error!("s3 get_stream failed: {err}");
+          tx.abort();
+        }
       } else if let Some(expected) = expected_crc
-        && hasher.finalize() != expected
+        && hasher.borrow().clone().finalize() != expected
       {
         log::error!("s3 streamed object CRC32C mismatch");
+        tx.abort();
       }
       drop(tx);
     })

@@ -12,16 +12,18 @@ use crate::{
   auth::{CAP_S3_WRITE, now_ms},
   checksum::{
     S3ChecksumAlg, SSEC_CHUNK_BYTE, SseCustomerKey, apply_checksum_header, parse_sse_c_headers,
-    seal_sse_c_chunked, ssec_chunked_total_len, ssec_part_aad, verify_payload_checksums,
+    seal_sse_c_chunked, ssec_chunked_total_len, ssec_part_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, S3Store,
-    bucket_lifecycle_lock_key, cleanup_upload_key, compute_etag_128, format_etag_str, mp_part_key,
+    bucket_lifecycle_lock_key, cleanup_upload_key, format_etag_str, mp_part_key,
     mp_upload_index_key, mp_upload_key, push_unique_fence, scoped_obj_key,
   },
   object::validate_object_key,
+  object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget},
   object_version::extract_put_headers,
+  sigv4_chunked::ReqPayloadStream,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::render_create_multipart,
 };
@@ -367,6 +369,24 @@ impl<
     target: PartTarget<'_>,
     data: &[u8],
   ) -> S3Result<Response> {
+    self
+      .upload_part_stream(
+        ctx,
+        session,
+        target,
+        ReqPayloadStream::from_slice(data.to_vec()),
+      )
+      .await
+  }
+
+  /// `PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` accepting a bounded streaming payload.
+  pub(crate) async fn upload_part_stream<G>(
+    &self,
+    ctx: &Ctx<G>,
+    session: &AuthSession,
+    target: PartTarget<'_>,
+    payload: ReqPayloadStream,
+  ) -> S3Result<Response> {
     let PartTarget {
       bucket,
       key,
@@ -386,7 +406,6 @@ impl<
     let bucket_id = res.resource_id;
     let up = self.load_upload(bucket_id, upload_id, key).await?;
 
-    let (csum_alg, csum_b64) = verify_payload_checksums(ctx, data)?;
     let req_ssec = parse_sse_c_headers(ctx, false)?;
     let ssec_key = if !up.sse_c_alg.is_empty() {
       let ssec = req_ssec.as_ref().ok_or_else(|| {
@@ -412,19 +431,83 @@ impl<
       None
     };
 
-    let size_byte = data.len() as u64;
-    let (etag_hi, etag_lo) = compute_etag_128(data);
-    let etag_str = format_etag_str(etag_hi, etag_lo, 0);
-    let (inline_data, obj_key_str, new_ok, crc, stored_byte) = self
-      .store_part_payload(
-        session.tenant_id,
-        bucket_id,
-        upload_id,
-        part_number,
-        ssec_key,
-        data,
+    let part_aad = ssec_key.map(|_| ssec_part_aad(bucket_id, upload_id, part_number));
+    let ssec_arg = ssec_key.zip(part_aad.as_deref());
+    let ingested = self
+      .ingest_payload_stream(
+        ctx,
+        IngestStreamReq {
+          session,
+          bucket_id,
+          target: StreamBlobTarget::Part {
+            upload_id,
+            part_number,
+          },
+          ssec: ssec_arg,
+          quota: None,
+        },
+        payload,
       )
       .await?;
+
+    let (
+      inline_data,
+      obj_key_str,
+      new_ok,
+      crc,
+      size_byte,
+      stored_byte,
+      etag_hi,
+      etag_lo,
+      csum_alg,
+      csum_b64,
+    ) = match ingested {
+      IngestedPayload::Inline {
+        data,
+        crc32c,
+        plain_size,
+        stored_size,
+        etag_hi,
+        etag_lo,
+        checksum_alg,
+        checksum_b64,
+        ..
+      } => (
+        data,
+        String::new(),
+        None,
+        crc32c,
+        plain_size,
+        stored_size,
+        etag_hi,
+        etag_lo,
+        checksum_alg,
+        checksum_b64,
+      ),
+      IngestedPayload::OutOfLine {
+        obj_key,
+        crc32c,
+        plain_size,
+        stored_size,
+        etag_hi,
+        etag_lo,
+        checksum_alg,
+        checksum_b64,
+        ..
+      } => (
+        Vec::new(),
+        obj_key.as_str().to_owned(),
+        Some(obj_key),
+        crc32c,
+        plain_size,
+        stored_size,
+        etag_hi,
+        etag_lo,
+        checksum_alg,
+        checksum_b64,
+      ),
+    };
+    let etag_str = format_etag_str(etag_hi, etag_lo, 0);
 
     let now = now_ms();
     let part_rec = MultipartPartRecord {

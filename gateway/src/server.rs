@@ -18,11 +18,18 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::S3Store,
   multipart::PartTarget,
-  sigv4::authenticate_sigv4_body,
+  sigv4::authenticate_sigv4_stream,
   usage_quota::{
     NoopQuotaLease, NoopUsageSink, S3QuotaLeaseSpi, S3QuotaLedger, S3UsageAccumulator, S3UsageSink,
   },
 };
+
+const DEFAULT_MAX_S3_BODY_LEN: usize = if usize::BITS >= 64 {
+  5 * 1024 * 1024 * 1024
+} else {
+  usize::MAX
+};
+const MAX_CTRL_BODY_LEN: usize = 16 * 1024 * 1024;
 
 const BUCKET_SUBRESOURCES: &[&str] = &[
   "notification",
@@ -130,7 +137,7 @@ impl Default for S3GatewayCfg {
     Self {
       base_domain: None,
       max_head_len: 16 * 1024,
-      max_body_len: 64 * 1024 * 1024,
+      max_body_len: DEFAULT_MAX_S3_BODY_LEN,
       head_timeout: Duration::from_secs(10),
       body_timeout: Duration::from_secs(60),
       read_timeout: Some(Duration::from_secs(30)),
@@ -220,7 +227,7 @@ impl<
     }
 
     let query = QueryParams::parse(ctx.query())?;
-    let (session, decoded_body) = authenticate_sigv4_body(
+    let (session, payload_stream) = authenticate_sigv4_stream(
       ctx,
       &query,
       self.store.plane(),
@@ -228,7 +235,6 @@ impl<
       trace_id,
     )
     .await?;
-    let body_slice = decoded_body.as_deref().unwrap_or_else(|| ctx.body());
     let target = parse_s3_target(
       ctx.header("host"),
       ctx.head().path(),
@@ -238,6 +244,28 @@ impl<
     if target.bucket.is_some() {
       validate_query_params(ctx.method(), target.key.is_some(), &query)?;
     }
+
+    let is_streaming_upload = matches!(
+      (
+        ctx.method(),
+        target.bucket.as_deref(),
+        target.key.as_deref(),
+      ),
+      (Method::Put, Some(_), Some(_))
+        if !query.has("tagging")
+          && !query.has("retention")
+          && !query.has("legal-hold")
+          && ctx.header("x-amz-copy-source").is_none()
+    );
+    let (mut payload_opt, ctrl_body) = if is_streaming_upload {
+      (Some(payload_stream), Vec::new())
+    } else {
+      (
+        None,
+        payload_stream.collect_bounded(MAX_CTRL_BODY_LEN).await?,
+      )
+    };
+    let body_slice = ctrl_body.as_slice();
 
     let resp = match (
       ctx.method(),
@@ -457,9 +485,12 @@ impl<
             .upload_part_copy(ctx, &session, target_part, copy_src)
             .await
         } else {
+          let stream = payload_opt.take().ok_or_else(|| {
+            S3Error::new(S3ErrCode::InternalError, "missing streaming upload body")
+          })?;
           self
             .store
-            .upload_part(ctx, &session, target_part, body_slice)
+            .upload_part_stream(ctx, &session, target_part, stream)
             .await
         }
       }
@@ -479,7 +510,13 @@ impl<
         self.store.copy_object(ctx, &session, b, k, copy_src).await
       }
       (Method::Put, Some(b), Some(k)) => {
-        self.store.put_object(ctx, &session, b, k, body_slice).await
+        let stream = payload_opt
+          .take()
+          .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing streaming upload body"))?;
+        self
+          .store
+          .put_object_stream(ctx, &session, b, k, stream)
+          .await
       }
       (Method::Get, Some(b), Some(k)) => {
         self
@@ -622,6 +659,7 @@ pub fn bind_s3_gateway_with_hooks<
   let srv_cfg = SrvCfg::new()
     .with_max_head_len(cfg.max_head_len)
     .with_max_body_len(cfg.max_body_len)
+    .with_stream_body(true)
     .with_head_timeout(cfg.head_timeout)
     .with_body_timeout(cfg.body_timeout)
     .with_read_timeout(cfg.read_timeout)
