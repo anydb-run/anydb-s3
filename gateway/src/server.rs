@@ -626,10 +626,12 @@ impl<
 
   /// Serves incoming S3 HTTP/1.1 connections until `stop` or the server shutdown latch triggers.
   pub async fn serve(self) -> IoResult<()> {
-    let flag_bridge = self.flag;
+    let flag_bridge = self.flag.clone();
+    let flag_sweep = self.flag;
     let sweep_stop = Shutdown::new();
     let task_stop = sweep_stop.clone();
     let bridge_stop = sweep_stop.clone();
+    let stop_sweep = self.stop.clone();
     let stop = self.stop;
     let bridge_task = spawn_local(async move {
       if matches!(
@@ -644,14 +646,20 @@ impl<
       let sweep_store = Rc::clone(&self.gateway.store);
       let step = interval.max(Duration::from_millis(1));
       spawn_local(async move {
+        let should_stop = || task_stop.hit() || stop_sweep.hit() || flag_sweep.hit();
         loop {
-          if matches!(
-            hio::select(task_stop.wait(), sleep(step)).await,
-            hio::Either::Left(())
-          ) {
+          if should_stop()
+            || matches!(
+              hio::select(task_stop.wait(), sleep(step)).await,
+              hio::Either::Left(())
+            )
+          {
             break;
           }
-          if let Err(err) = sweep_store.sweep_pending_cleanups(None).await {
+          if let Err(err) = sweep_store
+            .sweep_pending_cleanups_with_stop(None, &should_stop)
+            .await
+          {
             log::warn!("s3 background cleanup sweep failed: {err}");
           }
         }

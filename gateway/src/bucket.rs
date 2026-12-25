@@ -1,11 +1,16 @@
 //! Tenant-scoped S3 bucket lifecycle (`ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket`)
 //! and bucket notification configuration (`?notification`).
 
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+};
+
 use anydb_obj_s3::{
   BucketNotificationRule, EVENT_OBJECT_CREATED_COMPLETE_MULTIPART, EVENT_OBJECT_CREATED_PUT,
   EVENT_OBJECT_REMOVED_DELETE, key::bucket_object_range,
 };
-use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{CdcSource, KeyRange, KvPair, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi};
 use anydb_spi_type::{EngineId, EngineMask, ResourceId};
@@ -31,6 +36,7 @@ use crate::{
 };
 
 const DELETE_BATCH_LIMIT: usize = 256;
+const SWEEP_MAX_PAGES_PER_ROUND: usize = 32;
 
 impl<
   B: KvStore + CdcSource + Clone + 'static,
@@ -285,7 +291,10 @@ impl<
       }
     };
 
-    if let Err(err) = self.cleanup_retired_bucket(res.resource_id).await {
+    if let Err(err) = self
+      .cleanup_retired_bucket_with_stop(res.resource_id, &|| false)
+      .await
+    {
       log::warn!(
         "post-retire cleanup deferred for bucket {}: {}",
         res.resource_id,
@@ -311,9 +320,63 @@ impl<
     Ok(())
   }
 
-  async fn cleanup_retired_bucket(&self, bucket_id: u64) -> S3Result<()> {
+  async fn paginate_cleanup_pages<F, Fut, SFn>(
+    &self,
+    (mut start, end): (Vec<u8>, Vec<u8>),
+    should_stop: &SFn,
+    max_pages: Option<usize>,
+    mut on_pair: F,
+  ) -> S3Result<()>
+  where
+    F: FnMut(KvPair) -> Fut,
+    Fut: Future<Output = S3Result<()>>,
+    SFn: Fn() -> bool,
+  {
+    let kv = self.plane.store();
+    let mut page_cnt = 0usize;
+    while start < end {
+      if should_stop() || max_pages.is_some_and(|lim| page_cnt >= lim) {
+        break;
+      }
+      let pairs = kv
+        .scan(
+          &KeyRange::forward(start, end.clone(), DELETE_BATCH_LIMIT),
+          None,
+          None,
+        )
+        .await?;
+      page_cnt += 1;
+      if pairs.is_empty() {
+        break;
+      }
+      let batch_len = pairs.len();
+      let mut last_key = Vec::new();
+      for pair in pairs {
+        if should_stop() {
+          return Ok(());
+        }
+        last_key = pair.key.clone();
+        on_pair(pair).await?;
+      }
+      if batch_len < DELETE_BATCH_LIMIT {
+        break;
+      }
+      last_key.push(0);
+      start = last_key;
+    }
+    Ok(())
+  }
+
+  async fn cleanup_retired_bucket_with_stop<SFn: Fn() -> bool>(
+    &self,
+    bucket_id: u64,
+    should_stop: &SFn,
+  ) -> S3Result<bool> {
     let kv = self.plane.store();
     loop {
+      if should_stop() {
+        return Ok(false);
+      }
       let (up_start, up_end) = mp_upload_bucket_range(bucket_id);
       let uploads = kv
         .scan(
@@ -326,6 +389,9 @@ impl<
         break;
       }
       for pair in uploads {
+        if should_stop() {
+          return Ok(false);
+        }
         let up: MultipartUploadRecord = icode::decode(&pair.val)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
         self
@@ -341,160 +407,200 @@ impl<
         txn.commit(&fence_li, None).await?;
       }
     }
+    if !self
+      .delete_range_in_batches_with_stop(mp_upload_index_bucket_range(bucket_id), should_stop)
+      .await?
+      || !self
+        .delete_range_in_batches_with_stop(bucket_cfg_range(bucket_id), should_stop)
+        .await?
+    {
+      return Ok(false);
+    }
     self
-      .delete_range_in_batches(mp_upload_index_bucket_range(bucket_id))
+      .paginate_cleanup_pages(
+        cleanup_upload_bucket_range(bucket_id),
+        should_stop,
+        None,
+        |pair| async move {
+          match decode_cleanup_upload_key(&pair.key) {
+            Some((_, uid)) => {
+              self.drain_multipart_parts_in_batches(bucket_id, &uid).await?;
+              self.delete_cleanup_marker(&pair.key).await
+            }
+            None => {
+              log::warn!(
+                "s3 discarding corrupt upload cleanup marker during bucket retire: bucket={} key_len={}",
+                bucket_id,
+                pair.key.len()
+              );
+              self.delete_cleanup_marker(&pair.key).await
+            }
+          }
+        },
+      )
       .await?;
-    self
-      .delete_range_in_batches(bucket_cfg_range(bucket_id))
-      .await?;
-    let (mut cu_s, cu_e) = cleanup_upload_bucket_range(bucket_id);
-    loop {
-      if cu_s >= cu_e {
-        break;
-      }
-      let pending_ups = kv
-        .scan(
-          &KeyRange::forward(cu_s, cu_e.clone(), DELETE_BATCH_LIMIT),
-          None,
-          None,
-        )
-        .await?;
-      if pending_ups.is_empty() {
-        break;
-      }
-      let batch_len = pending_ups.len();
-      let mut last_key = Vec::new();
-      for pair in pending_ups {
-        last_key = pair.key.clone();
-        if let Some((_, uid)) = decode_cleanup_upload_key(&pair.key) {
-          self
-            .drain_multipart_parts_in_batches(bucket_id, &uid)
-            .await?;
-          self.delete_cleanup_marker(&pair.key).await?;
-        }
-      }
-      if batch_len < DELETE_BATCH_LIMIT {
-        break;
-      }
-      last_key.push(0);
-      cu_s = last_key;
+    if should_stop() {
+      return Ok(false);
     }
     self
       .delete_cleanup_marker(&cleanup_bucket_key(bucket_id))
       .await?;
-    Ok(())
+    Ok(true)
   }
 
   /// Re-runs idempotent post-commit part and retired-bucket cleanups recorded in KV markers.
-  ///
-  /// Paginates through all pending markers and isolates per-item failures so one corrupt or
-  /// transiently failing entry does not starve subsequent uploads or retired buckets.
   pub async fn sweep_pending_cleanups(&self, bucket_id: Option<u64>) -> S3Result<usize> {
-    let kv = self.plane.store();
-    let mut swept = 0usize;
-    let mut first_err: Option<S3Error> = None;
+    self
+      .sweep_pending_cleanups_with_stop(bucket_id, &|| false)
+      .await
+  }
 
-    let (mut us, ue) = match bucket_id {
+  /// Runs bounded, cooperatively cancellable post-commit part and retired-bucket cleanups.
+  pub(crate) async fn sweep_pending_cleanups_with_stop<SFn: Fn() -> bool>(
+    &self,
+    bucket_id: Option<u64>,
+    should_stop: &SFn,
+  ) -> S3Result<usize> {
+    let kv = self.plane.store();
+    let swept = Cell::new(0usize);
+    let first_err: RefCell<Option<S3Error>> = RefCell::new(None);
+    let budget = Some(SWEEP_MAX_PAGES_PER_ROUND);
+
+    let upload_range = match bucket_id {
       Some(bid) => cleanup_upload_bucket_range(bid),
       None => cleanup_upload_all_range(),
     };
-    loop {
-      if us >= ue {
-        break;
-      }
-      let pending_uploads = kv
-        .scan(
-          &KeyRange::forward(us, ue.clone(), DELETE_BATCH_LIMIT),
-          None,
-          None,
-        )
-        .await?;
-      if pending_uploads.is_empty() {
-        break;
-      }
-      let batch_len = pending_uploads.len();
-      let mut last_key = Vec::new();
-      for pair in pending_uploads {
-        last_key = pair.key.clone();
-        if let Some((bid, uid)) = decode_cleanup_upload_key(&pair.key) {
-          let item_res: S3Result<()> = async {
-            self.drain_multipart_parts_in_batches(bid, &uid).await?;
-            self.delete_cleanup_marker(&pair.key).await
-          }
-          .await;
-          match item_res {
-            Ok(()) => swept += 1,
-            Err(err) => {
+    self
+      .paginate_cleanup_pages(upload_range, should_stop, budget, |pair| {
+        let swept = &swept;
+        let first_err = &first_err;
+        async move {
+          match decode_cleanup_upload_key(&pair.key) {
+            Some((bid, uid)) => {
+              let item_res: S3Result<()> = async {
+                self.drain_multipart_parts_in_batches(bid, &uid).await?;
+                self.delete_cleanup_marker(&pair.key).await
+              }
+              .await;
+              match item_res {
+                Ok(()) => swept.set(swept.get() + 1),
+                Err(err) => {
+                  log::warn!(
+                    "s3 sweep upload cleanup failed for bucket={} upload={}: {}",
+                    bid,
+                    uid,
+                    err.message()
+                  );
+                  if first_err.borrow().is_none() {
+                    *first_err.borrow_mut() = Some(err);
+                  }
+                }
+              }
+            }
+            None => {
               log::warn!(
-                "s3 sweep upload cleanup failed for bucket={} upload={}: {}",
-                bid,
-                uid,
-                err.message()
+                "s3 discarding corrupt upload cleanup marker: key_len={}",
+                pair.key.len()
               );
-              if first_err.is_none() {
-                first_err = Some(err);
+              if let Err(err) = self.delete_cleanup_marker(&pair.key).await {
+                log::warn!(
+                  "s3 failed to discard corrupt upload cleanup marker: {}",
+                  err.message()
+                );
+                if first_err.borrow().is_none() {
+                  *first_err.borrow_mut() = Some(err);
+                }
+              }
+            }
+          }
+          Ok(())
+        }
+      })
+      .await?;
+
+    if !should_stop() {
+      match bucket_id {
+        Some(bid) => {
+          if kv
+            .get(&cleanup_bucket_key(bid), None, None)
+            .await?
+            .is_some()
+          {
+            match self
+              .cleanup_retired_bucket_with_stop(bid, should_stop)
+              .await
+            {
+              Ok(true) => swept.set(swept.get() + 1),
+              Ok(false) => {}
+              Err(err) => {
+                log::warn!(
+                  "s3 sweep retired bucket cleanup failed for bucket={}: {}",
+                  bid,
+                  err.message()
+                );
+                if first_err.borrow().is_none() {
+                  *first_err.borrow_mut() = Some(err);
+                }
               }
             }
           }
         }
-      }
-      if batch_len < DELETE_BATCH_LIMIT {
-        break;
-      }
-      last_key.push(0);
-      us = last_key;
-    }
-
-    let (mut bs, be) = cleanup_bucket_all_range();
-    loop {
-      if bs >= be {
-        break;
-      }
-      let pending_buckets = kv
-        .scan(
-          &KeyRange::forward(bs, be.clone(), DELETE_BATCH_LIMIT),
-          None,
-          None,
-        )
-        .await?;
-      if pending_buckets.is_empty() {
-        break;
-      }
-      let batch_len = pending_buckets.len();
-      let mut last_key = Vec::new();
-      for pair in pending_buckets {
-        last_key = pair.key.clone();
-        if let Some(bid) = decode_cleanup_bucket_key(&pair.key)
-          && bucket_id.is_none_or(|target| target == bid)
-        {
-          match self.cleanup_retired_bucket(bid).await {
-            Ok(()) => swept += 1,
-            Err(err) => {
-              log::warn!(
-                "s3 sweep retired bucket cleanup failed for bucket={}: {}",
-                bid,
-                err.message()
-              );
-              if first_err.is_none() {
-                first_err = Some(err);
+        None => {
+          self
+            .paginate_cleanup_pages(cleanup_bucket_all_range(), should_stop, budget, |pair| {
+              let swept = &swept;
+              let first_err = &first_err;
+              async move {
+                match decode_cleanup_bucket_key(&pair.key) {
+                  Some(bid) => match self
+                    .cleanup_retired_bucket_with_stop(bid, should_stop)
+                    .await
+                  {
+                    Ok(true) => swept.set(swept.get() + 1),
+                    Ok(false) => {}
+                    Err(err) => {
+                      log::warn!(
+                        "s3 sweep retired bucket cleanup failed for bucket={}: {}",
+                        bid,
+                        err.message()
+                      );
+                      if first_err.borrow().is_none() {
+                        *first_err.borrow_mut() = Some(err);
+                      }
+                    }
+                  },
+                  None => {
+                    log::warn!(
+                      "s3 discarding corrupt bucket cleanup marker: key_len={}",
+                      pair.key.len()
+                    );
+                    if let Err(err) = self.delete_cleanup_marker(&pair.key).await {
+                      log::warn!(
+                        "s3 failed to discard corrupt bucket cleanup marker: {}",
+                        err.message()
+                      );
+                      if first_err.borrow().is_none() {
+                        *first_err.borrow_mut() = Some(err);
+                      }
+                    }
+                  }
+                }
+                Ok(())
               }
-            }
-          }
+            })
+            .await?;
         }
       }
-      if batch_len < DELETE_BATCH_LIMIT {
-        break;
-      }
-      last_key.push(0);
-      bs = last_key;
     }
 
-    if swept == 0
-      && let Some(err) = first_err
+    let done = swept.get();
+    if done == 0
+      && !should_stop()
+      && let Some(err) = first_err.into_inner()
     {
       return Err(err);
     }
-    Ok(swept)
+    Ok(done)
   }
 
   pub(crate) async fn drain_multipart_parts_in_batches(
@@ -515,8 +621,9 @@ impl<
       if parts.is_empty() {
         return Ok(());
       }
+      let batch_len = parts.len();
       // Delete part blobs before removing KV tracking rows so transient ObjStore errors keep cleanup recoverable.
-      let mut del_keys = Vec::with_capacity(parts.len());
+      let mut del_keys = Vec::with_capacity(batch_len);
       for p in parts {
         let part: MultipartPartRecord = icode::decode(&p.val)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
@@ -537,12 +644,22 @@ impl<
         txn.delete(key)?;
       }
       txn.commit(&fence_li, None).await?;
+      if batch_len < DELETE_BATCH_LIMIT {
+        return Ok(());
+      }
     }
   }
 
-  async fn delete_range_in_batches(&self, (start, end): (Vec<u8>, Vec<u8>)) -> S3Result<()> {
+  async fn delete_range_in_batches_with_stop<SFn: Fn() -> bool>(
+    &self,
+    (start, end): (Vec<u8>, Vec<u8>),
+    should_stop: &SFn,
+  ) -> S3Result<bool> {
     let kv = self.plane.store();
     loop {
+      if should_stop() {
+        return Ok(false);
+      }
       let pairs = kv
         .scan(
           &KeyRange::forward(start.clone(), end.clone(), DELETE_BATCH_LIMIT),
@@ -551,7 +668,7 @@ impl<
         )
         .await?;
       if pairs.is_empty() {
-        return Ok(());
+        return Ok(true);
       }
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();

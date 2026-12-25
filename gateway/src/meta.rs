@@ -13,16 +13,13 @@ use anydb_rel_sys::ResourceRow;
 use anydb_spi_kv::{CdcSource, KvStore, KvTxn, ShardFence};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_proto::{EventTxnSink, ProtoErr, ProtoResult};
-use anydb_spi_rel::{IdRange, RelAutoId, RelIndex, RelResult, RelRow, RelTxn, ShardKey};
+use anydb_spi_rel::{RelRow, RelTxn};
 use anydb_spi_tenant::{
   AuthSession, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineEnd, EngineHub,
   EngineLink, Error as SpiTenantError, ProvisionReq, ProvisionRes, Result as SpiTenantResult,
   RetireReq, TenantAuthSpi,
 };
-use anydb_spi_type::{
-  ColId, DatabaseId, Datum, EngineId, IndexId, ResourceId, SchemaId, TableId, TenantId,
-};
-use anydb_store::KvRelEngine;
+use anydb_spi_type::{DatabaseId, EngineId, ResourceId, SchemaId};
 use anydb_tenant::TenantPlane;
 use icode::{Decode, Encode};
 
@@ -384,62 +381,6 @@ impl<K: KvStore> EventTxnSink for GatewayTxnSink<'_, K> {
   }
 }
 
-/// Shard-aware `RelIndex + RelAutoId` adapter so `BucketNotificationConfig::register`
-/// works across restarts without an in-memory shard cache warm-up.
-pub struct TenantRel<'a, K> {
-  rel: &'a KvRelEngine<K>,
-  tenant_id: TenantId,
-}
-
-impl<'a, K: KvStore + Clone> TenantRel<'a, K> {
-  /// Wraps `rel` scoped to `tenant_id`.
-  #[must_use]
-  pub const fn new(rel: &'a KvRelEngine<K>, tenant_id: TenantId) -> Self {
-    Self { rel, tenant_id }
-  }
-
-  /// Returns the tenant scope bound to this adapter.
-  #[must_use]
-  pub const fn tenant_id(&self) -> TenantId {
-    self.tenant_id
-  }
-}
-
-impl<K: KvStore + Clone> RelIndex for TenantRel<'_, K> {
-  async fn lookup<T: RelTxn>(
-    &self,
-    txn: &T,
-    table: TableId,
-    shard: &ShardKey,
-    index: IndexId,
-    key_li: &[Datum<'_>],
-  ) -> RelResult<Vec<anydb_spi_rel::Handle>> {
-    self.rel.lookup(txn, table, shard, index, key_li).await
-  }
-
-  async fn range<T: RelTxn>(
-    &self,
-    txn: &T,
-    table: TableId,
-    index: IndexId,
-    range: &anydb_spi_rel::IndexRange,
-  ) -> RelResult<Vec<anydb_spi_rel::Handle>> {
-    self.rel.range(txn, table, index, range).await
-  }
-}
-
-impl<K: KvStore + Clone> RelAutoId for TenantRel<'_, K> {
-  async fn fetch_range<T: RelTxn>(
-    &self,
-    txn: &mut T,
-    table: TableId,
-    col: ColId,
-    budget: u32,
-  ) -> RelResult<IdRange> {
-    self.rel.fetch_range(txn, table, col, budget).await
-  }
-}
-
 /// Default streaming byte-range window per `ObjStreamStore::get_stream` call (256 MiB).
 pub(crate) const DEFAULT_STREAM_RANGE_WINDOW_BYTE: u64 = 256 * 1024 * 1024;
 
@@ -628,7 +569,7 @@ impl<
     Ok(Some((cur, ex)))
   }
 
-  /// Helper calling `BucketNotificationConfig::register` with shard-aware `TenantRel`.
+  /// Registers bucket notification rules in `trigger_rule` via the tenant's shard-aware engine.
   pub(crate) async fn register_notifications(
     &self,
     session: &AuthSession,
@@ -644,14 +585,13 @@ impl<
         ResourceRow::TABLE,
       )
       .await?;
-    let rel = TenantRel::new(self.plane.rel(), session.tenant_id);
     let ctx = BucketRegisterCtx {
       caller: session,
       owner: session.tenant_id,
       namespace: DEFAULT_BUCKET_NS,
       now_ms: now_ms(),
     };
-    cfg.register(&rel, &mut txn, &ctx).await?;
+    cfg.register(self.plane.rel(), &mut txn, &ctx).await?;
     txn.commit().await?;
     refresh_tenant_state(&self.plane, session.tenant_id).await?;
     Ok(())

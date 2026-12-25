@@ -28,7 +28,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ObjectExtraMeta, S3Store},
   object::{apply_object_headers, check_read_preconditions, validate_object_key},
-  ssec_mp::{SSEC_MP_MAGIC, SsecMpPartSpan},
+  ssec_mp::{SSEC_MP_MAGIC, SsecMpPartSpan, read_range_checked_with},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -65,14 +65,7 @@ impl<
     off: u64,
     len: u32,
   ) -> S3Result<Vec<u8>> {
-    let bytes = self.obj.range_read(obj_key, RangeSpec { off, len }).await?;
-    if bytes.len() != len as usize {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "short read from object store",
-      ));
-    }
-    Ok(bytes)
+    read_range_checked_with(&self.obj, obj_key, off, len, "short read from object store").await
   }
 
   async fn read_ssec_mp_part_chunk(
@@ -89,21 +82,14 @@ impl<
           "legacy SSE-C part exceeds u32 range_read limit",
         )
       })?;
-      let sealed = obj
-        .range_read(
-          req.obj_key,
-          RangeSpec {
-            off: span.data_off,
-            len,
-          },
-        )
-        .await?;
-      if sealed.len() != len as usize {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "short read for legacy SSE-C part",
-        ));
-      }
+      let sealed = read_range_checked_with(
+        obj,
+        req.obj_key,
+        span.data_off,
+        len,
+        "short read for legacy SSE-C part",
+      )
+      .await?;
       let plain = open_sse_c(req.ssec_key, req.part_aad, &sealed)?;
       let p_start = usize::try_from(req.p_start)
         .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "SSE-C part slice start overflow"))?;
@@ -133,21 +119,14 @@ impl<
       let expect_plain = span.plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
       let need = u32::try_from(SSEC_SEALED_OVERHEAD + expect_plain)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSE-C chunk size overflow"))?;
-      let sealed = obj
-        .range_read(
-          req.obj_key,
-          RangeSpec {
-            off: chunk_off,
-            len: need,
-          },
-        )
-        .await?;
-      if sealed.len() != need as usize {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "short read for SSE-C chunk",
-        ));
-      }
+      let sealed = read_range_checked_with(
+        obj,
+        req.obj_key,
+        chunk_off,
+        need,
+        "short read for SSE-C chunk",
+      )
+      .await?;
       let plain_chunk = open_sse_c_chunk(req.ssec_key, req.part_aad, idx, &sealed)?;
       let chunk_base = idx.saturating_mul(c);
       let lo = req.p_start.saturating_sub(chunk_base) as usize;

@@ -1,8 +1,5 @@
 //! Indexed multipart SSE-C container (`SSECMP01` + `SSECIDX1` trailer) encoding and decoding.
 
-#[path = "ssec_copy.rs"]
-mod ssec_copy;
-
 use core::str::from_utf8;
 
 use anydb_spi_kv::{CdcSource, KvStore};
@@ -16,6 +13,7 @@ use crate::{
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::S3Store,
+  multipart::MAX_PART_NUMBER,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -131,6 +129,12 @@ pub(crate) fn decode_ssec_mp_trailer(
   let index_off = read_u64_be(trailer, 0)?;
   let part_cnt = read_u32_be(trailer, 8)?;
   let index_crc = read_u32_be(trailer, 12)?;
+  if part_cnt > MAX_PART_NUMBER {
+    return Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "SSECIDX1 part count exceeds MAX_PART_NUMBER",
+    ));
+  }
   let index_bytes_len = u64::from(part_cnt).saturating_mul(SSEC_MP_ENTRY_LEN as u64);
   let expect_total = index_off
     .checked_add(index_bytes_len)
@@ -257,6 +261,20 @@ pub(crate) fn open_ssec_mp_inline(key: &[u8; 32], bucket_id: u64, raw: &[u8]) ->
   Ok(plain)
 }
 
+pub(crate) async fn read_range_checked_with<O: ObjStore>(
+  obj: &O,
+  obj_key: &ObjKey,
+  off: u64,
+  len: u32,
+  err_msg: &'static str,
+) -> S3Result<Vec<u8>> {
+  let bytes = obj.range_read(obj_key, RangeSpec { off, len }).await?;
+  if bytes.len() != len as usize {
+    return Err(S3Error::new(S3ErrCode::InternalError, err_msg));
+  }
+  Ok(bytes)
+}
+
 pub(crate) async fn read_range_vec<O: ObjStore>(
   obj: &O,
   obj_key: &ObjKey,
@@ -275,10 +293,7 @@ pub(crate) async fn read_range_vec<O: ObjStore>(
     let step = (end - cur).min(DEFAULT_CHUNK_BYTE as u64);
     let len = u32::try_from(step)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "copy read chunk overflow"))?;
-    let chunk = obj.range_read(obj_key, RangeSpec { off: cur, len }).await?;
-    if chunk.len() != len as usize {
-      return Err(S3Error::new(S3ErrCode::InternalError, err_msg));
-    }
+    let chunk = read_range_checked_with(obj, obj_key, cur, len, err_msg).await?;
     out.extend_from_slice(&chunk);
     cur = cur.saturating_add(len as u64);
   }

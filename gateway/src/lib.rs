@@ -27,6 +27,7 @@ pub mod server;
 mod sha256_stream;
 pub mod sigv4;
 mod sigv4_chunked;
+mod ssec_copy;
 mod ssec_mp;
 mod usage_acc;
 mod usage_ops;

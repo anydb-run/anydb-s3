@@ -5,8 +5,8 @@ use core::{cell::RefCell, mem};
 use anydb_obj_s3::{ObjectCurrentRecord, Placement};
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamPutInit,
+  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore,
+  PutCond, StreamPutInit,
 };
 use crc32c_simd::Crc32cHasher;
 
@@ -19,7 +19,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ObjectExtraMeta, S3Store, etag_128_from_digest},
   sha256_stream::Sha256Hasher,
-  ssec_mp::{SSEC_MP_MAGIC, SsecMpPartSpan, read_range_vec},
+  ssec_mp::{SSEC_MP_MAGIC, SsecMpPartSpan, read_range_checked_with, read_range_vec},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -78,18 +78,17 @@ impl CopyPlainSource {
         if *off >= *total_len {
           return Ok(None);
         }
-        let step = (*total_len - *off).min(SSEC_CHUNK_BYTE as u64);
+        let step = (*total_len - *off).min(DEFAULT_CHUNK_BYTE as u64);
         let len = u32::try_from(step)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "copy source chunk overflow"))?;
-        let chunk = obj
-          .range_read(obj_key, RangeSpec { off: *off, len })
-          .await?;
-        if chunk.len() != len as usize {
-          return Err(S3Error::new(
-            S3ErrCode::InternalError,
-            "short read on plaintext copy source",
-          ));
-        }
+        let chunk = read_range_checked_with(
+          obj,
+          obj_key,
+          *off,
+          len,
+          "short read on plaintext copy source",
+        )
+        .await?;
         *off = off.saturating_add(len as u64);
         Ok(Some(chunk))
       }
@@ -113,21 +112,14 @@ impl CopyPlainSource {
         let expect_plain = plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
         let need = u32::try_from(SSEC_SEALED_OVERHEAD + expect_plain)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSE-C chunk size overflow"))?;
-        let sealed = obj
-          .range_read(
-            obj_key,
-            RangeSpec {
-              off: chunk_off,
-              len: need,
-            },
-          )
-          .await?;
-        if sealed.len() != need as usize {
-          return Err(S3Error::new(
-            S3ErrCode::InternalError,
-            "short read on SSE-C copy source chunk",
-          ));
-        }
+        let sealed = read_range_checked_with(
+          obj,
+          obj_key,
+          chunk_off,
+          need,
+          "short read on SSE-C copy source chunk",
+        )
+        .await?;
         open_sse_c_chunk(ssec_key, base_aad, idx, &sealed).map(Some)
       }
       Self::SsecMultipart {
@@ -181,21 +173,14 @@ impl CopyPlainSource {
               "SSE-C multipart chunk size overflow",
             )
           })?;
-          let sealed = obj
-            .range_read(
-              obj_key,
-              RangeSpec {
-                off: chunk_off,
-                len: need,
-              },
-            )
-            .await?;
-          if sealed.len() != need as usize {
-            return Err(S3Error::new(
-              S3ErrCode::InternalError,
-              "short read on SSE-C multipart copy chunk",
-            ));
-          }
+          let sealed = read_range_checked_with(
+            obj,
+            obj_key,
+            chunk_off,
+            need,
+            "short read on SSE-C multipart copy chunk",
+          )
+          .await?;
           return open_sse_c_chunk(ssec_key, &part_aad, idx, &sealed).map(Some);
         }
         Ok(None)
@@ -221,6 +206,27 @@ impl CopyPlainSource {
         .await?;
         open_sse_c(ssec_key, base_aad, &sealed).map(Some)
       }
+    }
+  }
+}
+
+async fn poll_copy_chunk<O: ObjStore>(
+  obj: &O,
+  src_cell: &RefCell<Option<CopyPlainSource>>,
+  src_err: &RefCell<Option<S3Error>>,
+) -> ObjResult<Option<Vec<u8>>> {
+  let mut src = src_cell
+    .borrow_mut()
+    .take()
+    .ok_or_else(|| ObjErr::Backend("copy source stream re-entered".into()))?;
+  let next_res = src.next_plain_chunk(obj).await;
+  *src_cell.borrow_mut() = Some(src);
+  match next_res {
+    Ok(opt) => Ok(opt),
+    Err(err) => {
+      let msg = err.message().to_owned();
+      *src_err.borrow_mut() = Some(err);
+      Err(ObjErr::Backend(msg.into()))
     }
   }
 }
@@ -348,10 +354,15 @@ impl<
       .obj
       .put_stream(init, || async {
         loop {
+          let stage_drained =
+            *source_eof.borrow() && *plain_stage_off.borrow() >= plain_stage.borrow().len();
           {
             let mut buf = out_pending.borrow_mut();
             let mut off = out_pending_off.borrow_mut();
-            if *off < buf.len() {
+            let avail = buf.len().saturating_sub(*off);
+            let flush_ready =
+              avail >= DEFAULT_CHUNK_BYTE || (avail > 0 && (dst_ssec.is_none() || stage_drained));
+            if flush_ready {
               let out = if *off == 0 && buf.len() <= DEFAULT_CHUNK_BYTE {
                 mem::take(&mut *buf)
               } else {
@@ -381,21 +392,7 @@ impl<
               return Ok(None);
             }
             loop {
-              let mut src = src_cell
-                .borrow_mut()
-                .take()
-                .ok_or_else(|| ObjErr::Backend("copy source stream re-entered".into()))?;
-              let next_res = src.next_plain_chunk(&self.obj).await;
-              *src_cell.borrow_mut() = Some(src);
-              let next_opt = match next_res {
-                Ok(opt) => opt,
-                Err(err) => {
-                  let msg = err.message().to_owned();
-                  *src_err.borrow_mut() = Some(err);
-                  return Err(ObjErr::Backend(msg.into()));
-                }
-              };
-              match next_opt {
+              match poll_copy_chunk(&self.obj, &src_cell, &src_err).await? {
                 Some(chunk) => {
                   if chunk.is_empty() {
                     continue;
@@ -421,21 +418,7 @@ impl<
               .saturating_sub(*plain_stage_off.borrow())
               < SSEC_CHUNK_BYTE
           {
-            let mut src = src_cell
-              .borrow_mut()
-              .take()
-              .ok_or_else(|| ObjErr::Backend("copy source stream re-entered".into()))?;
-            let next_res = src.next_plain_chunk(&self.obj).await;
-            *src_cell.borrow_mut() = Some(src);
-            let next_opt = match next_res {
-              Ok(opt) => opt,
-              Err(err) => {
-                let msg = err.message().to_owned();
-                *src_err.borrow_mut() = Some(err);
-                return Err(ObjErr::Backend(msg.into()));
-              }
-            };
-            match next_opt {
+            match poll_copy_chunk(&self.obj, &src_cell, &src_err).await? {
               Some(chunk) => {
                 if !chunk.is_empty() {
                   etag_hasher.borrow_mut().update(&chunk);
@@ -483,6 +466,9 @@ impl<
             }
           };
           let Some(block) = next_block else {
+            if *out_pending_off.borrow() < out_pending.borrow().len() {
+              continue;
+            }
             return Ok(None);
           };
           if let Some(dk) = dst_ssec {
@@ -496,8 +482,18 @@ impl<
                 return Err(ObjErr::Backend(msg.into()));
               }
             };
-            *out_pending.borrow_mut() = sealed;
-            *out_pending_off.borrow_mut() = 0;
+            let mut out = out_pending.borrow_mut();
+            let mut out_off = out_pending_off.borrow_mut();
+            if *out_off == out.len() {
+              *out = sealed;
+              *out_off = 0;
+            } else {
+              if *out_off > 0 {
+                out.drain(..*out_off);
+                *out_off = 0;
+              }
+              out.extend_from_slice(&sealed);
+            }
           }
         }
       })
