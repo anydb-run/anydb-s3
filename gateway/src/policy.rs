@@ -6,6 +6,7 @@ use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use hio::srv::{Response, StatusCode};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
@@ -19,6 +20,7 @@ use crate::{
 };
 
 const MAX_JSON_DEPTH: usize = 32;
+const MAX_BUCKET_POLICY_BYTES: usize = 20 * 1024;
 
 enum JsonVal {
   Null,
@@ -221,6 +223,7 @@ impl<'a> JsonParser<'a> {
   fn parse_object(&mut self, depth: usize) -> S3Result<JsonVal> {
     self.expect_byte(b'{')?;
     let mut fields = Vec::new();
+    let mut seen = HashSet::new();
     self.skip_ws();
     if self.bytes.get(self.pos) == Some(&b'}') {
       self.pos += 1;
@@ -228,7 +231,7 @@ impl<'a> JsonParser<'a> {
     }
     loop {
       let key = self.parse_string()?;
-      if fields.iter().any(|(existing, _)| existing == &key) {
+      if !seen.insert(key.clone()) {
         return Err(self.err("duplicate key in bucket policy object"));
       }
       self.expect_byte(b':')?;
@@ -283,6 +286,12 @@ fn statement_is_public(stmt: &JsonVal) -> S3Result<bool> {
 
 /// Validates S3 bucket policy JSON structure and reports whether any `Allow` statement grants `*`.
 pub(crate) fn is_public_bucket_policy(text: &str) -> S3Result<bool> {
+  if text.len() > MAX_BUCKET_POLICY_BYTES {
+    return Err(S3Error::new(
+      S3ErrCode::MalformedPolicy,
+      "bucket policy document exceeds 20 KiB limit",
+    ));
+  }
   let mut parser = JsonParser::new(text);
   let root = parser.parse_value(0)?;
   parser.skip_ws();
@@ -359,6 +368,12 @@ impl<
     let res = self
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_ADMIN))
       .await?;
+    if body.len() > MAX_BUCKET_POLICY_BYTES {
+      return Err(S3Error::new(
+        S3ErrCode::MalformedPolicy,
+        "bucket policy document exceeds 20 KiB limit",
+      ));
+    }
     let text = from_utf8(body)
       .map_err(|_| S3Error::new(S3ErrCode::MalformedPolicy, "policy must be UTF-8"))?
       .trim();

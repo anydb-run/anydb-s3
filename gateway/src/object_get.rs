@@ -28,10 +28,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ObjectExtraMeta, S3Store},
   object::{apply_object_headers, check_read_preconditions, validate_object_key},
-  ssec_mp::{
-    SSEC_MP_MAGIC, SSEC_MP_MIN_HDR_LEN, SSEC_MP_TRAILER_LEN, SsecMpPartSpan, decode_ssec_mp_index,
-    decode_ssec_mp_trailer, parse_ssec_mp_header,
-  },
+  ssec_mp::{SSEC_MP_MAGIC, SsecMpPartSpan},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -184,72 +181,7 @@ impl<
       range_bounds,
       total_plain_len,
     } = spec;
-    let min_len = (SSEC_MP_MIN_HDR_LEN + SSEC_MP_TRAILER_LEN) as u64;
-    if total_blob_len < min_len {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "truncated SSECMP01 object",
-      ));
-    }
-    let trailer_off = total_blob_len - SSEC_MP_TRAILER_LEN as u64;
-    let trailer = self
-      .read_range_checked(&obj_key, trailer_off, SSEC_MP_TRAILER_LEN as u32)
-      .await?;
-    let (index_off, part_cnt, index_crc) =
-      decode_ssec_mp_trailer(&trailer, total_blob_len, SSEC_MP_MIN_HDR_LEN as u64)?;
-
-    let peek_hdr_len = u32::try_from(index_off.min(512))
-      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSECMP01 header peek overflow"))?;
-    let mut hdr_buf = self.read_range_checked(&obj_key, 0, peek_hdr_len).await?;
-    if hdr_buf.len() < SSEC_MP_MIN_HDR_LEN {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "truncated SSECMP01 header",
-      ));
-    }
-    let uid_len = usize::from(u16::from_be_bytes([hdr_buf[8], hdr_buf[9]]));
-    let hdr_len = 14usize
-      .checked_add(uid_len)
-      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECMP01 header overflow"))?;
-    if hdr_len as u64 > index_off {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "SSECMP01 header overlaps trailer index",
-      ));
-    }
-    if hdr_buf.len() < hdr_len {
-      let rem_len = u32::try_from(hdr_len - hdr_buf.len())
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSECMP01 header tail overflow"))?;
-      let tail = self
-        .read_range_checked(&obj_key, hdr_buf.len() as u64, rem_len)
-        .await?;
-      hdr_buf.extend_from_slice(&tail);
-    }
-    let (upload_id, hdr_cnt, parsed_hdr_len) = parse_ssec_mp_header(&hdr_buf)?;
-    if hdr_cnt != part_cnt || parsed_hdr_len != hdr_len {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "SSECMP01 header and trailer count mismatch",
-      ));
-    }
-
-    let idx_total_len = trailer_off
-      .checked_sub(index_off)
-      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECIDX1 range underflow"))?;
-    let mut idx_bytes = Vec::with_capacity(
-      usize::try_from(idx_total_len)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSECIDX1 index too large"))?,
-    );
-    let mut idx_cur = index_off;
-    while idx_cur < trailer_off {
-      let step = (trailer_off - idx_cur).min(DEFAULT_CHUNK_BYTE as u64);
-      let step_u32 = u32::try_from(step)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSECIDX1 step overflow"))?;
-      let chunk = self.read_range_checked(&obj_key, idx_cur, step_u32).await?;
-      idx_bytes.extend_from_slice(&chunk);
-      idx_cur = idx_cur.saturating_add(chunk.len() as u64);
-    }
-    let spans = decode_ssec_mp_index(&idx_bytes, part_cnt, index_crc, hdr_len as u64, index_off)?;
+    let (upload_id, spans) = self.load_ssec_mp_manifest(&obj_key, total_blob_len).await?;
 
     if total_plain_len == 0 {
       return Ok(Response::from_vec(status, Vec::new()));
@@ -640,10 +572,7 @@ impl<
         Some((start, _end)) => {
           let len = u32::try_from(slice_len)
             .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "range exceeds u32"))?;
-          self
-            .obj
-            .range_read(&obj_key, RangeSpec { off: start, len })
-            .await?
+          self.read_range_checked(&obj_key, start, len).await?
         }
         None => {
           let obj_data = self.obj.get(&obj_key).await?;
@@ -691,11 +620,12 @@ impl<
     let obj = self.obj.clone();
     let window_byte = self.stream_range_window_bytes.get();
     spawn_local(async move {
-      let hasher = Rc::new(RefCell::new(Crc32cHasher::new()));
+      let mut hasher_for_check: Option<Rc<RefCell<Crc32cHasher>>> = None;
       let res = if let Some((start, end)) = range_bounds {
         stream_obj_range_windows(&obj, &obj_key, start, end, window_byte, &tx).await
       } else {
-        let hasher_cb = Rc::clone(&hasher);
+        let hasher = expected_crc.map(|_| Rc::new(RefCell::new(Crc32cHasher::new())));
+        hasher_for_check = hasher.clone();
         let tx_chunk = tx.clone();
         let req = StreamGetReq {
           key: obj_key,
@@ -706,8 +636,8 @@ impl<
         obj
           .get_stream(req, move |chunk| {
             let tx_inner = tx_chunk.clone();
-            if expected_crc.is_some() {
-              hasher_cb.borrow_mut().update(&chunk);
+            if let Some(h) = &hasher {
+              h.borrow_mut().update(&chunk);
             }
             async move {
               tx_inner
@@ -723,8 +653,8 @@ impl<
           log::error!("s3 get_stream failed: {err}");
           tx.abort();
         }
-      } else if let Some(expected) = expected_crc
-        && hasher.borrow().clone().finalize() != expected
+      } else if let (Some(expected), Some(h)) = (expected_crc, hasher_for_check)
+        && h.borrow().clone().finalize() != expected
       {
         log::error!("s3 streamed object CRC32C mismatch");
         tx.abort();
@@ -784,6 +714,11 @@ async fn stream_obj_range_windows<O: ObjStore + ObjStreamStore + Clone + 'static
         }
       })
       .await?;
+    if sent != u64::from(len) {
+      return Err(ObjErr::Backend(
+        "short read on streaming range window".into(),
+      ));
+    }
     sent_total = sent_total.saturating_add(sent);
     match pos.checked_add(win_len) {
       Some(next) if next <= end => pos = next,

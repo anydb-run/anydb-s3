@@ -1,26 +1,21 @@
-//! Indexed multipart SSE-C container (`SSECMP01` + `SSECIDX1` trailer) encoding and decoding,
-//! plus bounded-memory streaming SSE-C re-encryption helpers.
+//! Indexed multipart SSE-C container (`SSECMP01` + `SSECIDX1` trailer) encoding and decoding.
 
-use core::{cell::RefCell, mem, str::from_utf8};
+#[path = "ssec_copy.rs"]
+mod ssec_copy;
 
-use anydb_obj_s3::{ObjectCurrentRecord, Placement};
+use core::str::from_utf8;
+
 use anydb_spi_kv::{CdcSource, KvStore};
-use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
-  RangeSpec, StreamPutInit,
-};
-use crc32c_simd::{Crc32cHasher, crc32c};
+use anydb_spi_obj::{DEFAULT_CHUNK_BYTE, ObjKey, ObjStore, ObjStreamStore, RangeSpec};
+use crc32c_simd::crc32c;
 
 use crate::{
   checksum::{
-    SSEC_CHUNK_BYTE, SSEC_CHUNK_HDR_LEN, SSEC_CHUNK_MAGIC, SSEC_SEALED_OVERHEAD, SseCustomerKey,
-    SsecChunkSliceReq, decode_ssec_chunk_header, encode_ssec_chunk_header, open_sse_c,
-    open_sse_c_chunk, open_sse_c_chunked_slice, open_sse_c_stored, seal_sse_c_chunk,
-    ssec_object_aad, ssec_part_aad,
+    SSEC_CHUNK_HDR_LEN, SSEC_CHUNK_MAGIC, SsecChunkSliceReq, decode_ssec_chunk_header, open_sse_c,
+    open_sse_c_chunked_slice, ssec_part_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{ObjectExtraMeta, S3Store},
-  sha256_stream::Sha256Hasher,
+  meta::S3Store,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -262,41 +257,7 @@ pub(crate) fn open_ssec_mp_inline(key: &[u8; 32], bucket_id: u64, raw: &[u8]) ->
   Ok(plain)
 }
 
-pub(crate) enum CopyPlainSource {
-  Inline(Vec<u8>),
-  PlainObj {
-    obj_key: ObjKey,
-    total_len: u64,
-    off: u64,
-  },
-  SsecChunked {
-    obj_key: ObjKey,
-    ssec_key: [u8; 32],
-    base_aad: Vec<u8>,
-    chunk_plain_len: u32,
-    plain_len: u64,
-    next_idx: u64,
-    total_chunks: u64,
-  },
-  SsecMultipart {
-    obj_key: ObjKey,
-    ssec_key: [u8; 32],
-    bucket_id: u64,
-    upload_id: String,
-    spans: Vec<SsecMpPartSpan>,
-    span_idx: usize,
-    chunk_idx: u64,
-  },
-  SsecLegacyObj {
-    obj_key: ObjKey,
-    ssec_key: [u8; 32],
-    base_aad: Vec<u8>,
-    total_len: u64,
-    done: bool,
-  },
-}
-
-async fn read_range_vec<O: ObjStore>(
+pub(crate) async fn read_range_vec<O: ObjStore>(
   obj: &O,
   obj_key: &ObjKey,
   off: u64,
@@ -324,174 +285,6 @@ async fn read_range_vec<O: ObjStore>(
   Ok(out)
 }
 
-impl CopyPlainSource {
-  pub(crate) async fn next_plain_chunk<O: ObjStore>(
-    &mut self,
-    obj: &O,
-  ) -> S3Result<Option<Vec<u8>>> {
-    match self {
-      Self::Inline(buf) => {
-        if buf.is_empty() {
-          Ok(None)
-        } else {
-          Ok(Some(mem::take(buf)))
-        }
-      }
-      Self::PlainObj {
-        obj_key,
-        total_len,
-        off,
-      } => {
-        if *off >= *total_len {
-          return Ok(None);
-        }
-        let step = (*total_len - *off).min(SSEC_CHUNK_BYTE as u64);
-        let len = u32::try_from(step)
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "copy source chunk overflow"))?;
-        let chunk = obj
-          .range_read(obj_key, RangeSpec { off: *off, len })
-          .await?;
-        if chunk.len() != len as usize {
-          return Err(S3Error::new(
-            S3ErrCode::InternalError,
-            "short read on plaintext copy source",
-          ));
-        }
-        *off = off.saturating_add(len as u64);
-        Ok(Some(chunk))
-      }
-      Self::SsecChunked {
-        obj_key,
-        ssec_key,
-        base_aad,
-        chunk_plain_len,
-        plain_len,
-        next_idx,
-        total_chunks,
-      } => {
-        if *next_idx >= *total_chunks {
-          return Ok(None);
-        }
-        let idx = *next_idx;
-        *next_idx += 1;
-        let c = u64::from(*chunk_plain_len);
-        let stride = (SSEC_SEALED_OVERHEAD as u64).saturating_add(c);
-        let chunk_off = (SSEC_CHUNK_HDR_LEN as u64).saturating_add(idx.saturating_mul(stride));
-        let expect_plain = plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
-        let need = u32::try_from(SSEC_SEALED_OVERHEAD + expect_plain)
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSE-C chunk size overflow"))?;
-        let sealed = obj
-          .range_read(
-            obj_key,
-            RangeSpec {
-              off: chunk_off,
-              len: need,
-            },
-          )
-          .await?;
-        if sealed.len() != need as usize {
-          return Err(S3Error::new(
-            S3ErrCode::InternalError,
-            "short read on SSE-C copy source chunk",
-          ));
-        }
-        open_sse_c_chunk(ssec_key, base_aad, idx, &sealed).map(Some)
-      }
-      Self::SsecMultipart {
-        obj_key,
-        ssec_key,
-        bucket_id,
-        upload_id,
-        spans,
-        span_idx,
-        chunk_idx,
-      } => {
-        while *span_idx < spans.len() {
-          let span = spans[*span_idx];
-          if span.plain_len == 0 {
-            *span_idx += 1;
-            *chunk_idx = 0;
-            continue;
-          }
-          let part_aad = ssec_part_aad(*bucket_id, upload_id, span.part_num);
-          if span.chunk_plain_len == 0 {
-            let sealed = read_range_vec(
-              obj,
-              obj_key,
-              span.data_off,
-              span.stored_len,
-              "short read on legacy SSE-C multipart part",
-            )
-            .await?;
-            *span_idx += 1;
-            *chunk_idx = 0;
-            return open_sse_c(ssec_key, &part_aad, &sealed).map(Some);
-          }
-          let c = u64::from(span.chunk_plain_len);
-          let total_chunks = span.plain_len.div_ceil(c);
-          if *chunk_idx >= total_chunks {
-            *span_idx += 1;
-            *chunk_idx = 0;
-            continue;
-          }
-          let idx = *chunk_idx;
-          *chunk_idx += 1;
-          let stride = (SSEC_SEALED_OVERHEAD as u64).saturating_add(c);
-          let chunk_off = span
-            .data_off
-            .saturating_add(SSEC_CHUNK_HDR_LEN as u64)
-            .saturating_add(idx.saturating_mul(stride));
-          let expect_plain = span.plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
-          let need = u32::try_from(SSEC_SEALED_OVERHEAD + expect_plain).map_err(|_| {
-            S3Error::new(
-              S3ErrCode::InternalError,
-              "SSE-C multipart chunk size overflow",
-            )
-          })?;
-          let sealed = obj
-            .range_read(
-              obj_key,
-              RangeSpec {
-                off: chunk_off,
-                len: need,
-              },
-            )
-            .await?;
-          if sealed.len() != need as usize {
-            return Err(S3Error::new(
-              S3ErrCode::InternalError,
-              "short read on SSE-C multipart copy chunk",
-            ));
-          }
-          return open_sse_c_chunk(ssec_key, &part_aad, idx, &sealed).map(Some);
-        }
-        Ok(None)
-      }
-      Self::SsecLegacyObj {
-        obj_key,
-        ssec_key,
-        base_aad,
-        total_len,
-        done,
-      } => {
-        if *done {
-          return Ok(None);
-        }
-        *done = true;
-        let sealed = read_range_vec(
-          obj,
-          obj_key,
-          0,
-          *total_len,
-          "short read on legacy SSE-C copy source",
-        )
-        .await?;
-        open_sse_c(ssec_key, base_aad, &sealed).map(Some)
-      }
-    }
-  }
-}
-
 impl<
   B: KvStore + CdcSource + Clone + 'static,
   O: ObjStore + ObjStreamStore + Clone + 'static,
@@ -499,294 +292,72 @@ impl<
   L: S3QuotaLeaseSpi + 'static,
 > S3Store<B, O, S, L>
 {
-  pub(crate) async fn prepare_reencrypt_source(
+  pub(crate) async fn load_ssec_mp_manifest(
     &self,
-    src_bucket_id: u64,
-    src_key: &str,
-    src_cur: &ObjectCurrentRecord,
-    src_ex: Option<&ObjectExtraMeta>,
-    src_ssec: Option<&SseCustomerKey>,
-  ) -> S3Result<CopyPlainSource> {
-    if src_cur.placement == Placement::Inline {
-      let plain = if let Some(sk) = src_ssec {
-        let mp_parts = src_ex.map_or(0, |e| e.multipart_parts);
-        open_sse_c_stored(
-          &sk.key,
-          src_bucket_id,
-          src_key,
-          mp_parts,
-          &src_cur.inline_data,
-        )?
-      } else {
-        src_cur.inline_data.clone()
-      };
-      return Ok(CopyPlainSource::Inline(plain));
-    }
-    let extra = src_ex.ok_or_else(|| {
-      S3Error::new(
+    obj_key: &ObjKey,
+    total_blob_len: u64,
+  ) -> S3Result<(String, Vec<SsecMpPartSpan>)> {
+    let min_len = (SSEC_MP_MIN_HDR_LEN + SSEC_MP_TRAILER_LEN) as u64;
+    if total_blob_len < min_len {
+      return Err(S3Error::new(
         S3ErrCode::InternalError,
-        "missing source ObjectExtraMeta for out-of-line copy",
-      )
-    })?;
-    let obj_key = ObjKey::parse(&extra.obj_key)?;
-    let Some(sk) = src_ssec else {
-      return Ok(CopyPlainSource::PlainObj {
-        obj_key,
-        total_len: src_cur.size_byte,
-        off: 0,
-      });
-    };
-    let obj_meta = self.obj.head(&obj_key).await?;
-    let peek_len = u32::try_from(obj_meta.size_byte.min(SSEC_CHUNK_HDR_LEN as u64))
-      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSE-C copy peek overflow"))?;
-    let hdr = if peek_len > 0 {
-      self.read_range_checked(&obj_key, 0, peek_len).await?
-    } else {
-      Vec::new()
-    };
-    let base_aad = ssec_object_aad(src_bucket_id, src_key);
-    if hdr.starts_with(SSEC_CHUNK_MAGIC) {
-      let (chunk_plain_len, plain_len) = decode_ssec_chunk_header(&hdr)?;
-      let total_chunks = if plain_len == 0 {
-        0
-      } else {
-        plain_len.div_ceil(u64::from(chunk_plain_len))
-      };
-      return Ok(CopyPlainSource::SsecChunked {
-        obj_key,
-        ssec_key: sk.key,
-        base_aad,
-        chunk_plain_len,
-        plain_len,
-        next_idx: 0,
-        total_chunks,
-      });
+        "truncated SSECMP01 object",
+      ));
     }
-    if extra.multipart_parts > 0 && hdr.starts_with(SSEC_MP_MAGIC) {
-      let total_blob_len = obj_meta.size_byte;
-      let min_len = (SSEC_MP_MIN_HDR_LEN + SSEC_MP_TRAILER_LEN) as u64;
-      if total_blob_len < min_len {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "truncated SSECMP01 copy source",
-        ));
-      }
-      let trailer_off = total_blob_len - SSEC_MP_TRAILER_LEN as u64;
-      let trailer = self
-        .read_range_checked(&obj_key, trailer_off, SSEC_MP_TRAILER_LEN as u32)
+    let trailer_off = total_blob_len - SSEC_MP_TRAILER_LEN as u64;
+    let trailer = self
+      .read_range_checked(obj_key, trailer_off, SSEC_MP_TRAILER_LEN as u32)
+      .await?;
+    let (index_off, part_cnt, index_crc) =
+      decode_ssec_mp_trailer(&trailer, total_blob_len, SSEC_MP_MIN_HDR_LEN as u64)?;
+
+    let peek_hdr_len = u32::try_from(index_off.min(512))
+      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSECMP01 header peek overflow"))?;
+    let mut hdr_buf = self.read_range_checked(obj_key, 0, peek_hdr_len).await?;
+    if hdr_buf.len() < SSEC_MP_MIN_HDR_LEN {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "truncated SSECMP01 header",
+      ));
+    }
+    let uid_len = usize::from(u16::from_be_bytes([hdr_buf[8], hdr_buf[9]]));
+    let hdr_len = 14usize
+      .checked_add(uid_len)
+      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECMP01 header overflow"))?;
+    if hdr_len as u64 > index_off {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "SSECMP01 header overlaps trailer index",
+      ));
+    }
+    if hdr_buf.len() < hdr_len {
+      let rem_len = u32::try_from(hdr_len - hdr_buf.len())
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSECMP01 header tail overflow"))?;
+      let tail = self
+        .read_range_checked(obj_key, hdr_buf.len() as u64, rem_len)
         .await?;
-      let (index_off, part_cnt, index_crc) =
-        decode_ssec_mp_trailer(&trailer, total_blob_len, SSEC_MP_MIN_HDR_LEN as u64)?;
-      let peek_hdr_len = u32::try_from(index_off.min(512)).map_err(|_| {
-        S3Error::new(
-          S3ErrCode::InternalError,
-          "SSECMP01 copy header peek overflow",
-        )
-      })?;
-      let mut hdr_buf = self.read_range_checked(&obj_key, 0, peek_hdr_len).await?;
-      if hdr_buf.len() < SSEC_MP_MIN_HDR_LEN {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "truncated SSECMP01 header",
-        ));
-      }
-      let uid_len = usize::from(u16::from_be_bytes([hdr_buf[8], hdr_buf[9]]));
-      let hdr_len = 14usize
-        .checked_add(uid_len)
-        .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECMP01 header overflow"))?;
-      if hdr_len as u64 > index_off {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "SSECMP01 header overlaps trailer index",
-        ));
-      }
-      if hdr_buf.len() < hdr_len {
-        let rem_len = u32::try_from(hdr_len - hdr_buf.len())
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "SSECMP01 header tail overflow"))?;
-        let tail = self
-          .read_range_checked(&obj_key, hdr_buf.len() as u64, rem_len)
-          .await?;
-        hdr_buf.extend_from_slice(&tail);
-      }
-      let (upload_id, hdr_cnt, parsed_hdr_len) = parse_ssec_mp_header(&hdr_buf)?;
-      if hdr_cnt != part_cnt || parsed_hdr_len != hdr_len {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "SSECMP01 header and trailer count mismatch",
-        ));
-      }
-      let idx_total_len = trailer_off
-        .checked_sub(index_off)
-        .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECIDX1 range underflow"))?;
-      let idx_bytes = read_range_vec(
-        &self.obj,
-        &obj_key,
-        index_off,
-        idx_total_len,
-        "short read on SSECIDX1 index",
-      )
-      .await?;
-      let spans = decode_ssec_mp_index(&idx_bytes, part_cnt, index_crc, hdr_len as u64, index_off)?;
-      return Ok(CopyPlainSource::SsecMultipart {
-        obj_key,
-        ssec_key: sk.key,
-        bucket_id: src_bucket_id,
-        upload_id,
-        spans,
-        span_idx: 0,
-        chunk_idx: 0,
-      });
+      hdr_buf.extend_from_slice(&tail);
     }
-    Ok(CopyPlainSource::SsecLegacyObj {
+    let (upload_id, hdr_cnt, parsed_hdr_len) = parse_ssec_mp_header(&hdr_buf)?;
+    if hdr_cnt != part_cnt || parsed_hdr_len != hdr_len {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "SSECMP01 header and trailer count mismatch",
+      ));
+    }
+
+    let idx_total_len = trailer_off
+      .checked_sub(index_off)
+      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECIDX1 range underflow"))?;
+    let idx_bytes = read_range_vec(
+      &self.obj,
       obj_key,
-      ssec_key: sk.key,
-      base_aad,
-      total_len: obj_meta.size_byte,
-      done: false,
-    })
-  }
-
-  pub(crate) async fn stream_reencrypt_to_obj(
-    &self,
-    source: CopyPlainSource,
-    dst_obj_key: &ObjKey,
-    dst_ssec: Option<&SseCustomerKey>,
-    dst_bucket_id: u64,
-    dst_key: &str,
-    expected_plain_len: u64,
-  ) -> S3Result<((u64, u64), u32, u64)> {
-    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
-    let init = StreamPutInit::new(dst_obj_key.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
-    let dst_aad = ssec_object_aad(dst_bucket_id, dst_key);
-    let src_cell = RefCell::new(Some(source));
-    let etag_hasher = RefCell::new(Sha256Hasher::new());
-    let crc_hasher = RefCell::new(Crc32cHasher::new());
-    let plain_stage = RefCell::new(Vec::<u8>::new());
-    let plain_stage_off = RefCell::new(0usize);
-    let out_pending = RefCell::new(Vec::<u8>::new());
-    let out_pending_off = RefCell::new(0usize);
-    let source_eof = RefCell::new(false);
-    let hdr_sent = RefCell::new(false);
-    let dst_chunk_idx = RefCell::new(0u64);
-    let plain_total = RefCell::new(0u64);
-    let stored_total = RefCell::new(0u64);
-
-    let meta = self
-      .obj
-      .put_stream(init, || async {
-        loop {
-          {
-            let buf = out_pending.borrow();
-            let mut off = out_pending_off.borrow_mut();
-            if *off < buf.len() {
-              let end = (*off + DEFAULT_CHUNK_BYTE).min(buf.len());
-              let slice = buf[*off..end].to_vec();
-              *off = end;
-              crc_hasher.borrow_mut().update(&slice);
-              *stored_total.borrow_mut() += slice.len() as u64;
-              return Ok(Some(slice));
-            }
-          }
-          if dst_ssec.is_some() && !*hdr_sent.borrow() {
-            *hdr_sent.borrow_mut() = true;
-            *out_pending.borrow_mut() =
-              encode_ssec_chunk_header(SSEC_CHUNK_BYTE as u32, expected_plain_len).to_vec();
-            *out_pending_off.borrow_mut() = 0;
-            continue;
-          }
-          while !*source_eof.borrow()
-            && plain_stage
-              .borrow()
-              .len()
-              .saturating_sub(*plain_stage_off.borrow())
-              < SSEC_CHUNK_BYTE
-          {
-            let mut src = src_cell
-              .borrow_mut()
-              .take()
-              .ok_or_else(|| ObjErr::Backend("copy source stream re-entered".into()))?;
-            let next_res = src.next_plain_chunk(&self.obj).await;
-            *src_cell.borrow_mut() = Some(src);
-            let next_opt = next_res.map_err(|e| ObjErr::Backend(e.message().into()))?;
-            match next_opt {
-              Some(chunk) => {
-                if !chunk.is_empty() {
-                  etag_hasher.borrow_mut().update(&chunk);
-                  *plain_total.borrow_mut() += chunk.len() as u64;
-                  let off = *plain_stage_off.borrow();
-                  let mut st = plain_stage.borrow_mut();
-                  if off > 0 {
-                    st.drain(..off);
-                    *plain_stage_off.borrow_mut() = 0;
-                  }
-                  st.extend_from_slice(&chunk);
-                }
-              }
-              None => {
-                *source_eof.borrow_mut() = true;
-              }
-            }
-          }
-          let next_block = {
-            let off = *plain_stage_off.borrow();
-            let st = plain_stage.borrow();
-            if off < st.len() {
-              let take = (st.len() - off).min(SSEC_CHUNK_BYTE);
-              let block = st[off..off + take].to_vec();
-              *plain_stage_off.borrow_mut() = off + take;
-              Some(block)
-            } else {
-              None
-            }
-          };
-          let Some(block) = next_block else {
-            return Ok(None);
-          };
-          if let Some(dk) = dst_ssec {
-            let idx = *dst_chunk_idx.borrow();
-            *dst_chunk_idx.borrow_mut() = idx + 1;
-            let sealed = seal_sse_c_chunk(&dk.key, &dst_aad, idx, &block)
-              .map_err(|e| ObjErr::Backend(e.message().into()))?;
-            *out_pending.borrow_mut() = sealed;
-            *out_pending_off.borrow_mut() = 0;
-          } else {
-            *out_pending.borrow_mut() = block;
-            *out_pending_off.borrow_mut() = 0;
-          }
-        }
-      })
-      .await?;
-
-    let actual_plain = plain_total.into_inner();
-    if actual_plain != expected_plain_len {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "copy source plaintext length mismatch during re-encryption",
-      ));
-    }
-    let stored_len = stored_total.into_inner();
-    if meta.size_byte != stored_len {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "copy streamed object size mismatch after write",
-      ));
-    }
-    let crc = crc_hasher.into_inner().finalize();
-    if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != crc {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "copy streamed object CRC32C mismatch after write",
-      ));
-    }
-    let digest = etag_hasher.into_inner().finalize();
-    let mut hi_bytes = [0u8; 8];
-    let mut lo_bytes = [0u8; 8];
-    hi_bytes.copy_from_slice(&digest[0..8]);
-    lo_bytes.copy_from_slice(&digest[8..16]);
-    Ok((
-      (u64::from_be_bytes(hi_bytes), u64::from_be_bytes(lo_bytes)),
-      crc,
-      stored_len,
-    ))
+      index_off,
+      idx_total_len,
+      "short read on SSECIDX1 index",
+    )
+    .await?;
+    let spans = decode_ssec_mp_index(&idx_bytes, part_cnt, index_crc, hdr_len as u64, index_off)?;
+    Ok((upload_id, spans))
   }
 }

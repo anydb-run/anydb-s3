@@ -347,21 +347,37 @@ impl<
     self
       .delete_range_in_batches(bucket_cfg_range(bucket_id))
       .await?;
-    let (cu_s, cu_e) = cleanup_upload_bucket_range(bucket_id);
-    let pending_ups = kv
-      .scan(
-        &KeyRange::forward(cu_s, cu_e, DELETE_BATCH_LIMIT),
-        None,
-        None,
-      )
-      .await?;
-    for pair in pending_ups {
-      if let Some((_, uid)) = decode_cleanup_upload_key(&pair.key) {
-        self
-          .drain_multipart_parts_in_batches(bucket_id, &uid)
-          .await?;
-        self.delete_cleanup_marker(&pair.key).await?;
+    let (mut cu_s, cu_e) = cleanup_upload_bucket_range(bucket_id);
+    loop {
+      if cu_s >= cu_e {
+        break;
       }
+      let pending_ups = kv
+        .scan(
+          &KeyRange::forward(cu_s, cu_e.clone(), DELETE_BATCH_LIMIT),
+          None,
+          None,
+        )
+        .await?;
+      if pending_ups.is_empty() {
+        break;
+      }
+      let batch_len = pending_ups.len();
+      let mut last_key = Vec::new();
+      for pair in pending_ups {
+        last_key = pair.key.clone();
+        if let Some((_, uid)) = decode_cleanup_upload_key(&pair.key) {
+          self
+            .drain_multipart_parts_in_batches(bucket_id, &uid)
+            .await?;
+          self.delete_cleanup_marker(&pair.key).await?;
+        }
+      }
+      if batch_len < DELETE_BATCH_LIMIT {
+        break;
+      }
+      last_key.push(0);
+      cu_s = last_key;
     }
     self
       .delete_cleanup_marker(&cleanup_bucket_key(bucket_id))
@@ -370,34 +386,113 @@ impl<
   }
 
   /// Re-runs idempotent post-commit part and retired-bucket cleanups recorded in KV markers.
+  ///
+  /// Paginates through all pending markers and isolates per-item failures so one corrupt or
+  /// transiently failing entry does not starve subsequent uploads or retired buckets.
   pub async fn sweep_pending_cleanups(&self, bucket_id: Option<u64>) -> S3Result<usize> {
     let kv = self.plane.store();
     let mut swept = 0usize;
-    let (us, ue) = match bucket_id {
+    let mut first_err: Option<S3Error> = None;
+
+    let (mut us, ue) = match bucket_id {
       Some(bid) => cleanup_upload_bucket_range(bid),
       None => cleanup_upload_all_range(),
     };
-    let pending_uploads = kv
-      .scan(&KeyRange::forward(us, ue, DELETE_BATCH_LIMIT), None, None)
-      .await?;
-    for pair in pending_uploads {
-      if let Some((bid, uid)) = decode_cleanup_upload_key(&pair.key) {
-        self.drain_multipart_parts_in_batches(bid, &uid).await?;
-        self.delete_cleanup_marker(&pair.key).await?;
-        swept += 1;
+    loop {
+      if us >= ue {
+        break;
       }
+      let pending_uploads = kv
+        .scan(
+          &KeyRange::forward(us, ue.clone(), DELETE_BATCH_LIMIT),
+          None,
+          None,
+        )
+        .await?;
+      if pending_uploads.is_empty() {
+        break;
+      }
+      let batch_len = pending_uploads.len();
+      let mut last_key = Vec::new();
+      for pair in pending_uploads {
+        last_key = pair.key.clone();
+        if let Some((bid, uid)) = decode_cleanup_upload_key(&pair.key) {
+          let item_res: S3Result<()> = async {
+            self.drain_multipart_parts_in_batches(bid, &uid).await?;
+            self.delete_cleanup_marker(&pair.key).await
+          }
+          .await;
+          match item_res {
+            Ok(()) => swept += 1,
+            Err(err) => {
+              log::warn!(
+                "s3 sweep upload cleanup failed for bucket={} upload={}: {}",
+                bid,
+                uid,
+                err.message()
+              );
+              if first_err.is_none() {
+                first_err = Some(err);
+              }
+            }
+          }
+        }
+      }
+      if batch_len < DELETE_BATCH_LIMIT {
+        break;
+      }
+      last_key.push(0);
+      us = last_key;
     }
-    let (bs, be) = cleanup_bucket_all_range();
-    let pending_buckets = kv
-      .scan(&KeyRange::forward(bs, be, DELETE_BATCH_LIMIT), None, None)
-      .await?;
-    for pair in pending_buckets {
-      if let Some(bid) = decode_cleanup_bucket_key(&pair.key)
-        && bucket_id.is_none_or(|target| target == bid)
-      {
-        self.cleanup_retired_bucket(bid).await?;
-        swept += 1;
+
+    let (mut bs, be) = cleanup_bucket_all_range();
+    loop {
+      if bs >= be {
+        break;
       }
+      let pending_buckets = kv
+        .scan(
+          &KeyRange::forward(bs, be.clone(), DELETE_BATCH_LIMIT),
+          None,
+          None,
+        )
+        .await?;
+      if pending_buckets.is_empty() {
+        break;
+      }
+      let batch_len = pending_buckets.len();
+      let mut last_key = Vec::new();
+      for pair in pending_buckets {
+        last_key = pair.key.clone();
+        if let Some(bid) = decode_cleanup_bucket_key(&pair.key)
+          && bucket_id.is_none_or(|target| target == bid)
+        {
+          match self.cleanup_retired_bucket(bid).await {
+            Ok(()) => swept += 1,
+            Err(err) => {
+              log::warn!(
+                "s3 sweep retired bucket cleanup failed for bucket={}: {}",
+                bid,
+                err.message()
+              );
+              if first_err.is_none() {
+                first_err = Some(err);
+              }
+            }
+          }
+        }
+      }
+      if batch_len < DELETE_BATCH_LIMIT {
+        break;
+      }
+      last_key.push(0);
+      bs = last_key;
+    }
+
+    if swept == 0
+      && let Some(err) = first_err
+    {
+      return Err(err);
     }
     Ok(swept)
   }

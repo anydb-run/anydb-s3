@@ -138,6 +138,9 @@ pub struct S3GatewayCfg {
   /// Window size in bytes for multi-window streaming `Range` reads.
   pub stream_range_window_bytes: u64,
   /// Interval for background `sweep_pending_cleanups` runs (`None` disables background sweeps).
+  ///
+  /// In multi-core deployments only the designated coordinator core should set `Some(interval)`;
+  /// non-coordinator worker cores should set `None` to avoid redundant full-range scans.
   pub cleanup_sweep_interval: Option<Duration>,
 }
 
@@ -615,23 +618,35 @@ impl<
     self.gateway.store()
   }
 
-  /// Serves incoming S3 HTTP/1.1 connections until `stop` triggers.
+  /// Returns a clone of the underlying HTTP server shutdown latch.
+  #[must_use]
+  pub fn shutdown_flag(&self) -> ShutdownFlag {
+    self.flag.clone()
+  }
+
+  /// Serves incoming S3 HTTP/1.1 connections until `stop` or the server shutdown latch triggers.
   pub async fn serve(self) -> IoResult<()> {
     let flag_bridge = self.flag;
-    let sweep_stop = self.stop.clone();
+    let sweep_stop = Shutdown::new();
+    let task_stop = sweep_stop.clone();
+    let bridge_stop = sweep_stop.clone();
     let stop = self.stop;
-    spawn_local(async move {
-      stop.wait().await;
-      flag_bridge.set();
-    })
-    .detach();
+    let bridge_task = spawn_local(async move {
+      if matches!(
+        hio::select(stop.wait(), bridge_stop.wait()).await,
+        hio::Either::Left(())
+      ) {
+        flag_bridge.set();
+        bridge_stop.trigger();
+      }
+    });
     let sweep_task = self.gateway.cfg.cleanup_sweep_interval.map(|interval| {
       let sweep_store = Rc::clone(&self.gateway.store);
       let step = interval.max(Duration::from_millis(1));
       spawn_local(async move {
         loop {
           if matches!(
-            hio::select(sweep_stop.wait(), sleep(step)).await,
+            hio::select(task_stop.wait(), sleep(step)).await,
             hio::Either::Left(())
           ) {
             break;
@@ -644,8 +659,14 @@ impl<
     });
     let router = Router::with_state(self.gateway).layer(S3Layer);
     let res = self.server.serve(router).await;
-    if let Some(task) = sweep_task {
-      let _ = task.await;
+    sweep_stop.trigger();
+    if let Err(err) = bridge_task.await {
+      log::warn!("s3 shutdown bridge task failed: {err}");
+    }
+    if let Some(task) = sweep_task
+      && let Err(err) = task.await
+    {
+      log::warn!("s3 background cleanup sweep task failed: {err}");
     }
     res
   }
