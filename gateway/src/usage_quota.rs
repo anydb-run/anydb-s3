@@ -10,13 +10,12 @@ use std::rc::Rc;
 use anydb_spi_kv::KeyVersion;
 use ihash::HashMap;
 
+use crate::error::{S3ErrCode, S3Error, S3Result};
 pub use crate::usage_acc::{
   DEFAULT_USAGE_FLUSH_THRESHOLD, DEFAULT_USAGE_HARD_CAP, NoopQuotaLease, NoopUsageSink,
   QuotaLeaseGrant, QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageAccumulator,
   S3UsageBucketKey, S3UsageCounters, S3UsageFlushEntry, S3UsageSink, USAGE_HOUR_MS,
 };
-
-use crate::error::{S3ErrCode, S3Error, S3Result};
 
 #[derive(Debug, Clone, Copy)]
 struct QuotaEntry {
@@ -35,8 +34,7 @@ struct QuotaEntry {
 impl QuotaEntry {
   #[inline]
   const fn active_lease_epoch(&self, now_ms: u64) -> Option<u64> {
-    if self.lease_epoch > 0
-      && (self.lease_expires_at_ms == 0 || now_ms < self.lease_expires_at_ms)
+    if self.lease_epoch > 0 && (self.lease_expires_at_ms == 0 || now_ms < self.lease_expires_at_ms)
     {
       Some(self.lease_epoch)
     } else {
@@ -157,7 +155,7 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
         let (db, dobj) = inflight.as_ref().map_or((0, 0), |i| {
           i.commits
             .iter()
-            .filter(|(ts, _, _)| *ts > snapshot_ts)
+            .filter(|(ts, ..)| *ts > snapshot_ts)
             .fold((0i64, 0i64), |(acc_b, acc_o), &(_, b, o)| {
               (acc_b.saturating_add(b), acc_o.saturating_add(o))
             })
@@ -193,10 +191,7 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
   fn abort_seed(&self, key: QuotaScopeKey) {
     let waiters = {
       let mut st = self.state.borrow_mut();
-      let waiters = st
-        .seeding
-        .remove(&key)
-        .map_or_else(Vec::new, |i| i.waiters);
+      let waiters = st.seeding.remove(&key).map_or_else(Vec::new, |i| i.waiters);
       if !st.entries.contains_key(&key) {
         st.scope_gen.remove(&key);
       }
@@ -216,7 +211,12 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     committed_objs: u64,
   ) {
     let mut st = self.state.borrow_mut();
-    let next_gen = st.scope_gen.get(&key).copied().unwrap_or(0).saturating_add(1);
+    let next_gen = st
+      .scope_gen
+      .get(&key)
+      .copied()
+      .unwrap_or(0)
+      .saturating_add(1);
     st.scope_gen.insert(key, next_gen);
     if let Some(existing) = st.entries.get_mut(&key) {
       existing.cfg = cfg;
@@ -243,7 +243,12 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
   pub fn notify_quota_updated(&self, key: QuotaScopeKey, cfg: S3BucketQuotaCfg) {
     let mut st = self.state.borrow_mut();
     if st.entries.contains_key(&key) || st.seeding.contains_key(&key) {
-      let next_gen = st.scope_gen.get(&key).copied().unwrap_or(0).saturating_add(1);
+      let next_gen = st
+        .scope_gen
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1);
       st.scope_gen.insert(key, next_gen);
     }
     if let Some(existing) = st.entries.get_mut(&key) {
@@ -278,7 +283,12 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     let removed = {
       let mut st = self.state.borrow_mut();
       if st.seeding.contains_key(&key) {
-        let next_gen = st.scope_gen.get(&key).copied().unwrap_or(0).saturating_add(1);
+        let next_gen = st
+          .scope_gen
+          .get(&key)
+          .copied()
+          .unwrap_or(0)
+          .saturating_add(1);
         st.scope_gen.insert(key, next_gen);
       } else {
         st.scope_gen.remove(&key);
@@ -328,7 +338,10 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
       let (need_b, need_o, need_acquire) = {
         let mut st = self.state.borrow_mut();
         let entry = st.entries.get_mut(&key).ok_or_else(|| {
-          S3Error::new(S3ErrCode::InternalError, "quota entry must be seeded before reserve")
+          S3Error::new(
+            S3ErrCode::InternalError,
+            "quota entry must be seeded before reserve",
+          )
         })?;
         if entry.lease_expires_at_ms > 0 && now_ms >= entry.lease_expires_at_ms {
           entry.leased_bytes_avail = 0;
@@ -371,14 +384,16 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
               if let Some(old_epoch) = entry.active_lease_epoch(now_ms)
                 && (entry.leased_bytes_avail > 0 || entry.leased_objs_avail > 0)
               {
-                release_credit = Some((entry.leased_bytes_avail, entry.leased_objs_avail, old_epoch));
+                release_credit =
+                  Some((entry.leased_bytes_avail, entry.leased_objs_avail, old_epoch));
               }
               entry.leased_bytes_avail = grant.granted_bytes;
               entry.leased_objs_avail = grant.granted_objs;
               entry.lease_epoch = grant.lease_epoch;
               entry.lease_expires_at_ms = grant.expires_at_ms;
             } else if grant.lease_epoch == entry.lease_epoch {
-              entry.leased_bytes_avail = entry.leased_bytes_avail.saturating_add(grant.granted_bytes);
+              entry.leased_bytes_avail =
+                entry.leased_bytes_avail.saturating_add(grant.granted_bytes);
               entry.leased_objs_avail = entry.leased_objs_avail.saturating_add(grant.granted_objs);
               entry.lease_expires_at_ms = entry.lease_expires_at_ms.max(grant.expires_at_ms);
             } else {
@@ -402,9 +417,10 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
       }
 
       let mut st = self.state.borrow_mut();
-      let entry = st.entries.get_mut(&key).ok_or_else(|| {
-        S3Error::new(S3ErrCode::InternalError, "quota entry missing after lease")
-      })?;
+      let entry = st
+        .entries
+        .get_mut(&key)
+        .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "quota entry missing after lease"))?;
       if entry.lease_expires_at_ms > 0 && now_ms >= entry.lease_expires_at_ms {
         entry.leased_bytes_avail = 0;
         entry.leased_objs_avail = 0;
@@ -457,7 +473,10 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
 
     let mut st = self.state.borrow_mut();
     let entry = st.entries.get_mut(&key).ok_or_else(|| {
-      S3Error::new(S3ErrCode::InternalError, "quota entry must be seeded before reserve")
+      S3Error::new(
+        S3ErrCode::InternalError,
+        "quota entry must be seeded before reserve",
+      )
     })?;
     if entry.cfg.max_logical_bytes > 0
       && entry
@@ -551,7 +570,10 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
           } else {
             0
           };
-          if L::USE_LEASES && (freed_b > 0 || freed_o > 0) && let Some(ep) = active_epoch {
+          if L::USE_LEASES
+            && (freed_b > 0 || freed_o > 0)
+            && let Some(ep) = active_epoch
+          {
             release_pool = Some((freed_b, freed_o, ep));
           }
         }

@@ -104,7 +104,11 @@ pub fn render_list_object_versions(spec: &ListVersionsXml<'_>) -> String {
     out.push_str("<EncodingType>url</EncodingType>");
   }
   if let Some(delim) = spec.delimiter {
-    let _ = write!(out, "<Delimiter>{}</Delimiter>", opt_url_esc(delim, spec.url_encode));
+    let _ = write!(
+      out,
+      "<Delimiter>{}</Delimiter>",
+      opt_url_esc(delim, spec.url_encode)
+    );
   }
   let _ = write!(
     out,
@@ -113,10 +117,18 @@ pub fn render_list_object_versions(spec: &ListVersionsXml<'_>) -> String {
   );
   if spec.is_truncated {
     if let Some(nkm) = spec.next_key_marker {
-      let _ = write!(out, "<NextKeyMarker>{}</NextKeyMarker>", opt_url_esc(nkm, spec.url_encode));
+      let _ = write!(
+        out,
+        "<NextKeyMarker>{}</NextKeyMarker>",
+        opt_url_esc(nkm, spec.url_encode)
+      );
     }
     if let Some(nvm) = spec.next_version_id_marker {
-      let _ = write!(out, "<NextVersionIdMarker>{}</NextVersionIdMarker>", escape_xml(nvm));
+      let _ = write!(
+        out,
+        "<NextVersionIdMarker>{}</NextVersionIdMarker>",
+        escape_xml(nvm)
+      );
     }
   }
   for item in spec.item_li {
@@ -170,7 +182,11 @@ pub fn render_object_attributes(
     ibuf.format(size_byte),
   );
   if let Some((tag_name, val)) = checksum_tag_val {
-    let _ = write!(out, "<Checksum><{tag_name}>{}</{tag_name}></Checksum>", escape_xml(val));
+    let _ = write!(
+      out,
+      "<Checksum><{tag_name}>{}</{tag_name}></Checksum>",
+      escape_xml(val)
+    );
   }
   if parts_count > 0 {
     let _ = write!(
@@ -229,7 +245,8 @@ pub fn parse_notification_xml(bucket: &str, raw: &[u8]) -> S3Result<BucketNotifi
     ("TopicConfiguration", "Topic"),
   ] {
     for block in iter_tag_blocks(text, cfg_tag)? {
-      let id = first_tag_text(block, "Id")?.unwrap_or_else(|| format!("rule-{}", rule_li.len() + 1));
+      let id =
+        first_tag_text(block, "Id")?.unwrap_or_else(|| format!("rule-{}", rule_li.len() + 1));
       let Some(raw_target) = first_tag_text(block, target_tag)? else {
         return Err(S3Error::new(
           S3ErrCode::MalformedXml,

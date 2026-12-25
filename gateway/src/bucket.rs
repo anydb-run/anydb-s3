@@ -13,10 +13,10 @@ use anydb_tenant::{CAP_TENANT_ADMIN, RESOURCE_ACTIVE, ResourceArgs};
 use hio::srv::{Response, StatusCode};
 
 use crate::{
-  auth::{CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, refresh_tenant_state},
-  bucket_cfg::{
-    BucketVersioningState, CFG_OBJECT_LOCK, CFG_VERSIONING, ObjectLockConfig,
+  auth::{
+    CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, refresh_tenant_state,
   },
+  bucket_cfg::{BucketVersioningState, CFG_OBJECT_LOCK, CFG_VERSIONING, ObjectLockConfig},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, RETENTION_NONE, S3Store,
@@ -192,10 +192,7 @@ impl<
         .await?;
     }
 
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("location", format!("/{bucket}")),
-    )
+    Ok(Response::new(StatusCode::OK).header("location", format!("/{bucket}")))
   }
 
   /// `HEAD /{bucket}` — checks bucket existence and read authorization.
@@ -255,7 +252,9 @@ impl<
         txn.delete(pair.key.clone())?;
         if let Ok(up) = icode::decode::<MultipartUploadRecord>(&pair.val) {
           let (ps, pe) = mp_part_range(res.resource_id, &up.upload_id);
-          let parts = kv.scan(&KeyRange::forward(ps, pe, 10_000), None, None).await?;
+          let parts = kv
+            .scan(&KeyRange::forward(ps, pe, 10_000), None, None)
+            .await?;
           for p in parts {
             push_unique_fence(kv, &mut fence_li, &p.key)?;
             txn.delete(p.key)?;
@@ -302,7 +301,10 @@ impl<
         continue;
       };
       let (prefix_pat, kind) = rest.split_once('#').unwrap_or((rest, ""));
-      let prefix = prefix_pat.strip_suffix('*').unwrap_or(prefix_pat).to_owned();
+      let prefix = prefix_pat
+        .strip_suffix('*')
+        .unwrap_or(prefix_pat)
+        .to_owned();
       let event = match kind {
         "put" => EVENT_OBJECT_CREATED_PUT,
         "complete_multipart" => EVENT_OBJECT_CREATED_COMPLETE_MULTIPART,

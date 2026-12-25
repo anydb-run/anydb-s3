@@ -360,7 +360,13 @@ pub trait S3QuotaLeaseSpi {
   ) -> impl Future<Output = S3Result<Option<QuotaLeaseGrant>>>;
 
   /// Returns unused or newly freed credit (`unused_bytes`, `unused_objs`) back to the lease pool.
-  fn release_lease(&self, key: QuotaScopeKey, unused_bytes: u64, unused_objs: u64, lease_epoch: u64);
+  fn release_lease(
+    &self,
+    key: QuotaScopeKey,
+    unused_bytes: u64,
+    unused_objs: u64,
+    lease_epoch: u64,
+  );
 
   /// Current clock in epoch milliseconds used to validate lease expiration on drop/commit.
   fn now_ms(&self) -> u64 {

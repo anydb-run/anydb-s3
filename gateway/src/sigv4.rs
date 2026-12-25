@@ -47,8 +47,12 @@ pub fn parse_amz_date(raw: &str) -> S3Result<i64> {
   let second = raw[13..15]
     .parse::<u8>()
     .map_err(|_| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid second"))?;
-  unix_secs_from_utc(year, month, day, hour, minute, second)
-    .ok_or_else(|| S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid UTC calendar date"))
+  unix_secs_from_utc(year, month, day, hour, minute, second).ok_or_else(|| {
+    S3Error::new(
+      S3ErrCode::AuthorizationHeaderMalformed,
+      "invalid UTC calendar date",
+    )
+  })
 }
 
 struct SigV4Parts<'a> {
@@ -122,7 +126,10 @@ fn split_credential_scope(raw: &str) -> S3Result<(&str, &str, &str)> {
   Ok((access_key, date, region))
 }
 
-fn canonical_query_string(raw_pairs: &[(String, String)], exclude_signature: bool) -> S3Result<String> {
+fn canonical_query_string(
+  raw_pairs: &[(String, String)],
+  exclude_signature: bool,
+) -> S3Result<String> {
   let mut encoded = Vec::with_capacity(raw_pairs.len());
   for (k_raw, v_raw) in raw_pairs {
     let k_dec = percent_decode(k_raw)?;
@@ -181,11 +188,7 @@ fn canonical_headers_from_ctx<S>(ctx: &Ctx<S>, signed_headers: &str) -> S3Result
   let mut normalized_names = Vec::with_capacity(hdr_names.len());
   for name in &mut hdr_names {
     let lower = name.to_ascii_lowercase();
-    let vals: Vec<String> = ctx
-      .head()
-      .header_all(&lower)
-      .map(collapse_ows)
-      .collect();
+    let vals: Vec<String> = ctx.head().header_all(&lower).map(collapse_ows).collect();
     if vals.is_empty() {
       return Err(S3Error::new(
         S3ErrCode::SignatureDoesNotMatch,
@@ -312,7 +315,10 @@ fn decode_aws_chunked(
         "AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{prev_sig}\n{EMPTY_SHA256_HEX}\n{chunk_hash}"
       );
       let expected = hex_lower(&hmac_sha256(k_signing, sts.as_bytes()));
-      if !ct_eq(expected.as_bytes(), provided_sig.to_ascii_lowercase().as_bytes()) {
+      if !ct_eq(
+        expected.as_bytes(),
+        provided_sig.to_ascii_lowercase().as_bytes(),
+      ) {
         return Err(S3Error::new(
           S3ErrCode::SignatureDoesNotMatch,
           "aws-chunked chunk signature mismatch",
@@ -370,16 +376,28 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
       ));
     }
     let cred = query.get("X-Amz-Credential").ok_or_else(|| {
-      S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "missing X-Amz-Credential")
+      S3Error::new(
+        S3ErrCode::AuthorizationHeaderMalformed,
+        "missing X-Amz-Credential",
+      )
     })?;
     let amz_date = query.get("X-Amz-Date").ok_or_else(|| {
-      S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "missing X-Amz-Date")
+      S3Error::new(
+        S3ErrCode::AuthorizationHeaderMalformed,
+        "missing X-Amz-Date",
+      )
     })?;
     let expires_raw = query.get("X-Amz-Expires").ok_or_else(|| {
-      S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "missing X-Amz-Expires")
+      S3Error::new(
+        S3ErrCode::AuthorizationHeaderMalformed,
+        "missing X-Amz-Expires",
+      )
     })?;
     let expires_sec = expires_raw.parse::<u64>().map_err(|_| {
-      S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "invalid X-Amz-Expires")
+      S3Error::new(
+        S3ErrCode::AuthorizationHeaderMalformed,
+        "invalid X-Amz-Expires",
+      )
     })?;
     if expires_sec == 0 || expires_sec > MAX_PRESIGN_EXPIRES_SEC {
       return Err(S3Error::new(
@@ -388,10 +406,16 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
       ));
     }
     let signed_headers = query.get("X-Amz-SignedHeaders").ok_or_else(|| {
-      S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "missing X-Amz-SignedHeaders")
+      S3Error::new(
+        S3ErrCode::AuthorizationHeaderMalformed,
+        "missing X-Amz-SignedHeaders",
+      )
     })?;
     let signature = query.get("X-Amz-Signature").ok_or_else(|| {
-      S3Error::new(S3ErrCode::AuthorizationHeaderMalformed, "missing X-Amz-Signature")
+      S3Error::new(
+        S3ErrCode::AuthorizationHeaderMalformed,
+        "missing X-Amz-Signature",
+      )
     })?;
     let (access_key, date, region) = split_credential_scope(cred)?;
     SigV4Parts {
@@ -408,7 +432,10 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
     let (cred, signed_headers, signature) = parse_auth_header(auth_hdr)?;
     let (access_key, date, region) = split_credential_scope(cred)?;
     let amz_date = ctx.header("x-amz-date").ok_or_else(|| {
-      S3Error::new(S3ErrCode::MissingSecurityHeader, "missing x-amz-date header")
+      S3Error::new(
+        S3ErrCode::MissingSecurityHeader,
+        "missing x-amz-date header",
+      )
     })?;
     SigV4Parts {
       access_key,
@@ -438,7 +465,10 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
   if parts.presigned {
     let exp_i64 = i64::try_from(parts.expires_sec).unwrap_or(i64::MAX);
     if now > req_sec.saturating_add(exp_i64) {
-      return Err(S3Error::new(S3ErrCode::AccessDenied, "presigned request has expired"));
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "presigned request has expired",
+      ));
     }
   } else if let Some(skew) = max_skew_secs {
     let diff = now.abs_diff(req_sec);
@@ -467,7 +497,10 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
       String::from(STREAMING_UNSIGNED_TRAILER)
     } else {
       let computed = sha256_hex(ctx.body());
-      if !ct_eq(hdr_hash.to_ascii_lowercase().as_bytes(), computed.as_bytes()) {
+      if !ct_eq(
+        hdr_hash.to_ascii_lowercase().as_bytes(),
+        computed.as_bytes(),
+      ) {
         return Err(S3Error::new(
           S3ErrCode::ContentSha256Mismatch,
           "x-amz-content-sha256 does not match body digest",
@@ -492,9 +525,17 @@ pub(crate) async fn authenticate_sigv4_body<G, S: KvStore + CdcSource + Clone>(
   );
 
   let (tenant_id, principal, secret) = resolve_s3_credential(plane, parts.access_key).await?;
-  let expected_sig =
-    compute_sigv4_signature(&secret, parts.date, parts.region, parts.amz_date, &canonical_req);
-  if !ct_eq(expected_sig.as_bytes(), parts.signature.to_ascii_lowercase().as_bytes()) {
+  let expected_sig = compute_sigv4_signature(
+    &secret,
+    parts.date,
+    parts.region,
+    parts.amz_date,
+    &canonical_req,
+  );
+  if !ct_eq(
+    expected_sig.as_bytes(),
+    parts.signature.to_ascii_lowercase().as_bytes(),
+  ) {
     return Err(S3Error::new(
       S3ErrCode::SignatureDoesNotMatch,
       "SigV4 signature mismatch",
@@ -591,18 +632,21 @@ pub fn sign_sigv4_headers(req: &SigV4SignReq<'_>) -> S3Result<(String, String, S
 }
 
 /// Builds a SigV4 presigned query string (without leading `?`) for `method` and `path`.
-pub fn presign_sigv4_query(
-  req: &SigV4SignReq<'_>,
-  expires_sec: u64,
-) -> S3Result<String> {
+pub fn presign_sigv4_query(req: &SigV4SignReq<'_>, expires_sec: u64) -> S3Result<String> {
   let secs = now_secs();
   let (year, month, day, hour, minute, second, _) = utc_components_from_secs(secs);
   let date = format!("{year:04}{month:02}{day:02}");
   let amz_date = format!("{date}T{hour:02}{minute:02}{second:02}Z");
   let cred_raw = format!("{}/{date}/{}/s3/aws4_request", req.access_key, req.region);
   let raw_pairs = [
-    (String::from("X-Amz-Algorithm"), String::from("AWS4-HMAC-SHA256")),
-    (String::from("X-Amz-Credential"), uri_encode(&cred_raw, true)),
+    (
+      String::from("X-Amz-Algorithm"),
+      String::from("AWS4-HMAC-SHA256"),
+    ),
+    (
+      String::from("X-Amz-Credential"),
+      uri_encode(&cred_raw, true),
+    ),
     (String::from("X-Amz-Date"), amz_date.clone()),
     (String::from("X-Amz-Expires"), expires_sec.to_string()),
     (String::from("X-Amz-SignedHeaders"), String::from("host")),

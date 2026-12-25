@@ -71,7 +71,10 @@ async fn send_signed(
     raw.extend_from_slice(&buf[..n]);
   }
   let _ = stream.close().await;
-  let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("http head");
+  let head_end = raw
+    .windows(4)
+    .position(|w| w == b"\r\n\r\n")
+    .expect("http head");
   let head_str = from_utf8(&raw[..head_end]).expect("utf8");
   let mut lines = head_str.split("\r\n");
   let status = lines
@@ -135,10 +138,25 @@ async fn event_payload_escapes_json_special_chars_end_to_end() {
   });
   let host = addr.to_string();
 
-  assert_eq!(send_signed(addr, &host, "PUT", "/bkt", &ak, secret, b"").await.0, 200);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/bkt", &ak, secret, b"")
+      .await
+      .0,
+    200
+  );
   let notify_xml = br#"<NotificationConfiguration><CloudFunctionConfiguration><Id>n1</Id><Event>s3:ObjectCreated:*</Event><CloudFunction>/ops/handle</CloudFunction></CloudFunctionConfiguration></NotificationConfiguration>"#;
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/bkt?notification", &ak, secret, notify_xml).await.0,
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/bkt?notification",
+      &ak,
+      secret,
+      notify_xml
+    )
+    .await
+    .0,
     200
   );
   let (put_status, put_etag) = send_signed(

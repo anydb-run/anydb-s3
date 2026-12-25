@@ -4,7 +4,6 @@ use core::{fmt::Write as _, net::IpAddr};
 
 pub(crate) use anydb_base::now_ms;
 use anydb_base::now_us;
-
 use anydb_rel_sys::{CredentialRow, CredentialRowKey, GlobalRouteRow, GlobalRouteRowKey};
 use anydb_spi_kv::{CdcEvent, CdcOp, CdcSource, KvStore};
 use anydb_spi_rel::{IndexRange, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn};
@@ -106,10 +105,16 @@ pub fn percent_decode(raw: &str) -> S3Result<String> {
   while idx < bytes.len() {
     if bytes[idx] == b'%' {
       let Some(&hi) = bytes.get(idx + 1) else {
-        return Err(S3Error::new(S3ErrCode::InvalidUri, "truncated percent escape"));
+        return Err(S3Error::new(
+          S3ErrCode::InvalidUri,
+          "truncated percent escape",
+        ));
       };
       let Some(&lo) = bytes.get(idx + 2) else {
-        return Err(S3Error::new(S3ErrCode::InvalidUri, "truncated percent escape"));
+        return Err(S3Error::new(
+          S3ErrCode::InvalidUri,
+          "truncated percent escape",
+        ));
       };
       let hi_val = hex_nibble(hi)
         .ok_or_else(|| S3Error::new(S3ErrCode::InvalidUri, "invalid hex in percent escape"))?;
@@ -222,7 +227,10 @@ pub fn parse_s3_target(
   match trimmed.split_once('/') {
     Some((b_raw, k_raw)) => {
       if b_raw.is_empty() {
-        return Err(S3Error::new(S3ErrCode::InvalidBucketName, "empty bucket name"));
+        return Err(S3Error::new(
+          S3ErrCode::InvalidBucketName,
+          "empty bucket name",
+        ));
       }
       let bucket = percent_decode(b_raw)?;
       let key = if k_raw.is_empty() {
@@ -396,7 +404,10 @@ pub(crate) async fn resolve_s3_credential<S: KvStore + CdcSource + Clone>(
   plane.sync_gate_cdc().await?;
   let (tenant_id, lookup_key) = if let Some(ak) = decode_s3_access_key(access_key) {
     let tid = ak.tenant_id().ok_or_else(|| {
-      S3Error::new(S3ErrCode::InvalidAccessKeyId, "invalid tenant id in access key")
+      S3Error::new(
+        S3ErrCode::InvalidAccessKeyId,
+        "invalid tenant id in access key",
+      )
     })?;
     (tid, access_key)
   } else if let Some((principal, tenant_route)) = access_key.rsplit_once('@') {
@@ -409,7 +420,12 @@ pub(crate) async fn resolve_s3_credential<S: KvStore + CdcSource + Clone>(
     let tid = plane
       .resolve_tenant_name(tenant_route)
       .await?
-      .ok_or_else(|| S3Error::new(S3ErrCode::InvalidAccessKeyId, "unknown tenant in access key"))?;
+      .ok_or_else(|| {
+        S3Error::new(
+          S3ErrCode::InvalidAccessKeyId,
+          "unknown tenant in access key",
+        )
+      })?;
     (tid, principal)
   } else {
     let rtxn = plane

@@ -146,7 +146,10 @@ impl<
     if !sse_c_alg.is_empty() {
       resp = resp
         .header("x-amz-server-side-encryption-customer-algorithm", sse_c_alg)
-        .header("x-amz-server-side-encryption-customer-key-md5", sse_c_key_md5);
+        .header(
+          "x-amz-server-side-encryption-customer-key-md5",
+          sse_c_key_md5,
+        );
     }
     Ok(resp)
   }
@@ -194,7 +197,11 @@ impl<
           "SSE-C key does not match CreateMultipartUpload",
         ));
       }
-      sealed_buf = seal_sse_c(&ssec.key, &ssec_part_aad(bucket_id, upload_id, part_number), data)?;
+      sealed_buf = seal_sse_c(
+        &ssec.key,
+        &ssec_part_aad(bucket_id, upload_id, part_number),
+        data,
+      )?;
       &sealed_buf
     } else {
       if req_ssec.is_some() {
@@ -263,9 +270,15 @@ impl<
         }
         None => None,
       };
-      let _up_still = txn.get(&mp_upload_key(bucket_id, upload_id), None).await?.ok_or_else(
-        || S3Error::new(S3ErrCode::NoSuchUpload, "multipart upload aborted or completed"),
-      )?;
+      let _up_still = txn
+        .get(&mp_upload_key(bucket_id, upload_id), None)
+        .await?
+        .ok_or_else(|| {
+          S3Error::new(
+            S3ErrCode::NoSuchUpload,
+            "multipart upload aborted or completed",
+          )
+        })?;
       push_unique_fence(kv, &mut fence_li, &pkey)?;
       txn.put(pkey, icode::encode(&part_rec))?;
       txn.commit(&fence_li, None).await?;
@@ -285,8 +298,14 @@ impl<
         }
         if !up.sse_c_alg.is_empty() {
           resp = resp
-            .header("x-amz-server-side-encryption-customer-algorithm", up.sse_c_alg)
-            .header("x-amz-server-side-encryption-customer-key-md5", up.sse_c_key_md5);
+            .header(
+              "x-amz-server-side-encryption-customer-algorithm",
+              up.sse_c_alg,
+            )
+            .header(
+              "x-amz-server-side-encryption-customer-key-md5",
+              up.sse_c_key_md5,
+            );
         }
         Ok(resp)
       }
@@ -474,7 +493,8 @@ impl<
         let final_ok = scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?;
         new_obj_key = Some(final_ok.clone());
         let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
-        let init = StreamPutInit::new(final_ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
+        let init =
+          StreamPutInit::new(final_ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
         let part_idx = RefCell::new(0usize);
         let pending = RefCell::new(Vec::<u8>::new());
         let pending_off = RefCell::new(0usize);
@@ -671,8 +691,14 @@ impl<
         }
         if !upload.sse_c_alg.is_empty() {
           resp = resp
-            .header("x-amz-server-side-encryption-customer-algorithm", upload.sse_c_alg)
-            .header("x-amz-server-side-encryption-customer-key-md5", upload.sse_c_key_md5);
+            .header(
+              "x-amz-server-side-encryption-customer-algorithm",
+              upload.sse_c_alg,
+            )
+            .header(
+              "x-amz-server-side-encryption-customer-key-md5",
+              upload.sse_c_key_md5,
+            );
         }
         Ok(resp)
       }

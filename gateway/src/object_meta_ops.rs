@@ -12,8 +12,8 @@ use crate::{
   checksum::verify_content_md5,
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    ObjectExtraMeta, ObjectVersionMeta, S3Store, extra_meta_key, format_etag_str,
-    push_unique_fence, version_meta_key,
+    ObjectExtraMeta, ObjectVersionMeta, RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE,
+    S3Store, extra_meta_key, format_etag_str, push_unique_fence, version_meta_key,
   },
   object::validate_object_key,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -24,8 +24,6 @@ use crate::{
   },
   xml_version::render_object_attributes,
 };
-
-use crate::meta::{RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE};
 
 struct TargetVersion {
   cur: ObjectCurrentRecord,
@@ -81,7 +79,11 @@ impl<
         })
       }
       None => {
-        if self.latest_is_delete_marker(bucket_id, key).await?.is_some() {
+        if self
+          .latest_is_delete_marker(bucket_id, key)
+          .await?
+          .is_some()
+        {
           return Err(S3Error::new(
             S3ErrCode::MethodNotAllowed,
             "latest version is a delete marker",
@@ -401,17 +403,16 @@ impl<
     } else {
       format!("{:016x}{:016x}", target.cur.etag, 0u64)
     };
-    let checksum_pair = (target.extra.checksum_alg != 0
-      && !target.extra.checksum_b64.is_empty())
-    .then(|| {
-      let tag = match target.extra.checksum_alg {
-        1 => "ChecksumCRC32",
-        2 => "ChecksumCRC32C",
-        3 => "ChecksumSHA1",
-        _ => "ChecksumSHA256",
-      };
-      (tag, target.extra.checksum_b64.as_str())
-    });
+    let checksum_pair = (target.extra.checksum_alg != 0 && !target.extra.checksum_b64.is_empty())
+      .then(|| {
+        let tag = match target.extra.checksum_alg {
+          1 => "ChecksumCRC32",
+          2 => "ChecksumCRC32C",
+          3 => "ChecksumSHA1",
+          _ => "ChecksumSHA256",
+        };
+        (tag, target.extra.checksum_b64.as_str())
+      });
     let xml = render_object_attributes(&etag_str, target.cur.size_byte, checksum_pair, parts_cnt);
     let mut resp = Response::new(StatusCode::OK)
       .header("content-type", "application/xml")

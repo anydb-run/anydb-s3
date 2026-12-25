@@ -160,7 +160,11 @@ impl<
         rows.push(rec);
       }
     }
-    rows.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.upload_id.cmp(&b.upload_id)));
+    rows.sort_by(|a, b| {
+      a.key
+        .cmp(&b.key)
+        .then_with(|| a.upload_id.cmp(&b.upload_id))
+    });
 
     let mut upload_li = Vec::new();
     let mut common_li = Vec::new();
@@ -219,8 +223,16 @@ impl<
       delimiter,
       key_marker,
       upload_id_marker,
-      next_key_marker: if is_truncated { next_km.as_deref() } else { None },
-      next_upload_id_marker: if is_truncated { next_uidm.as_deref() } else { None },
+      next_key_marker: if is_truncated {
+        next_km.as_deref()
+      } else {
+        None
+      },
+      next_upload_id_marker: if is_truncated {
+        next_uidm.as_deref()
+      } else {
+        None
+      },
       max_uploads,
       is_truncated,
       url_encode,

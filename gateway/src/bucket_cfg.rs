@@ -218,7 +218,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let _res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let xml = render_location_constraint();
     Ok(
@@ -235,7 +239,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(rec) = self
       .load_bucket_cfg::<TagSetRecord>(res.resource_id, CFG_TAGGING)
@@ -261,7 +269,11 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let tags = parse_tagging_xml(body)?;
     self
@@ -277,7 +289,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     self.delete_bucket_cfg(res.resource_id, CFG_TAGGING).await?;
     Ok(Response::new(StatusCode::NO_CONTENT))
@@ -286,7 +302,11 @@ impl<
   /// `GET /{bucket}?policy`
   pub async fn get_bucket_policy(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(rec) = self
       .load_bucket_cfg::<BucketPolicyRecord>(res.resource_id, CFG_POLICY)
@@ -312,7 +332,11 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let text = from_utf8(body)
       .map_err(|_| S3Error::new(S3ErrCode::MalformedPolicy, "policy must be UTF-8"))?
@@ -339,7 +363,9 @@ impl<
       policy_json: text.to_owned(),
       is_public,
     };
-    self.save_bucket_cfg(res.resource_id, CFG_POLICY, &rec).await?;
+    self
+      .save_bucket_cfg(res.resource_id, CFG_POLICY, &rec)
+      .await?;
     Ok(Response::new(StatusCode::NO_CONTENT))
   }
 
@@ -350,7 +376,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     self.delete_bucket_cfg(res.resource_id, CFG_POLICY).await?;
     Ok(Response::new(StatusCode::NO_CONTENT))
@@ -363,7 +393,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(rec) = self
       .load_bucket_cfg::<BucketPolicyRecord>(res.resource_id, CFG_POLICY)
@@ -392,7 +426,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(cfg) = self
       .load_bucket_cfg::<PublicAccessBlockConfig>(res.resource_id, CFG_PAB)
@@ -418,7 +456,11 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let cfg = parse_public_access_block_xml(body)?;
     self.save_bucket_cfg(res.resource_id, CFG_PAB, &cfg).await?;
@@ -432,7 +474,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     self.delete_bucket_cfg(res.resource_id, CFG_PAB).await?;
     Ok(Response::new(StatusCode::NO_CONTENT))
@@ -445,7 +491,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let state = self.load_versioning_state(res.resource_id).await?;
     Ok(
@@ -463,7 +513,11 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let next = parse_versioning_xml(body)?;
     if next == BucketVersioningState::Suspended
@@ -490,7 +544,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(cfg) = self
       .load_bucket_cfg::<LifecycleConfig>(res.resource_id, CFG_LIFECYCLE)
@@ -516,10 +574,16 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let cfg = parse_lifecycle_xml(body)?;
-    self.save_bucket_cfg(res.resource_id, CFG_LIFECYCLE, &cfg).await?;
+    self
+      .save_bucket_cfg(res.resource_id, CFG_LIFECYCLE, &cfg)
+      .await?;
     Ok(Response::new(StatusCode::OK))
   }
 
@@ -530,9 +594,15 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
-    self.delete_bucket_cfg(res.resource_id, CFG_LIFECYCLE).await?;
+    self
+      .delete_bucket_cfg(res.resource_id, CFG_LIFECYCLE)
+      .await?;
     Ok(Response::new(StatusCode::NO_CONTENT))
   }
 
@@ -543,7 +613,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(cfg) = self
       .load_bucket_cfg::<BucketEncryptionConfig>(res.resource_id, CFG_ENCRYPTION)
@@ -569,10 +643,16 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let cfg = parse_encryption_xml(body)?;
-    self.save_bucket_cfg(res.resource_id, CFG_ENCRYPTION, &cfg).await?;
+    self
+      .save_bucket_cfg(res.resource_id, CFG_ENCRYPTION, &cfg)
+      .await?;
     Ok(Response::new(StatusCode::OK))
   }
 
@@ -583,16 +663,26 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
-    self.delete_bucket_cfg(res.resource_id, CFG_ENCRYPTION).await?;
+    self
+      .delete_bucket_cfg(res.resource_id, CFG_ENCRYPTION)
+      .await?;
     Ok(Response::new(StatusCode::NO_CONTENT))
   }
 
   /// `GET /{bucket}?object-lock`
   pub async fn get_object_lock(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
     let Some(cfg) = self
       .load_bucket_cfg::<ObjectLockConfig>(res.resource_id, CFG_OBJECT_LOCK)
@@ -619,7 +709,11 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     if self.load_versioning_state(res.resource_id).await? != BucketVersioningState::Enabled {
       return Err(S3Error::new(
@@ -628,7 +722,9 @@ impl<
       ));
     }
     let cfg = parse_object_lock_xml(body)?;
-    self.save_bucket_cfg(res.resource_id, CFG_OBJECT_LOCK, &cfg).await?;
+    self
+      .save_bucket_cfg(res.resource_id, CFG_OBJECT_LOCK, &cfg)
+      .await?;
     Ok(Response::new(StatusCode::OK))
   }
 }

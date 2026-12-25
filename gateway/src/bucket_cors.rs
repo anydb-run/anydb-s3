@@ -25,9 +25,16 @@ impl<
   /// `GET /{bucket}?cors`
   pub async fn get_bucket_cors(&self, session: &AuthSession, bucket: &str) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_READ),
+      )
       .await?;
-    let Some(cfg) = self.load_bucket_cfg::<CorsConfig>(res.resource_id, CFG_CORS).await? else {
+    let Some(cfg) = self
+      .load_bucket_cfg::<CorsConfig>(res.resource_id, CFG_CORS)
+      .await?
+    else {
       return Err(S3Error::new(
         S3ErrCode::NoSuchCORSConfiguration,
         "CORS configuration does not exist",
@@ -48,10 +55,16 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     let cfg = parse_cors_xml(body)?;
-    self.save_bucket_cfg(res.resource_id, CFG_CORS, &cfg).await?;
+    self
+      .save_bucket_cfg(res.resource_id, CFG_CORS, &cfg)
+      .await?;
     Ok(Response::new(StatusCode::OK))
   }
 
@@ -62,7 +75,11 @@ impl<
     bucket: &str,
   ) -> S3Result<Response> {
     let res = self
-      .authorize_bucket(session, bucket, anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN))
+      .authorize_bucket(
+        session,
+        bucket,
+        anydb_spi_tenant::CapMask::from_raw(CAP_S3_ADMIN),
+      )
       .await?;
     self.delete_bucket_cfg(res.resource_id, CFG_CORS).await?;
     Ok(Response::new(StatusCode::NO_CONTENT))
@@ -90,16 +107,25 @@ impl<
     let (tenant_id, vhost_bucket) = self.resolve_preflight_tenant(ctx, base_domain).await?;
     let target = parse_s3_target(ctx.header("host"), ctx.head().path(), base_domain)?;
     let Some(bucket) = vhost_bucket.or(target.bucket) else {
-      return Err(S3Error::new(S3ErrCode::NoSuchBucket, "missing bucket in preflight"));
+      return Err(S3Error::new(
+        S3ErrCode::NoSuchBucket,
+        "missing bucket in preflight",
+      ));
     };
     let Some(res) = self
       .plane
       .resource_by_name(tenant_id, DEFAULT_BUCKET_NS, EngineId::S3.get(), &bucket)
       .await?
     else {
-      return Err(S3Error::new(S3ErrCode::NoSuchBucket, "bucket does not exist"));
+      return Err(S3Error::new(
+        S3ErrCode::NoSuchBucket,
+        "bucket does not exist",
+      ));
     };
-    let Some(cors) = self.load_bucket_cfg::<CorsConfig>(res.resource_id, CFG_CORS).await? else {
+    let Some(cors) = self
+      .load_bucket_cfg::<CorsConfig>(res.resource_id, CFG_CORS)
+      .await?
+    else {
       return Err(S3Error::new(
         S3ErrCode::AccessDenied,
         "CORS not configured on bucket",
@@ -107,7 +133,12 @@ impl<
     };
     let req_headers: Vec<&str> = ctx
       .header("access-control-request-headers")
-      .map(|h| h.split(',').map(str::trim).filter(|s| !s.is_empty()).collect())
+      .map(|h| {
+        h.split(',')
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .collect()
+      })
       .unwrap_or_default();
     let Some(rule) = match_cors_rule(&cors, origin, req_method, &req_headers) else {
       return Err(S3Error::new(
@@ -116,9 +147,18 @@ impl<
       ));
     };
     let mut resp = Response::new(StatusCode::OK)
-      .header("access-control-allow-origin", allow_origin_val(rule, origin))
-      .header("access-control-allow-methods", rule.allowed_methods.join(", "))
-      .header("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+      .header(
+        "access-control-allow-origin",
+        allow_origin_val(rule, origin),
+      )
+      .header(
+        "access-control-allow-methods",
+        rule.allowed_methods.join(", "),
+      )
+      .header(
+        "vary",
+        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+      );
     if !rule.allowed_headers.is_empty() {
       let allow_hdrs = if rule.allowed_headers.iter().any(|h| h == "*") {
         ctx
@@ -130,7 +170,10 @@ impl<
       resp = resp.header("access-control-allow-headers", allow_hdrs);
     }
     if !rule.expose_headers.is_empty() {
-      resp = resp.header("access-control-expose-headers", rule.expose_headers.join(", "));
+      resp = resp.header(
+        "access-control-expose-headers",
+        rule.expose_headers.join(", "),
+      );
     }
     if let Some(max_age) = rule.max_age_seconds {
       resp = resp.header("access-control-max-age", max_age.to_string());
@@ -168,10 +211,16 @@ impl<
     };
     if let Some(rule) = match_cors_rule(&cors, origin, method_str, &[]) {
       resp = resp
-        .header("access-control-allow-origin", allow_origin_val(rule, origin))
+        .header(
+          "access-control-allow-origin",
+          allow_origin_val(rule, origin),
+        )
         .header("vary", "Origin");
       if !rule.expose_headers.is_empty() {
-        resp = resp.header("access-control-expose-headers", rule.expose_headers.join(", "));
+        resp = resp.header(
+          "access-control-expose-headers",
+          rule.expose_headers.join(", "),
+        );
       }
     }
     Ok(resp)

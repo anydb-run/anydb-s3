@@ -18,14 +18,20 @@ use crate::{
 
 /// Parses `<CORSConfiguration>` XML.
 pub fn parse_cors_xml(raw: &[u8]) -> S3Result<CorsConfig> {
-  let text = from_utf8(raw)
-    .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "CORS XML must be UTF-8"))?;
+  let text =
+    from_utf8(raw).map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "CORS XML must be UTF-8"))?;
   if !text.contains("<CORSConfiguration") {
-    return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <CORSConfiguration>"));
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "missing <CORSConfiguration>",
+    ));
   }
   let blocks = iter_tag_blocks(text, "CORSRule")?;
   if blocks.is_empty() || blocks.len() > 100 {
-    return Err(S3Error::new(S3ErrCode::MalformedXml, "CORS requires 1..=100 CORSRule entries"));
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "CORS requires 1..=100 CORSRule entries",
+    ));
   }
   let mut rules = Vec::with_capacity(blocks.len());
   for block in blocks {
@@ -46,7 +52,10 @@ pub fn parse_cors_xml(raw: &[u8]) -> S3Result<CorsConfig> {
     }
     for m in &allowed_methods {
       if !matches!(m.as_str(), "GET" | "PUT" | "POST" | "DELETE" | "HEAD") {
-        return Err(S3Error::new(S3ErrCode::InvalidRequest, "unsupported CORS AllowedMethod"));
+        return Err(S3Error::new(
+          S3ErrCode::InvalidRequest,
+          "unsupported CORS AllowedMethod",
+        ));
       }
     }
     let allowed_headers = iter_tag_blocks(block, "AllowedHeader")?
@@ -116,16 +125,25 @@ pub fn parse_tagging_xml(raw: &[u8]) -> S3Result<Vec<(String, String)>> {
   let text = from_utf8(raw)
     .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "Tagging XML must be UTF-8"))?;
   if !text.contains("<Tagging") {
-    return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <Tagging> root"));
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "missing <Tagging> root",
+    ));
   }
   let blocks = iter_tag_blocks(text, "Tag")?;
   if blocks.len() > 50 {
-    return Err(S3Error::new(S3ErrCode::InvalidTag, "too many tags (max 50)"));
+    return Err(S3Error::new(
+      S3ErrCode::InvalidTag,
+      "too many tags (max 50)",
+    ));
   }
   let mut tags = Vec::with_capacity(blocks.len());
   for block in blocks {
     let Some(k) = first_tag_text(block, "Key")? else {
-      return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <Key> inside <Tag>"));
+      return Err(S3Error::new(
+        S3ErrCode::MalformedXml,
+        "missing <Key> inside <Tag>",
+      ));
     };
     let v = first_tag_text(block, "Value")?.unwrap_or_default();
     validate_tag_kv(&k, &v, &tags)?;
@@ -151,7 +169,10 @@ pub fn parse_tagging_header(raw: &str) -> S3Result<Vec<(String, String)>> {
     tags.push((k, v));
   }
   if tags.len() > 10 {
-    return Err(S3Error::new(S3ErrCode::InvalidTag, "object supports at most 10 tags"));
+    return Err(S3Error::new(
+      S3ErrCode::InvalidTag,
+      "object supports at most 10 tags",
+    ));
   }
   Ok(tags)
 }
@@ -191,8 +212,12 @@ pub fn render_tagging_xml(tags: &[(String, String)]) -> String {
 
 /// Parses `<PublicAccessBlockConfiguration>` XML.
 pub fn parse_public_access_block_xml(raw: &[u8]) -> S3Result<PublicAccessBlockConfig> {
-  let text = from_utf8(raw)
-    .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "PublicAccessBlock XML must be UTF-8"))?;
+  let text = from_utf8(raw).map_err(|_| {
+    S3Error::new(
+      S3ErrCode::MalformedXml,
+      "PublicAccessBlock XML must be UTF-8",
+    )
+  })?;
   if !text.contains("<PublicAccessBlockConfiguration") {
     return Err(S3Error::new(
       S3ErrCode::MalformedXml,
@@ -204,7 +229,10 @@ pub fn parse_public_access_block_xml(raw: &[u8]) -> S3Result<PublicAccessBlockCo
       Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
       Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
       None => Ok(false),
-      _ => Err(S3Error::new(S3ErrCode::MalformedXml, "invalid boolean in PublicAccessBlock")),
+      _ => Err(S3Error::new(
+        S3ErrCode::MalformedXml,
+        "invalid boolean in PublicAccessBlock",
+      )),
     }
   };
   Ok(PublicAccessBlockConfig {
@@ -283,21 +311,35 @@ pub fn parse_lifecycle_xml(raw: &[u8]) -> S3Result<LifecycleConfig> {
   }
   let blocks = iter_tag_blocks(text, "Rule")?;
   if blocks.is_empty() || blocks.len() > 1_000 {
-    return Err(S3Error::new(S3ErrCode::MalformedXml, "Lifecycle requires 1..=1000 Rules"));
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "Lifecycle requires 1..=1000 Rules",
+    ));
   }
   let mut rules = Vec::with_capacity(blocks.len());
   for (idx, block) in blocks.into_iter().enumerate() {
     let id = first_tag_text(block, "ID")?.unwrap_or_else(|| format!("rule-{}", idx + 1));
     if id.len() > 255 {
-      return Err(S3Error::new(S3ErrCode::InvalidArgument, "Lifecycle rule ID > 255 chars"));
+      return Err(S3Error::new(
+        S3ErrCode::InvalidArgument,
+        "Lifecycle rule ID > 255 chars",
+      ));
     }
     if rules.iter().any(|r: &LifecycleRule| r.id == id) {
-      return Err(S3Error::new(S3ErrCode::InvalidArgument, "duplicate Lifecycle rule ID"));
+      return Err(S3Error::new(
+        S3ErrCode::InvalidArgument,
+        "duplicate Lifecycle rule ID",
+      ));
     }
     let enabled = match first_tag_text(block, "Status")?.as_deref() {
       Some("Enabled") => true,
       Some("Disabled") => false,
-      _ => return Err(S3Error::new(S3ErrCode::MalformedXml, "Lifecycle Status must be Enabled or Disabled")),
+      _ => {
+        return Err(S3Error::new(
+          S3ErrCode::MalformedXml,
+          "Lifecycle Status must be Enabled or Disabled",
+        ));
+      }
     };
     let prefix = if let Some(filter) = iter_tag_blocks(block, "Filter")?.first() {
       first_tag_text(filter, "Prefix")?.unwrap_or_default()
@@ -313,13 +355,19 @@ pub fn parse_lifecycle_xml(raw: &[u8]) -> S3Result<LifecycleConfig> {
           .parse::<u32>()
           .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid Expiration Days"))?;
         if d == 0 {
-          return Err(S3Error::new(S3ErrCode::InvalidArgument, "Expiration Days must be >= 1"));
+          return Err(S3Error::new(
+            S3ErrCode::InvalidArgument,
+            "Expiration Days must be >= 1",
+          ));
         }
         expiration_days = Some(d);
       }
       if let Some(date_str) = first_tag_text(exp, "Date")? {
         if parse_http_or_iso_secs(&date_str).is_none() {
-          return Err(S3Error::new(S3ErrCode::InvalidArgument, "invalid Expiration ISO-8601 Date"));
+          return Err(S3Error::new(
+            S3ErrCode::InvalidArgument,
+            "invalid Expiration ISO-8601 Date",
+          ));
         }
         expiration_date = date_str;
       }
@@ -327,32 +375,40 @@ pub fn parse_lifecycle_xml(raw: &[u8]) -> S3Result<LifecycleConfig> {
         expired_object_delete_marker = dm_str.eq_ignore_ascii_case("true");
       }
     }
-    let noncurrent_days = if let Some(nc) = iter_tag_blocks(block, "NoncurrentVersionExpiration")?.first() {
-      let d_str = first_tag_text(nc, "NoncurrentDays")?
-        .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing NoncurrentDays"))?;
-      let d = d_str
-        .parse::<u32>()
-        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid NoncurrentDays"))?;
-      if d == 0 {
-        return Err(S3Error::new(S3ErrCode::InvalidArgument, "NoncurrentDays must be >= 1"));
-      }
-      Some(d)
-    } else {
-      None
-    };
-    let abort_multipart_days = if let Some(ab) = iter_tag_blocks(block, "AbortIncompleteMultipartUpload")?.first() {
-      let d_str = first_tag_text(ab, "DaysAfterInitiation")?
-        .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing DaysAfterInitiation"))?;
-      let d = d_str
-        .parse::<u32>()
-        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid DaysAfterInitiation"))?;
-      if d == 0 {
-        return Err(S3Error::new(S3ErrCode::InvalidArgument, "DaysAfterInitiation must be >= 1"));
-      }
-      Some(d)
-    } else {
-      None
-    };
+    let noncurrent_days =
+      if let Some(nc) = iter_tag_blocks(block, "NoncurrentVersionExpiration")?.first() {
+        let d_str = first_tag_text(nc, "NoncurrentDays")?
+          .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing NoncurrentDays"))?;
+        let d = d_str
+          .parse::<u32>()
+          .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid NoncurrentDays"))?;
+        if d == 0 {
+          return Err(S3Error::new(
+            S3ErrCode::InvalidArgument,
+            "NoncurrentDays must be >= 1",
+          ));
+        }
+        Some(d)
+      } else {
+        None
+      };
+    let abort_multipart_days =
+      if let Some(ab) = iter_tag_blocks(block, "AbortIncompleteMultipartUpload")?.first() {
+        let d_str = first_tag_text(ab, "DaysAfterInitiation")?
+          .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing DaysAfterInitiation"))?;
+        let d = d_str
+          .parse::<u32>()
+          .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid DaysAfterInitiation"))?;
+        if d == 0 {
+          return Err(S3Error::new(
+            S3ErrCode::InvalidArgument,
+            "DaysAfterInitiation must be >= 1",
+          ));
+        }
+        Some(d)
+      } else {
+        None
+      };
     rules.push(LifecycleRule {
       id,
       prefix,
@@ -384,7 +440,10 @@ pub fn render_lifecycle_xml(cfg: &LifecycleConfig) -> String {
       escape_xml(&r.prefix),
       if r.enabled { "Enabled" } else { "Disabled" },
     );
-    if r.expiration_days.is_some() || !r.expiration_date.is_empty() || r.expired_object_delete_marker {
+    if r.expiration_days.is_some()
+      || !r.expiration_date.is_empty()
+      || r.expired_object_delete_marker
+    {
       out.push_str("<Expiration>");
       if let Some(d) = r.expiration_days {
         let _ = write!(out, "<Days>{}</Days>", ibuf.format(d));
@@ -430,7 +489,10 @@ pub fn parse_encryption_xml(raw: &[u8]) -> S3Result<BucketEncryptionConfig> {
   let sse_algorithm = first_tag_text(text, "SSEAlgorithm")?
     .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing <SSEAlgorithm>"))?;
   if sse_algorithm != "AES256" && sse_algorithm != "aws:kms" {
-    return Err(S3Error::new(S3ErrCode::MalformedXml, "unsupported SSEAlgorithm"));
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "unsupported SSEAlgorithm",
+    ));
   }
   let kms_key_id = first_tag_text(text, "KMSMasterKeyID")?.unwrap_or_default();
   if sse_algorithm == "AES256" && !kms_key_id.is_empty() {
@@ -458,7 +520,11 @@ pub fn render_encryption_xml(cfg: &BucketEncryptionConfig) -> String {
     escape_xml(&cfg.sse_algorithm),
   );
   if !cfg.kms_key_id.is_empty() {
-    let _ = write!(out, "<KMSMasterKeyID>{}</KMSMasterKeyID>", escape_xml(&cfg.kms_key_id));
+    let _ = write!(
+      out,
+      "<KMSMasterKeyID>{}</KMSMasterKeyID>",
+      escape_xml(&cfg.kms_key_id)
+    );
   }
   let _ = write!(
     out,
@@ -473,10 +539,16 @@ pub fn parse_object_lock_xml(raw: &[u8]) -> S3Result<ObjectLockConfig> {
   let text = from_utf8(raw)
     .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "ObjectLock XML must be UTF-8"))?;
   if !text.contains("<ObjectLockConfiguration") {
-    return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <ObjectLockConfiguration>"));
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "missing <ObjectLockConfiguration>",
+    ));
   }
   if first_tag_text(text, "ObjectLockEnabled")?.as_deref() != Some("Enabled") {
-    return Err(S3Error::new(S3ErrCode::MalformedXml, "ObjectLockEnabled must be Enabled"));
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "ObjectLockEnabled must be Enabled",
+    ));
   }
   let mut default_mode = RETENTION_NONE;
   let mut default_days = None;
@@ -485,14 +557,22 @@ pub fn parse_object_lock_xml(raw: &[u8]) -> S3Result<ObjectLockConfig> {
     default_mode = match first_tag_text(def, "Mode")?.as_deref() {
       Some("GOVERNANCE") => RETENTION_GOVERNANCE,
       Some("COMPLIANCE") => RETENTION_COMPLIANCE,
-      _ => return Err(S3Error::new(S3ErrCode::MalformedXml, "invalid DefaultRetention Mode")),
+      _ => {
+        return Err(S3Error::new(
+          S3ErrCode::MalformedXml,
+          "invalid DefaultRetention Mode",
+        ));
+      }
     };
     if let Some(d_str) = first_tag_text(def, "Days")? {
       let d = d_str
         .parse::<u32>()
         .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid retention Days"))?;
       if d == 0 {
-        return Err(S3Error::new(S3ErrCode::InvalidArgument, "retention Days must be > 0"));
+        return Err(S3Error::new(
+          S3ErrCode::InvalidArgument,
+          "retention Days must be > 0",
+        ));
       }
       default_days = Some(d);
     }
@@ -501,7 +581,10 @@ pub fn parse_object_lock_xml(raw: &[u8]) -> S3Result<ObjectLockConfig> {
         .parse::<u32>()
         .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid retention Years"))?;
       if y == 0 {
-        return Err(S3Error::new(S3ErrCode::InvalidArgument, "retention Years must be > 0"));
+        return Err(S3Error::new(
+          S3ErrCode::InvalidArgument,
+          "retention Years must be > 0",
+        ));
       }
       default_years = Some(y);
     }
@@ -558,7 +641,12 @@ pub fn parse_retention_xml(raw: &[u8]) -> S3Result<(u8, u64)> {
   let mode = match first_tag_text(text, "Mode")?.as_deref() {
     Some("GOVERNANCE") => RETENTION_GOVERNANCE,
     Some("COMPLIANCE") => RETENTION_COMPLIANCE,
-    _ => return Err(S3Error::new(S3ErrCode::MalformedXml, "invalid Retention Mode")),
+    _ => {
+      return Err(S3Error::new(
+        S3ErrCode::MalformedXml,
+        "invalid Retention Mode",
+      ));
+    }
   };
   let date_str = first_tag_text(text, "RetainUntilDate")?
     .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing RetainUntilDate"))?;
@@ -593,7 +681,10 @@ pub fn parse_legal_hold_xml(raw: &[u8]) -> S3Result<bool> {
   match first_tag_text(text, "Status")?.as_deref() {
     Some("ON") => Ok(true),
     Some("OFF") => Ok(false),
-    _ => Err(S3Error::new(S3ErrCode::MalformedXml, "LegalHold Status must be ON or OFF")),
+    _ => Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "LegalHold Status must be ON or OFF",
+    )),
   }
 }
 
@@ -609,10 +700,13 @@ pub fn render_legal_hold_xml(on: bool) -> String {
 
 /// Parses `<QuotaConfiguration>` XML into `(max_logical_bytes, max_object_count)`.
 pub fn parse_quota_xml(raw: &[u8]) -> S3Result<(u64, u64)> {
-  let text = from_utf8(raw)
-    .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "Quota XML must be UTF-8"))?;
+  let text =
+    from_utf8(raw).map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "Quota XML must be UTF-8"))?;
   if !text.contains("<QuotaConfiguration") {
-    return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <QuotaConfiguration>"));
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "missing <QuotaConfiguration>",
+    ));
   }
   let max_bytes = match first_tag_text(text, "MaxLogicalBytes")? {
     Some(s) if !s.is_empty() => s

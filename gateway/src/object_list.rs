@@ -227,8 +227,8 @@ impl<
     }
 
     let next_tok = if is_truncated { last_cursor } else { None };
-    let owner_str =
-      (is_v2 && query.get("fetch-owner") == Some("true")).then(|| format!("tenant-{}", session.tenant_id.get()));
+    let owner_str = (is_v2 && query.get("fetch-owner") == Some("true"))
+      .then(|| format!("tenant-{}", session.tenant_id.get()));
     let xml = render_list_objects(&ListObjectsXml {
       bucket,
       prefix,
@@ -356,7 +356,9 @@ impl<
           let cand_vid = format_version_id(hlc_physical_ms, seq);
           let mut vm_opt = None;
           for vid in [cand_vid.as_str(), "null"] {
-            if let Some(raw_vm) = kv.get(&version_meta_key(bucket_id, &key, vid), None, None).await?
+            if let Some(raw_vm) = kv
+              .get(&version_meta_key(bucket_id, &key, vid), None, None)
+              .await?
               && let Ok(vm) = icode::decode::<ObjectVersionMeta>(&raw_vm)
               && vm.hlc_ms == hlc_physical_ms
               && vm.seq == seq
@@ -369,7 +371,10 @@ impl<
             continue;
           };
 
-          if !passed_vim && let Some(km) = key_marker && key.as_str() == km {
+          if !passed_vim
+            && let Some(km) = key_marker
+            && key.as_str() == km
+          {
             if version_id_marker == Some(vm.version_id.as_str()) {
               passed_vim = true;
             }

@@ -112,7 +112,10 @@ async fn send_signed(
       }
       let body_start = hdr_end + 4;
       if method == "HEAD" || status == 204 || status == 304 {
-        break HttpResp { status, body: Vec::new() };
+        break HttpResp {
+          status,
+          body: Vec::new(),
+        };
       }
       let cl = content_len.unwrap_or(0);
       while raw.len() < body_start + cl {
@@ -182,11 +185,19 @@ impl SharedLeaseCoordinator {
   }
 
   fn reclaim_expired(&self, now_ms: u64) {
-    self.active_leases.borrow_mut().retain(|g| now_ms < g.expires_at_ms);
+    self
+      .active_leases
+      .borrow_mut()
+      .retain(|g| now_ms < g.expires_at_ms);
   }
 
   fn outstanding_leased(&self) -> u64 {
-    self.active_leases.borrow().iter().map(|g| g.granted_bytes).sum()
+    self
+      .active_leases
+      .borrow()
+      .iter()
+      .map(|g| g.granted_bytes)
+      .sum()
   }
 }
 
@@ -235,7 +246,11 @@ impl S3QuotaLeaseSpi for NodeLeaseClient {
   }
 
   fn release_lease(&self, _key: QuotaScopeKey, unused_bytes: u64, _unused_objs: u64, epoch: u64) {
-    self.coord.released_calls.borrow_mut().push((unused_bytes, epoch));
+    self
+      .coord
+      .released_calls
+      .borrow_mut()
+      .push((unused_bytes, epoch));
     let mut rem = unused_bytes;
     let mut held = self.held_grants.borrow_mut();
     let mut active = self.coord.active_leases.borrow_mut();
@@ -324,7 +339,11 @@ fn spawn_gateway_hooks<S: S3UsageSink + 'static, L: S3QuotaLeaseSpi + 'static>(
   obj: MemObjStore,
   usage: Rc<S3UsageAccumulator<S>>,
   quota: Rc<S3QuotaLedger<L>>,
-) -> (SocketAddr, Shutdown, BoundS3Server<MemKvStore, MemObjStore, S, L>) {
+) -> (
+  SocketAddr,
+  Shutdown,
+  BoundS3Server<MemKvStore, MemObjStore, S, L>,
+) {
   let stop = Shutdown::new();
   let cfg = S3GatewayCfg {
     max_skew_secs: None,
@@ -360,20 +379,36 @@ async fn cold_buckets_zero_ram_and_hot_overwrite_batch_folding() {
 
   for i in 0..40 {
     assert_eq!(
-      send_signed(addr, &host, "PUT", &format!("/cold-{i:03}"), creds, b"").await.status,
+      send_signed(addr, &host, "PUT", &format!("/cold-{i:03}"), creds, b"")
+        .await
+        .status,
       200
     );
   }
   assert_eq!(usage_acc.pending_len(), 0);
   assert_eq!(usage_acc.flushed_batches(), 0);
 
-  assert_eq!(send_signed(addr, &host, "PUT", "/hot-bkt", creds, b"").await.status, 200);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/hot-bkt", creds, b"")
+      .await
+      .status,
+    200
+  );
   let mut total_ingress = 0u64;
   for i in 0..80usize {
     let body = format!("payload-iter-{i:04}-data");
     total_ingress += body.len() as u64;
     assert_eq!(
-      send_signed(addr, &host, "PUT", "/hot-bkt/hot.txt", creds, body.as_bytes()).await.status,
+      send_signed(
+        addr,
+        &host,
+        "PUT",
+        "/hot-bkt/hot.txt",
+        creds,
+        body.as_bytes()
+      )
+      .await
+      .status,
       200
     );
   }
@@ -420,8 +455,14 @@ async fn cold_buckets_zero_ram_and_hot_overwrite_batch_folding() {
   assert_eq!(acc2.folded_ops(), 100_000);
   assert_eq!(acc2.pending_len(), 1);
   assert_eq!(acc2.flush(), 1);
-  assert_eq!(sink2.batches.borrow()[0][0].to_usage_delta_row().byte_cnt, 128);
-  assert_eq!(sink2.batches.borrow()[0][0].to_usage_delta_row().req_cnt, 100_000);
+  assert_eq!(
+    sink2.batches.borrow()[0][0].to_usage_delta_row().byte_cnt,
+    128
+  );
+  assert_eq!(
+    sink2.batches.borrow()[0][0].to_usage_delta_row().req_cnt,
+    100_000
+  );
 
   stop.trigger();
   let _ = srv.await;
@@ -432,9 +473,24 @@ async fn cold_buckets_zero_ram_and_hot_overwrite_batch_folding() {
 async fn accumulator_full_cap_zero_drop_reentrant_merge_and_o1_delta() {
   let tid = TenantId::new(9).expect("tid");
   let hour = 1_700_000_000_000u64;
-  let k1 = S3UsageBucketKey { tenant_id: tid, bucket_id: 1, incarnation: 1, hour_ts: hour };
-  let k2 = S3UsageBucketKey { tenant_id: tid, bucket_id: 2, incarnation: 1, hour_ts: hour };
-  let k3 = S3UsageBucketKey { tenant_id: tid, bucket_id: 3, incarnation: 1, hour_ts: hour };
+  let k1 = S3UsageBucketKey {
+    tenant_id: tid,
+    bucket_id: 1,
+    incarnation: 1,
+    hour_ts: hour,
+  };
+  let k2 = S3UsageBucketKey {
+    tenant_id: tid,
+    bucket_id: 2,
+    incarnation: 1,
+    hour_ts: hour,
+  };
+  let k3 = S3UsageBucketKey {
+    tenant_id: tid,
+    bucket_id: 3,
+    incarnation: 1,
+    hour_ts: hour,
+  };
 
   struct ReentrantSink {
     flushed: RefCell<Vec<S3UsageFlushEntry>>,
@@ -500,14 +556,25 @@ async fn accumulator_full_cap_zero_drop_reentrant_merge_and_o1_delta() {
   );
   assert_eq!(acc.pending_bucket_delta(tid, 3, 1), (100, 2));
   assert_eq!(acc.flush(), 1);
-  let total_flushed_bytes: i64 = acc.sink().flushed.borrow().iter().map(|e| e.counters.raw.storage_byte_delta).sum();
+  let total_flushed_bytes: i64 = acc
+    .sink()
+    .flushed
+    .borrow()
+    .iter()
+    .map(|e| e.counters.raw.storage_byte_delta)
+    .sum();
   assert_eq!(total_flushed_bytes, 100 + 50 + 70 + 30);
 
   // Test 50,000 distinct bucket-hour entries O(1) lookup via pending_bucket_delta.
   let acc_big = S3UsageAccumulator::with_limits(60_000, 65_536, RecordingUsageSink::new());
   for b in 1..=50_000u64 {
     acc_big.record(
-      S3UsageBucketKey { tenant_id: tid, bucket_id: b, incarnation: 1, hour_ts: hour },
+      S3UsageBucketKey {
+        tenant_id: tid,
+        bucket_id: b,
+        incarnation: 1,
+        hour_ts: hour,
+      },
       S3UsageCounters {
         raw: RawUsageDelta::new(0, 1, b as i64),
         meta: MetaUsageDelta::new(0, 0, 0, 1),
@@ -523,8 +590,16 @@ async fn accumulator_full_cap_zero_drop_reentrant_merge_and_o1_delta() {
 #[hio::test]
 async fn lease_epoch_expiry_rollback_prevents_double_credit_and_shrink_returns_pool() {
   let tid = TenantId::new(11).expect("tid");
-  let scope = QuotaScopeKey { tenant_id: tid, bucket_id: 99, incarnation: 1 };
-  let cfg = S3BucketQuotaCfg { max_logical_bytes: 100, max_object_count: 10, incarnation: 1 };
+  let scope = QuotaScopeKey {
+    tenant_id: tid,
+    bucket_id: 99,
+    incarnation: 1,
+  };
+  let cfg = S3BucketQuotaCfg {
+    max_logical_bytes: 100,
+    max_object_count: 10,
+    incarnation: 1,
+  };
 
   struct MockMultiEpochLease {
     clock: Rc<Cell<u64>>,
@@ -564,7 +639,10 @@ async fn lease_epoch_expiry_rollback_prevents_double_credit_and_shrink_returns_p
   ledger.upsert_seeded(scope, cfg, 0, 0);
 
   // Epoch=1 grants 60 bytes; Reservation A holds all 60 bytes.
-  let res_a = ledger.reserve_write(scope, 60, 1, 1_000).await.expect("res_a");
+  let res_a = ledger
+    .reserve_write(scope, 60, 1, 1_000)
+    .await
+    .expect("res_a");
   assert_eq!(ledger.leased_headroom(scope), Some((0, 4, 1)));
 
   // Clock advances past epoch=1 deadline (2_000), coordinator issues epoch=2 with 40 bytes.
@@ -575,7 +653,10 @@ async fn lease_epoch_expiry_rollback_prevents_double_credit_and_shrink_returns_p
     lease_epoch: 2,
     expires_at_ms: 5_000,
   });
-  let res_b = ledger.reserve_write(scope, 10, 1, 2_500).await.expect("res_b");
+  let res_b = ledger
+    .reserve_write(scope, 10, 1, 2_500)
+    .await
+    .expect("res_b");
   // Epoch=2 now has 30 avail (40 - 10).
   assert_eq!(ledger.leased_headroom(scope), Some((30, 4, 2)));
   res_b.commit(10, 1, 2_500);
@@ -587,7 +668,10 @@ async fn lease_epoch_expiry_rollback_prevents_double_credit_and_shrink_returns_p
 
   // Also test stale epoch commit with smaller actual size (delta=10 < reserved=50): MUST NOT inflate epoch=2!
   *ledger.lease_spi().next_grant.borrow_mut() = None;
-  let res_c = ledger.reserve_write(scope, 20, 1, 2_600).await.expect("res_c");
+  let res_c = ledger
+    .reserve_write(scope, 20, 1, 2_600)
+    .await
+    .expect("res_c");
   // Advance to epoch=3 while res_c (epoch=2) is still open.
   clock.set(5_500);
   *ledger.lease_spi().next_grant.borrow_mut() = Some(QuotaLeaseGrant {
@@ -599,14 +683,20 @@ async fn lease_epoch_expiry_rollback_prevents_double_credit_and_shrink_returns_p
   let res_d = ledger.reserve_write(scope, 0, 0, 5_500).await;
   drop(res_d);
   // Trigger epoch=3 lease acquisition via 10B write:
-  let res_e = ledger.reserve_write(scope, 10, 1, 5_500).await.expect("res_e");
+  let res_e = ledger
+    .reserve_write(scope, 10, 1, 5_500)
+    .await
+    .expect("res_e");
   res_e.commit(10, 1, 5_500);
   assert_eq!(ledger.leased_headroom(scope), Some((30, 4, 3)));
   res_c.commit(5, 1, 5_600);
   assert_eq!(ledger.leased_headroom(scope), Some((30, 4, 3)));
 
   // Shrinking overwrite (delta_bytes = -20) under active epoch=3 returns 20B to release_lease, NOT local headroom!
-  let res_shrink = ledger.reserve_write(scope, 0, 0, 5_700).await.expect("shrink");
+  let res_shrink = ledger
+    .reserve_write(scope, 0, 0, 5_700)
+    .await
+    .expect("shrink");
   res_shrink.commit(-20, 0, 5_700);
   assert_eq!(ledger.leased_headroom(scope), Some((30, 4, 3)));
   assert!(ledger.lease_spi().released.borrow().contains(&(20, 3)));
@@ -623,11 +713,33 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
 
   let host = addr.to_string();
   let creds = (ak.as_str(), sk.as_slice());
-  assert_eq!(send_signed(addr, &host, "PUT", "/quota-bkt", creds, b"").await.status, 200);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/quota-bkt", creds, b"")
+      .await
+      .status,
+    200
+  );
 
   let q_xml = b"<QuotaConfiguration><MaxLogicalBytes>1000</MaxLogicalBytes><MaxObjectCount>4</MaxObjectCount></QuotaConfiguration>";
-  assert_eq!(send_signed(addr, &host, "PUT", "/quota-bkt?quota", creds, q_xml).await.status, 200);
-  assert_eq!(send_signed(addr, &host, "PUT", "/quota-bkt/seed.bin", creds, &[0x11u8; 250]).await.status, 200);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/quota-bkt?quota", creds, q_xml)
+      .await
+      .status,
+    200
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/quota-bkt/seed.bin",
+      creds,
+      &[0x11u8; 250]
+    )
+    .await
+    .status,
+    200
+  );
 
   let mut tasks = Vec::new();
   for i in 0..8usize {
@@ -636,7 +748,15 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
     let sk_c = sk.clone();
     tasks.push(spawn_local(async move {
       let body = vec![0x22u8; 250];
-      send_signed(addr, &h, "PUT", &format!("/quota-bkt/race-{i}.bin"), (&ak_c, &sk_c), &body).await
+      send_signed(
+        addr,
+        &h,
+        "PUT",
+        &format!("/quota-bkt/race-{i}.bin"),
+        (&ak_c, &sk_c),
+        &body,
+      )
+      .await
     }));
   }
   let mut ok_cnt = 0usize;
@@ -656,14 +776,42 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
   assert_eq!(quota_err_cnt, 5);
 
   let usage = send_signed(addr, &host, "GET", "/quota-bkt?usage", creds, b"").await;
-  assert_eq!(xml_tag(usage.body_str(), "LogicalBytes").as_deref(), Some("1000"));
-  assert_eq!(xml_tag(usage.body_str(), "ObjectCount").as_deref(), Some("4"));
+  assert_eq!(
+    xml_tag(usage.body_str(), "LogicalBytes").as_deref(),
+    Some("1000")
+  );
+  assert_eq!(
+    xml_tag(usage.body_str(), "ObjectCount").as_deref(),
+    Some("4")
+  );
 
   // Cold-bucket concurrent PUT + DELETE ?quota interleave: deleted quota must NOT be resurrected.
-  assert_eq!(send_signed(addr, &host, "PUT", "/fence-bkt", creds, b"").await.status, 200);
-  assert_eq!(send_signed(addr, &host, "PUT", "/fence-bkt/pre.bin", creds, &[0x33u8; 100]).await.status, 200);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/fence-bkt", creds, b"")
+      .await
+      .status,
+    200
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/fence-bkt/pre.bin",
+      creds,
+      &[0x33u8; 100]
+    )
+    .await
+    .status,
+    200
+  );
   let fq_xml = b"<QuotaConfiguration><MaxLogicalBytes>500</MaxLogicalBytes><MaxObjectCount>10</MaxObjectCount></QuotaConfiguration>";
-  assert_eq!(send_signed(addr, &host, "PUT", "/fence-bkt?quota", creds, fq_xml).await.status, 200);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/fence-bkt?quota", creds, fq_xml)
+      .await
+      .status,
+    200
+  );
 
   let h1 = host.clone();
   let h2 = host.clone();
@@ -672,7 +820,15 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
   let ak2 = ak.clone();
   let sk2 = sk.clone();
   let put_t = spawn_local(async move {
-    send_signed(addr, &h1, "PUT", "/fence-bkt/post.bin", (&ak1, &sk1), &[0x44u8; 200]).await
+    send_signed(
+      addr,
+      &h1,
+      "PUT",
+      "/fence-bkt/post.bin",
+      (&ak1, &sk1),
+      &[0x44u8; 200],
+    )
+    .await
   });
   let del_q = spawn_local(async move {
     send_signed(addr, &h2, "DELETE", "/fence-bkt?quota", (&ak2, &sk2), b"").await
@@ -680,7 +836,19 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
   assert_eq!(put_t.await.expect("put").status, 200);
   assert_eq!(del_q.await.expect("delq").status, 204);
   // After DELETE ?quota, large write (> 500 bytes) MUST succeed without being blocked by resurrected quota!
-  assert_eq!(send_signed(addr, &host, "PUT", "/fence-bkt/huge.bin", creds, &[0x55u8; 800]).await.status, 200);
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/fence-bkt/huge.bin",
+      creds,
+      &[0x55u8; 800]
+    )
+    .await
+    .status,
+    200
+  );
 
   // TenantGate.quota_exceeded rejects PUT with 507 and clears cleanly.
   plane
@@ -689,15 +857,30 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
     })
     .await
     .expect("mutate");
-  assert_eq!(send_signed(addr, &host, "PUT", "/quota-bkt/blocked.bin", creds, b"x").await.status, 507);
-  assert_eq!(send_signed(addr, &host, "GET", "/quota-bkt/seed.bin", creds, b"").await.status, 403);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/quota-bkt/blocked.bin", creds, b"x")
+      .await
+      .status,
+    507
+  );
+  assert_eq!(
+    send_signed(addr, &host, "GET", "/quota-bkt/seed.bin", creds, b"")
+      .await
+      .status,
+    403
+  );
   plane
     .mutate_tenant(TenantId::ROOT, tid, |m| {
       m.quota_exceeded = false;
     })
     .await
     .expect("unmutate");
-  assert_eq!(send_signed(addr, &host, "GET", "/quota-bkt/seed.bin", creds, b"").await.status, 200);
+  assert_eq!(
+    send_signed(addr, &host, "GET", "/quota-bkt/seed.bin", creds, b"")
+      .await
+      .status,
+    200
+  );
 
   stop.trigger();
   let _ = srv.await;
@@ -745,36 +928,103 @@ async fn distributed_credit_lease_crash_recovery_and_incarnation_isolation() {
 
   let host_a = addr_a.to_string();
   let host_b = addr_b.to_string();
-  assert_eq!(send_signed(addr_a, &host_a, "PUT", "/split-bkt", creds, b"").await.status, 200);
+  assert_eq!(
+    send_signed(addr_a, &host_a, "PUT", "/split-bkt", creds, b"")
+      .await
+      .status,
+    200
+  );
   let q_xml = b"<QuotaConfiguration><MaxLogicalBytes>500</MaxLogicalBytes><MaxObjectCount>20</MaxObjectCount></QuotaConfiguration>";
-  assert_eq!(send_signed(addr_a, &host_a, "PUT", "/split-bkt?quota", creds, q_xml).await.status, 200);
+  assert_eq!(
+    send_signed(addr_a, &host_a, "PUT", "/split-bkt?quota", creds, q_xml)
+      .await
+      .status,
+    200
+  );
 
-  assert_eq!(send_signed(addr_a, &host_a, "PUT", "/split-bkt/a1.bin", creds, &[0x55u8; 120]).await.status, 200);
+  assert_eq!(
+    send_signed(
+      addr_a,
+      &host_a,
+      "PUT",
+      "/split-bkt/a1.bin",
+      creds,
+      &[0x55u8; 120]
+    )
+    .await
+    .status,
+    200
+  );
   coord.used_bytes.set(coord.used_bytes.get() + 120);
 
   stop_a.trigger();
   let _ = srv_a.await;
   clock.set(12_000);
 
-  assert_eq!(send_signed(addr_b, &host_b, "PUT", "/split-bkt/b1.bin", creds, &[0x66u8; 380]).await.status, 200);
-  assert_eq!(send_signed(addr_b, &host_b, "PUT", "/split-bkt/b2.bin", creds, b"z").await.status, 507);
+  assert_eq!(
+    send_signed(
+      addr_b,
+      &host_b,
+      "PUT",
+      "/split-bkt/b1.bin",
+      creds,
+      &[0x66u8; 380]
+    )
+    .await
+    .status,
+    200
+  );
+  assert_eq!(
+    send_signed(addr_b, &host_b, "PUT", "/split-bkt/b2.bin", creds, b"z")
+      .await
+      .status,
+    507
+  );
 
   let inc1 = xml_tag(
-    send_signed(addr_b, &host_b, "GET", "/split-bkt?usage", creds, b"").await.body_str(),
+    send_signed(addr_b, &host_b, "GET", "/split-bkt?usage", creds, b"")
+      .await
+      .body_str(),
     "Incarnation",
   )
   .expect("inc1");
-  assert_eq!(send_signed(addr_b, &host_b, "DELETE", "/split-bkt/a1.bin", creds, b"").await.status, 204);
-  assert_eq!(send_signed(addr_b, &host_b, "DELETE", "/split-bkt/b1.bin", creds, b"").await.status, 204);
-  assert_eq!(send_signed(addr_b, &host_b, "DELETE", "/split-bkt", creds, b"").await.status, 204);
+  assert_eq!(
+    send_signed(addr_b, &host_b, "DELETE", "/split-bkt/a1.bin", creds, b"")
+      .await
+      .status,
+    204
+  );
+  assert_eq!(
+    send_signed(addr_b, &host_b, "DELETE", "/split-bkt/b1.bin", creds, b"")
+      .await
+      .status,
+    204
+  );
+  assert_eq!(
+    send_signed(addr_b, &host_b, "DELETE", "/split-bkt", creds, b"")
+      .await
+      .status,
+    204
+  );
 
-  assert_eq!(send_signed(addr_b, &host_b, "PUT", "/split-bkt", creds, b"").await.status, 200);
+  assert_eq!(
+    send_signed(addr_b, &host_b, "PUT", "/split-bkt", creds, b"")
+      .await
+      .status,
+    200
+  );
   let q_recreated = send_signed(addr_b, &host_b, "GET", "/split-bkt?quota", creds, b"").await;
   let u_recreated = send_signed(addr_b, &host_b, "GET", "/split-bkt?usage", creds, b"").await;
   let inc2 = xml_tag(u_recreated.body_str(), "Incarnation").expect("inc2");
   assert_ne!(inc1, inc2);
-  assert_eq!(xml_tag(q_recreated.body_str(), "MaxLogicalBytes").as_deref(), Some("0"));
-  assert_eq!(xml_tag(u_recreated.body_str(), "LogicalBytes").as_deref(), Some("0"));
+  assert_eq!(
+    xml_tag(q_recreated.body_str(), "MaxLogicalBytes").as_deref(),
+    Some("0")
+  );
+  assert_eq!(
+    xml_tag(u_recreated.body_str(), "LogicalBytes").as_deref(),
+    Some("0")
+  );
 
   stop_b.trigger();
   let _ = srv_b.await;
@@ -854,7 +1104,10 @@ async fn epoch_upgrade_resets_stale_credit_and_blocks_double_grant() {
   };
   assert_eq!(err.code(), S3ErrCode::QuotaExceeded);
   assert_eq!(ledger.leased_headroom(scope), Some((40, 10, 2)));
-  assert_eq!(ledger.lease_spi().released.borrow().as_slice(), &[(30, 9, 1)]);
+  assert_eq!(
+    ledger.lease_spi().released.borrow().as_slice(),
+    &[(30, 9, 1)]
+  );
 
   // A 40B write fits strictly within epoch=2's 40B slice.
   let r2 = ledger.reserve_write(scope, 40, 1, 2_000).await.expect("r2");
@@ -915,7 +1168,10 @@ async fn shrinking_overwrite_and_delete_share_expired_lease_guard() {
   ledger.upsert_seeded(scope, cfg, 100, 2);
 
   // Warm up active epoch=1 lease via a zero-delta reservation.
-  let warm = ledger.reserve_write(scope, 10, 1, 1_000).await.expect("warm");
+  let warm = ledger
+    .reserve_write(scope, 10, 1, 1_000)
+    .await
+    .expect("warm");
   warm.commit(10, 1, 1_000);
   ledger.lease_spi().released.borrow_mut().clear();
 
@@ -1012,12 +1268,51 @@ async fn cold_seed_snapshot_excludes_pre_snapshot_untracked_commit_no_double_cou
   let host = addr.to_string();
   let creds = (ak.as_str(), sk.as_slice());
 
-  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt", creds, b"").await.status, 200);
-  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt/pre.bin", creds, &[0x11u8; 50]).await.status, 200);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/snap-bkt", creds, b"")
+      .await
+      .status,
+    200
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/snap-bkt/pre.bin",
+      creds,
+      &[0x11u8; 50]
+    )
+    .await
+    .status,
+    200
+  );
   let q90 = b"<QuotaConfiguration><MaxLogicalBytes>90</MaxLogicalBytes><MaxObjectCount>10</MaxObjectCount></QuotaConfiguration>";
-  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt?quota", creds, q90).await.status, 200);
-  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt/after.bin", creds, &[0x22u8; 40]).await.status, 200);
-  assert_eq!(send_signed(addr, &host, "PUT", "/snap-bkt/over.bin", creds, b"x").await.status, 507);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/snap-bkt?quota", creds, q90)
+      .await
+      .status,
+    200
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/snap-bkt/after.bin",
+      creds,
+      &[0x22u8; 40]
+    )
+    .await
+    .status,
+    200
+  );
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/snap-bkt/over.bin", creds, b"x")
+      .await
+      .status,
+    507
+  );
   let u = send_signed(addr, &host, "GET", "/snap-bkt?usage", creds, b"").await;
   assert_eq!(xml_tag(u.body_str(), "LogicalBytes").as_deref(), Some("90"));
   assert_eq!(xml_tag(u.body_str(), "ObjectCount").as_deref(), Some("2"));

@@ -90,7 +90,9 @@ impl<
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
         let cand_vid = format_version_id(hlc_physical_ms, seq);
         for vid in [cand_vid.as_str(), "null"] {
-          if let Some(vm_raw) = kv.get(&version_meta_key(bucket_id, key, vid), None, None).await?
+          if let Some(vm_raw) = kv
+            .get(&version_meta_key(bucket_id, key, vid), None, None)
+            .await?
             && let Ok(vm) = icode::decode::<ObjectVersionMeta>(&vm_raw)
             && vm.hlc_ms == hlc_physical_ms
             && vm.seq == seq
@@ -133,7 +135,7 @@ impl<
       let latest_before = self
         .next_live_version_row(spec.bucket_id, spec.key, deleted_vks)
         .await?;
-      let was_latest = latest_before.as_ref().is_some_and(|(k, _, _)| k == &vk);
+      let was_latest = latest_before.as_ref().is_some_and(|(k, ..)| k == &vk);
 
       push_unique_fence(kv, fence_li, &vk)?;
       if let Some(vraw) = txn.get(&vk, None).await? {
@@ -202,7 +204,9 @@ impl<
       let delta = if vm.is_delete_marker {
         UsageDeltaSummary::default()
       } else {
-        let meta_unit = i64::try_from(spec.key.len()).unwrap_or(0).saturating_add(64);
+        let meta_unit = i64::try_from(spec.key.len())
+          .unwrap_or(0)
+          .saturating_add(64);
         UsageDeltaSummary {
           logical_bytes: -(i64::try_from(vm.size_byte).unwrap_or(i64::MAX)),
           obj_cnt: -1,
@@ -231,7 +235,9 @@ impl<
           None => None,
         };
         enforce_delete_lock(spec.bypass_governance, ex.as_ref(), spec.now)?;
-        let meta_unit = i64::try_from(spec.key.len()).unwrap_or(0).saturating_add(64);
+        let meta_unit = i64::try_from(spec.key.len())
+          .unwrap_or(0)
+          .saturating_add(64);
         delta = UsageDeltaSummary {
           logical_bytes: -(i64::try_from(cur.size_byte).unwrap_or(i64::MAX)),
           obj_cnt: -1,
@@ -271,13 +277,7 @@ impl<
             bucket: spec.bucket,
             object_key: spec.key,
             event_kind: "delete",
-            payload: build_event_payload(
-              spec.bucket_id,
-              spec.bucket,
-              spec.key,
-              "",
-              cur.size_byte,
-            ),
+            payload: build_event_payload(spec.bucket_id, spec.bucket, spec.key, "", cur.size_byte),
             ctx: &spec.session.trigger_ctx,
             commit_ts: spec.now,
           },
@@ -319,7 +319,9 @@ impl<
         && let Ok(old_vm) = icode::decode::<ObjectVersionMeta>(&vm_raw)
       {
         if !old_vm.is_delete_marker {
-          let meta_unit = i64::try_from(spec.key.len()).unwrap_or(0).saturating_add(64);
+          let meta_unit = i64::try_from(spec.key.len())
+            .unwrap_or(0)
+            .saturating_add(64);
           delta = UsageDeltaSummary {
             logical_bytes: -(i64::try_from(old_vm.size_byte).unwrap_or(i64::MAX)),
             obj_cnt: -1,

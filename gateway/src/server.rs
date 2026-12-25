@@ -20,7 +20,7 @@ use crate::{
   multipart::PartTarget,
   sigv4::authenticate_sigv4_body,
   usage_quota::{
-    NoopQuotaLease, NoopUsageSink, S3QuotaLedger, S3QuotaLeaseSpi, S3UsageAccumulator, S3UsageSink,
+    NoopQuotaLease, NoopUsageSink, S3QuotaLeaseSpi, S3QuotaLedger, S3UsageAccumulator, S3UsageSink,
   },
 };
 
@@ -239,7 +239,11 @@ impl<
       validate_query_params(ctx.method(), target.key.is_some(), &query)?;
     }
 
-    let resp = match (ctx.method(), target.bucket.as_deref(), target.key.as_deref()) {
+    let resp = match (
+      ctx.method(),
+      target.bucket.as_deref(),
+      target.key.as_deref(),
+    ) {
       (Method::Get, None, None) => self.store.list_buckets(&session).await,
       (Method::Head, None, None) => Ok(Response::new(StatusCode::OK)),
       (_, None, _) => Err(S3Error::new(
@@ -290,7 +294,10 @@ impl<
         self.store.get_public_access_block(&session, b).await
       }
       (Method::Put, Some(b), None) if query.has("publicAccessBlock") => {
-        self.store.put_public_access_block(&session, b, body_slice).await
+        self
+          .store
+          .put_public_access_block(&session, b, body_slice)
+          .await
       }
       (Method::Delete, Some(b), None) if query.has("publicAccessBlock") => {
         self.store.delete_public_access_block(&session, b).await
@@ -299,7 +306,10 @@ impl<
         self.store.get_bucket_versioning(&session, b).await
       }
       (Method::Put, Some(b), None) if query.has("versioning") => {
-        self.store.put_bucket_versioning(&session, b, body_slice).await
+        self
+          .store
+          .put_bucket_versioning(&session, b, body_slice)
+          .await
       }
       (Method::Get, Some(b), None) if query.has("versions") => {
         self.store.list_object_versions(&session, b, &query).await
@@ -308,7 +318,10 @@ impl<
         self.store.get_bucket_lifecycle(&session, b).await
       }
       (Method::Put, Some(b), None) if query.has("lifecycle") => {
-        self.store.put_bucket_lifecycle(&session, b, body_slice).await
+        self
+          .store
+          .put_bucket_lifecycle(&session, b, body_slice)
+          .await
       }
       (Method::Delete, Some(b), None) if query.has("lifecycle") => {
         self.store.delete_bucket_lifecycle(&session, b).await
@@ -317,7 +330,10 @@ impl<
         self.store.get_bucket_encryption(&session, b).await
       }
       (Method::Put, Some(b), None) if query.has("encryption") => {
-        self.store.put_bucket_encryption(&session, b, body_slice).await
+        self
+          .store
+          .put_bucket_encryption(&session, b, body_slice)
+          .await
       }
       (Method::Delete, Some(b), None) if query.has("encryption") => {
         self.store.delete_bucket_encryption(&session, b).await
@@ -353,7 +369,10 @@ impl<
       (Method::Head, Some(b), None) => self.store.head_bucket(&session, b).await,
       (Method::Delete, Some(b), None) => self.store.delete_bucket(&session, b).await,
       (Method::Post, Some(b), None) if query.has("delete") => {
-        self.store.delete_objects(ctx, &session, b, body_slice).await
+        self
+          .store
+          .delete_objects(ctx, &session, b, body_slice)
+          .await
       }
       // Object-level subresources & multipart
       (Method::Get, Some(b), Some(k)) if query.has("tagging") => {
@@ -366,10 +385,16 @@ impl<
           .await
       }
       (Method::Delete, Some(b), Some(k)) if query.has("tagging") => {
-        self.store.delete_object_tagging(&session, b, k, &query).await
+        self
+          .store
+          .delete_object_tagging(&session, b, k, &query)
+          .await
       }
       (Method::Get, Some(b), Some(k)) if query.has("retention") => {
-        self.store.get_object_retention(&session, b, k, &query).await
+        self
+          .store
+          .get_object_retention(&session, b, k, &query)
+          .await
       }
       (Method::Put, Some(b), Some(k)) if query.has("retention") => {
         self
@@ -378,7 +403,10 @@ impl<
           .await
       }
       (Method::Get, Some(b), Some(k)) if query.has("legal-hold") => {
-        self.store.get_object_legal_hold(&session, b, k, &query).await
+        self
+          .store
+          .get_object_legal_hold(&session, b, k, &query)
+          .await
       }
       (Method::Put, Some(b), Some(k)) if query.has("legal-hold") => {
         self
@@ -387,10 +415,16 @@ impl<
           .await
       }
       (Method::Get, Some(b), Some(k)) if query.has("attributes") => {
-        self.store.get_object_attributes(&session, b, k, &query).await
+        self
+          .store
+          .get_object_attributes(&session, b, k, &query)
+          .await
       }
       (Method::Post, Some(b), Some(k)) if query.has("uploads") => {
-        self.store.create_multipart_upload(ctx, &session, b, k).await
+        self
+          .store
+          .create_multipart_upload(ctx, &session, b, k)
+          .await
       }
       (Method::Post, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
         self
@@ -400,10 +434,16 @@ impl<
       }
       (Method::Put, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
         let part_raw = query.get("partNumber").ok_or_else(|| {
-          S3Error::new(S3ErrCode::InvalidArgument, "missing partNumber query parameter")
+          S3Error::new(
+            S3ErrCode::InvalidArgument,
+            "missing partNumber query parameter",
+          )
         })?;
         let part_num = part_raw.parse::<u32>().map_err(|_| {
-          S3Error::new(S3ErrCode::InvalidArgument, "invalid partNumber query parameter")
+          S3Error::new(
+            S3ErrCode::InvalidArgument,
+            "invalid partNumber query parameter",
+          )
         })?;
         let target_part = PartTarget {
           bucket: b,
@@ -424,7 +464,10 @@ impl<
         }
       }
       (Method::Get, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
-        self.store.list_parts(&session, b, k, upload_id, &query).await
+        self
+          .store
+          .list_parts(&session, b, k, upload_id, &query)
+          .await
       }
       (Method::Delete, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
         self

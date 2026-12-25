@@ -302,7 +302,10 @@ impl From<ObjErr> for S3Error {
       ObjErr::AlreadyExists | ObjErr::VersionConflict { .. } => {
         Self::new(S3ErrCode::PreconditionFailed, err.to_string())
       }
-      ObjErr::InvalidRange => Self::new(S3ErrCode::InvalidRange, "requested range is not satisfiable"),
+      ObjErr::InvalidRange => Self::new(
+        S3ErrCode::InvalidRange,
+        "requested range is not satisfiable",
+      ),
       ObjErr::InvalidKey | ObjErr::InvalidArg(_) | ObjErr::PayloadTooLarge { .. } => {
         Self::new(S3ErrCode::InvalidArgument, err.to_string())
       }
@@ -343,7 +346,9 @@ impl From<SpiTenantError> for S3Error {
       }
       SpiTenantError::InvalidCredential
       | SpiTenantError::InvalidConfig(_)
-      | SpiTenantError::InvalidArgument(_) => Self::new(S3ErrCode::InvalidArgument, err.to_string()),
+      | SpiTenantError::InvalidArgument(_) => {
+        Self::new(S3ErrCode::InvalidArgument, err.to_string())
+      }
       _ => Self::new(S3ErrCode::InternalError, err.to_string()),
     }
   }

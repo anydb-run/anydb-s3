@@ -289,7 +289,11 @@ pub fn render_list_objects(spec: &ListObjectsXml<'_>) -> String {
     let _ = write!(out, "<KeyCount>{}</KeyCount>", ibuf.format(key_cnt));
   } else {
     let marker = spec.marker_or_start_after.unwrap_or("");
-    let _ = write!(out, "<Marker>{}</Marker>", fmt_xml_val(marker, spec.url_encode));
+    let _ = write!(
+      out,
+      "<Marker>{}</Marker>",
+      fmt_xml_val(marker, spec.url_encode)
+    );
   }
   let _ = write!(out, "<MaxKeys>{}</MaxKeys>", ibuf.format(spec.max_keys));
   if let Some(delim) = spec.delimiter {
@@ -332,7 +336,10 @@ pub fn render_list_objects(spec: &ListObjectsXml<'_>) -> String {
     );
     if let Some(owner) = spec.owner_id {
       let esc = escape_xml(owner);
-      let _ = write!(out, "<Owner><ID>{esc}</ID><DisplayName>{esc}</DisplayName></Owner>");
+      let _ = write!(
+        out,
+        "<Owner><ID>{esc}</ID><DisplayName>{esc}</DisplayName></Owner>"
+      );
     }
     out.push_str("</Contents>");
   }
@@ -562,14 +569,26 @@ pub fn render_list_uploads(spec: &ListUploadsXml<'_>) -> String {
     out.push_str("<EncodingType>url</EncodingType>");
   }
   if let Some(delim) = spec.delimiter {
-    let _ = write!(out, "<Delimiter>{}</Delimiter>", fmt_xml_val(delim, spec.url_encode));
+    let _ = write!(
+      out,
+      "<Delimiter>{}</Delimiter>",
+      fmt_xml_val(delim, spec.url_encode)
+    );
   }
   if spec.is_truncated {
     if let Some(nkm) = spec.next_key_marker {
-      let _ = write!(out, "<NextKeyMarker>{}</NextKeyMarker>", fmt_xml_val(nkm, spec.url_encode));
+      let _ = write!(
+        out,
+        "<NextKeyMarker>{}</NextKeyMarker>",
+        fmt_xml_val(nkm, spec.url_encode)
+      );
     }
     if let Some(num) = spec.next_upload_id_marker {
-      let _ = write!(out, "<NextUploadIdMarker>{}</NextUploadIdMarker>", escape_xml(num));
+      let _ = write!(
+        out,
+        "<NextUploadIdMarker>{}</NextUploadIdMarker>",
+        escape_xml(num)
+      );
     }
   }
   let _ = write!(
@@ -639,7 +658,10 @@ pub(crate) fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a s
     }
     let body_start = &after_open[gt + 1..];
     let Some(end_pos) = body_start.find(&close) else {
-      return Err(S3Error::new(S3ErrCode::MalformedXml, "missing closing XML tag"));
+      return Err(S3Error::new(
+        S3ErrCode::MalformedXml,
+        "missing closing XML tag",
+      ));
     };
     out.push(&body_start[..end_pos]);
     rest = &body_start[end_pos + close.len()..];
@@ -657,7 +679,10 @@ pub fn parse_delete_xml(raw: &[u8]) -> S3Result<DeleteObjectsReq> {
   let text = from_utf8(raw)
     .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "XML payload must be UTF-8"))?;
   if !text.contains("<Delete") {
-    return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <Delete> root"));
+    return Err(S3Error::new(
+      S3ErrCode::MalformedXml,
+      "missing <Delete> root",
+    ));
   }
   let quiet = first_tag_text(text, "Quiet")?.is_some_and(|v| v.eq_ignore_ascii_case("true"));
   let obj_blocks = iter_tag_blocks(text, "Object")?;
@@ -670,10 +695,16 @@ pub fn parse_delete_xml(raw: &[u8]) -> S3Result<DeleteObjectsReq> {
   let mut target_li = Vec::with_capacity(obj_blocks.len());
   for block in obj_blocks {
     let Some(key) = first_tag_text(block, "Key")? else {
-      return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <Key> inside <Object>"));
+      return Err(S3Error::new(
+        S3ErrCode::MalformedXml,
+        "missing <Key> inside <Object>",
+      ));
     };
     if key.is_empty() {
-      return Err(S3Error::new(S3ErrCode::MalformedXml, "empty <Key> inside <Object>"));
+      return Err(S3Error::new(
+        S3ErrCode::MalformedXml,
+        "empty <Key> inside <Object>",
+      ));
     }
     let version_id = first_tag_text(block, "VersionId")?.filter(|v| !v.is_empty());
     target_li.push(DeleteTarget { key, version_id });
@@ -710,7 +741,10 @@ pub fn parse_complete_multipart_xml(raw: &[u8]) -> S3Result<Vec<CompletePartReq>
   let mut out = Vec::with_capacity(part_blocks.len());
   for block in part_blocks {
     let Some(num_str) = first_tag_text(block, "PartNumber")? else {
-      return Err(S3Error::new(S3ErrCode::MalformedXml, "missing <PartNumber>"));
+      return Err(S3Error::new(
+        S3ErrCode::MalformedXml,
+        "missing <PartNumber>",
+      ));
     };
     let part_number = num_str
       .parse::<u32>()

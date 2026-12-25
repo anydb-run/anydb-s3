@@ -123,7 +123,11 @@ async fn send_signed(
       }
       let body_start = hdr_end + 4;
       if method == "HEAD" || status == 204 || status == 304 {
-        break HttpResp { status, headers, body: Vec::new() };
+        break HttpResp {
+          status,
+          headers,
+          body: Vec::new(),
+        };
       }
       let cl = content_len.unwrap_or(0);
       while raw.len() < body_start + cl {
@@ -205,13 +209,31 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   let host = addr.to_string();
   let creds = (ak.as_str(), sk.as_slice());
 
-  assert_eq!(send_signed(addr, &host, "PUT", "/ver-bkt", creds, &[], b"").await.status, 200);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/ver-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
   let v_init = send_signed(addr, &host, "GET", "/ver-bkt?versioning", creds, &[], b"").await;
   assert_eq!(v_init.status, 200);
   assert!(!v_init.body_str().contains("Enabled"));
 
   let enable_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
-  assert_eq!(send_signed(addr, &host, "PUT", "/ver-bkt?versioning", creds, &[], enable_xml).await.status, 200);
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/ver-bkt?versioning",
+      creds,
+      &[],
+      enable_xml
+    )
+    .await
+    .status,
+    200
+  );
   assert!(
     send_signed(addr, &host, "GET", "/ver-bkt?versioning", creds, &[], b"")
       .await
@@ -220,21 +242,51 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   );
 
   // Two versions of same key + readable individually by versionId.
-  let p1 = send_signed(addr, &host, "PUT", "/ver-bkt/doc.txt", creds, &[], b"version-one-bytes-0123456789").await;
+  let p1 = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/ver-bkt/doc.txt",
+    creds,
+    &[],
+    b"version-one-bytes-0123456789",
+  )
+  .await;
   assert_eq!(p1.status, 200);
   let v1 = p1.header("x-amz-version-id").expect("v1").to_owned();
 
-  let p2 = send_signed(addr, &host, "PUT", "/ver-bkt/doc.txt", creds, &[], b"version-two").await;
+  let p2 = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/ver-bkt/doc.txt",
+    creds,
+    &[],
+    b"version-two",
+  )
+  .await;
   assert_eq!(p2.status, 200);
   let v2 = p2.header("x-amz-version-id").expect("v2").to_owned();
   assert_ne!(v1, v2);
 
   assert_eq!(
-    send_signed(addr, &host, "GET", &format!("/ver-bkt/doc.txt?versionId={v1}"), creds, &[], b"").await.body,
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      &format!("/ver-bkt/doc.txt?versionId={v1}"),
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .body,
     b"version-one-bytes-0123456789"
   );
   assert_eq!(
-    send_signed(addr, &host, "GET", "/ver-bkt/doc.txt", creds, &[], b"").await.body,
+    send_signed(addr, &host, "GET", "/ver-bkt/doc.txt", creds, &[], b"")
+      .await
+      .body,
     b"version-two"
   );
 
@@ -249,7 +301,17 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   assert_eq!(missing_cur.status, 404);
   assert_eq!(missing_cur.header("x-amz-delete-marker"), Some("true"));
   assert_eq!(
-    send_signed(addr, &host, "GET", &format!("/ver-bkt/doc.txt?versionId={dm_id}"), creds, &[], b"").await.status,
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      &format!("/ver-bkt/doc.txt?versionId={dm_id}"),
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
     405
   );
 
@@ -257,9 +319,22 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
   let vers = send_signed(addr, &host, "GET", "/ver-bkt?versions", creds, &[], b"").await;
   assert_eq!(vers.status, 200);
   assert!(vers.body_str().contains("<DeleteMarker>"));
-  assert!(vers.body_str().contains(&format!("<VersionId>{v1}</VersionId>")));
-  assert!(vers.body_str().contains(&format!("<VersionId>{v2}</VersionId>")));
-  assert_eq!(send_signed(addr, &host, "DELETE", "/ver-bkt", creds, &[], b"").await.status, 409);
+  assert!(
+    vers
+      .body_str()
+      .contains(&format!("<VersionId>{v1}</VersionId>"))
+  );
+  assert!(
+    vers
+      .body_str()
+      .contains(&format!("<VersionId>{v2}</VersionId>"))
+  );
+  assert_eq!(
+    send_signed(addr, &host, "DELETE", "/ver-bkt", creds, &[], b"")
+      .await
+      .status,
+    409
+  );
 
   // Copy historical v1 + UploadPartCopy slice from v1 + UploadPartCopy OOB -> 400.
   let cp_v1 = send_signed(
@@ -268,37 +343,114 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     "PUT",
     "/ver-bkt/restored-v1.txt",
     creds,
-    &[("x-amz-copy-source", &format!("/ver-bkt/doc.txt?versionId={v1}"))],
+    &[(
+      "x-amz-copy-source",
+      &format!("/ver-bkt/doc.txt?versionId={v1}"),
+    )],
     b"",
-  ).await;
+  )
+  .await;
   assert_eq!(cp_v1.status, 200);
-  assert_eq!(cp_v1.header("x-amz-copy-source-version-id"), Some(v1.as_str()));
   assert_eq!(
-    send_signed(addr, &host, "GET", "/ver-bkt/restored-v1.txt", creds, &[], b"").await.body,
+    cp_v1.header("x-amz-copy-source-version-id"),
+    Some(v1.as_str())
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      "/ver-bkt/restored-v1.txt",
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .body,
     b"version-one-bytes-0123456789"
   );
 
   // Deleting the delete marker permanently promotes v2 back to current!
-  let del_dm = send_signed(addr, &host, "DELETE", &format!("/ver-bkt/doc.txt?versionId={dm_id}"), creds, &[], b"").await;
+  let del_dm = send_signed(
+    addr,
+    &host,
+    "DELETE",
+    &format!("/ver-bkt/doc.txt?versionId={dm_id}"),
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(del_dm.status, 204);
   assert_eq!(del_dm.header("x-amz-delete-marker"), Some("true"));
   assert_eq!(
-    send_signed(addr, &host, "GET", "/ver-bkt/doc.txt", creds, &[], b"").await.body,
+    send_signed(addr, &host, "GET", "/ver-bkt/doc.txt", creds, &[], b"")
+      .await
+      .body,
     b"version-two"
   );
 
   // Multipart UploadPartCopy + ListMultipartUploads pagination + ListParts marker.
-  let u1_resp = send_signed(addr, &host, "POST", "/ver-bkt/dir/u1.bin?uploads", creds, &[], b"").await;
+  let u1_resp = send_signed(
+    addr,
+    &host,
+    "POST",
+    "/ver-bkt/dir/u1.bin?uploads",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   let u1 = xml_tag(u1_resp.body_str(), "UploadId").expect("u1");
-  let u2_resp = send_signed(addr, &host, "POST", "/ver-bkt/dir/u2.bin?uploads", creds, &[], b"").await;
+  let u2_resp = send_signed(
+    addr,
+    &host,
+    "POST",
+    "/ver-bkt/dir/u2.bin?uploads",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   let u2 = xml_tag(u2_resp.body_str(), "UploadId").expect("u2");
 
-  let lmu1 = send_signed(addr, &host, "GET", "/ver-bkt?uploads&prefix=dir%2F&max-uploads=1", creds, &[], b"").await;
+  let lmu1 = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/ver-bkt?uploads&prefix=dir%2F&max-uploads=1",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert!(lmu1.body_str().contains("<IsTruncated>true</IsTruncated>"));
   assert!(lmu1.body_str().contains("dir/u1.bin"));
-  let lmu2 = send_signed(addr, &host, "GET", "/ver-bkt?uploads&prefix=dir%2F&max-uploads=1&key-marker=dir%2Fu1.bin", creds, &[], b"").await;
+  let lmu2 = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/ver-bkt?uploads&prefix=dir%2F&max-uploads=1&key-marker=dir%2Fu1.bin",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert!(lmu2.body_str().contains("dir/u2.bin"));
-  assert_eq!(send_signed(addr, &host, "DELETE", &format!("/ver-bkt/dir/u2.bin?uploadId={u2}"), creds, &[], b"").await.status, 204);
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "DELETE",
+      &format!("/ver-bkt/dir/u2.bin?uploadId={u2}"),
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
+    204
+  );
 
   // OOB copy range -> 400 InvalidArgument.
   assert_eq!(
@@ -313,7 +465,9 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
         ("x-amz-copy-source-range", "bytes=0-999"),
       ],
       b"",
-    ).await.status,
+    )
+    .await
+    .status,
     400
   );
   let p_copy1 = send_signed(
@@ -323,13 +477,19 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     &format!("/ver-bkt/dir/u1.bin?partNumber=1&uploadId={u1}"),
     creds,
     &[
-      ("x-amz-copy-source", &format!("/ver-bkt/doc.txt?versionId={v1}")),
+      (
+        "x-amz-copy-source",
+        &format!("/ver-bkt/doc.txt?versionId={v1}"),
+      ),
       ("x-amz-copy-source-range", "bytes=0-10"),
     ],
     b"",
-  ).await;
+  )
+  .await;
   assert_eq!(p_copy1.status, 200);
-  let et1 = xml_tag(p_copy1.body_str(), "ETag").expect("et1").replace("&quot;", "\"");
+  let et1 = xml_tag(p_copy1.body_str(), "ETag")
+    .expect("et1")
+    .replace("&quot;", "\"");
   let p_up2 = send_signed(
     addr,
     &host,
@@ -338,17 +498,51 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     creds,
     &[],
     b"-TAIL",
-  ).await;
+  )
+  .await;
   let et2 = p_up2.header("etag").expect("et2").to_owned();
 
-  let lp_page = send_signed(addr, &host, "GET", &format!("/ver-bkt/dir/u1.bin?uploadId={u1}&part-number-marker=1&max-parts=1"), creds, &[], b"").await;
-  assert!(lp_page.body_str().contains("<PartNumberMarker>1</PartNumberMarker>"));
+  let lp_page = send_signed(
+    addr,
+    &host,
+    "GET",
+    &format!("/ver-bkt/dir/u1.bin?uploadId={u1}&part-number-marker=1&max-parts=1"),
+    creds,
+    &[],
+    b"",
+  )
+  .await;
+  assert!(
+    lp_page
+      .body_str()
+      .contains("<PartNumberMarker>1</PartNumberMarker>")
+  );
   assert!(lp_page.body_str().contains("<PartNumber>2</PartNumber>"));
   assert!(!lp_page.body_str().contains("<PartNumber>1</PartNumber>"));
 
-  let comp_xml = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part></CompleteMultipartUpload>");
-  assert_eq!(send_signed(addr, &host, "POST", &format!("/ver-bkt/dir/u1.bin?uploadId={u1}"), creds, &[], comp_xml.as_bytes()).await.status, 200);
-  assert_eq!(send_signed(addr, &host, "GET", "/ver-bkt/dir/u1.bin", creds, &[], b"").await.body, b"version-one-TAIL");
+  let comp_xml = format!(
+    "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part></CompleteMultipartUpload>"
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "POST",
+      &format!("/ver-bkt/dir/u1.bin?uploadId={u1}"),
+      creds,
+      &[],
+      comp_xml.as_bytes()
+    )
+    .await
+    .status,
+    200
+  );
+  assert_eq!(
+    send_signed(addr, &host, "GET", "/ver-bkt/dir/u1.bin", creds, &[], b"")
+      .await
+      .body,
+    b"version-one-TAIL"
+  );
 
   // Delete all versions cleanly and delete bucket.
   let vers_all = send_signed(addr, &host, "GET", "/ver-bkt?versions", creds, &[], b"").await;
@@ -357,10 +551,28 @@ async fn versioning_delete_markers_list_versions_and_multipart_copy() {
     let block = &cursor[pos..];
     let k = xml_tag(block, "Key").expect("k");
     let vid = xml_tag(block, "VersionId").expect("vid");
-    assert_eq!(send_signed(addr, &host, "DELETE", &format!("/ver-bkt/{k}?versionId={vid}"), creds, &[], b"").await.status, 204);
+    assert_eq!(
+      send_signed(
+        addr,
+        &host,
+        "DELETE",
+        &format!("/ver-bkt/{k}?versionId={vid}"),
+        creds,
+        &[],
+        b""
+      )
+      .await
+      .status,
+      204
+    );
     cursor = &block["<Version>".len()..];
   }
-  assert_eq!(send_signed(addr, &host, "DELETE", "/ver-bkt", creds, &[], b"").await.status, 204);
+  assert_eq!(
+    send_signed(addr, &host, "DELETE", "/ver-bkt", creds, &[], b"")
+      .await
+      .status,
+    204
+  );
 
   stop.trigger();
   let _ = srv.await;
@@ -378,18 +590,53 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
 
   // Object-lock enabled bucket auto-enables versioning.
   assert_eq!(
-    send_signed(addr, &host, "PUT", "/sec-bkt", creds, &[("x-amz-bucket-object-lock-enabled", "true")], b"").await.status,
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/sec-bkt",
+      creds,
+      &[("x-amz-bucket-object-lock-enabled", "true")],
+      b""
+    )
+    .await
+    .status,
     200
   );
-  assert!(send_signed(addr, &host, "GET", "/sec-bkt?object-lock", creds, &[], b"").await.body_str().contains("<ObjectLockEnabled>Enabled</ObjectLockEnabled>"));
+  assert!(
+    send_signed(addr, &host, "GET", "/sec-bkt?object-lock", creds, &[], b"")
+      .await
+      .body_str()
+      .contains("<ObjectLockEnabled>Enabled</ObjectLockEnabled>")
+  );
 
   // Lifecycle validation (Days: 0 -> 400 InvalidArgument) + CRUD.
   let bad_lc = b"<LifecycleConfiguration><Rule><ID>r0</ID><Status>Enabled</Status><Expiration><Days>0</Days></Expiration></Rule></LifecycleConfiguration>";
-  assert_eq!(send_signed(addr, &host, "PUT", "/sec-bkt?lifecycle", creds, &[], bad_lc).await.status, 400);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/sec-bkt?lifecycle", creds, &[], bad_lc)
+      .await
+      .status,
+    400
+  );
   let ok_lc = b"<LifecycleConfiguration><Rule><ID>expire-logs</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>";
-  assert_eq!(send_signed(addr, &host, "PUT", "/sec-bkt?lifecycle", creds, &[], ok_lc).await.status, 200);
-  assert!(send_signed(addr, &host, "GET", "/sec-bkt?lifecycle", creds, &[], b"").await.body_str().contains("<Days>30</Days>"));
-  assert_eq!(send_signed(addr, &host, "DELETE", "/sec-bkt?lifecycle", creds, &[], b"").await.status, 204);
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/sec-bkt?lifecycle", creds, &[], ok_lc)
+      .await
+      .status,
+    200
+  );
+  assert!(
+    send_signed(addr, &host, "GET", "/sec-bkt?lifecycle", creds, &[], b"")
+      .await
+      .body_str()
+      .contains("<Days>30</Days>")
+  );
+  assert_eq!(
+    send_signed(addr, &host, "DELETE", "/sec-bkt?lifecycle", creds, &[], b"")
+      .await
+      .status,
+    204
+  );
 
   // Retention GOVERNANCE + Legal Hold delete protection + bypass + DeleteObjects partial error.
   let p_gov = send_signed(
@@ -400,42 +647,148 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
     creds,
     &[
       ("x-amz-object-lock-mode", "GOVERNANCE"),
-      ("x-amz-object-lock-retain-until-date", "2099-01-01T00:00:00Z"),
+      (
+        "x-amz-object-lock-retain-until-date",
+        "2099-01-01T00:00:00Z",
+      ),
       ("x-amz-object-lock-legal-hold", "ON"),
     ],
     b"locked-data",
-  ).await;
+  )
+  .await;
   assert_eq!(p_gov.status, 200);
-  let vid_gov = p_gov.header("x-amz-version-id").expect("vid_gov").to_owned();
+  let vid_gov = p_gov
+    .header("x-amz-version-id")
+    .expect("vid_gov")
+    .to_owned();
 
   // Put unlocked object too.
-  let p_free = send_signed(addr, &host, "PUT", "/sec-bkt/free.txt", creds, &[], b"free-data").await;
-  let vid_free = p_free.header("x-amz-version-id").expect("vid_free").to_owned();
+  let p_free = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/sec-bkt/free.txt",
+    creds,
+    &[],
+    b"free-data",
+  )
+  .await;
+  let vid_free = p_free
+    .header("x-amz-version-id")
+    .expect("vid_free")
+    .to_owned();
 
   // Direct version delete blocked by Legal Hold even with bypass; batch DeleteObjects returns partial Error + Deleted.
   assert_eq!(
-    send_signed(addr, &host, "DELETE", &format!("/sec-bkt/locked.txt?versionId={vid_gov}"), creds, &[("x-amz-bypass-governance-retention", "true")], b"").await.status,
+    send_signed(
+      addr,
+      &host,
+      "DELETE",
+      &format!("/sec-bkt/locked.txt?versionId={vid_gov}"),
+      creds,
+      &[("x-amz-bypass-governance-retention", "true")],
+      b""
+    )
+    .await
+    .status,
     403
   );
-  let batch_xml = format!("<Delete><Object><Key>locked.txt</Key><VersionId>{vid_gov}</VersionId></Object><Object><Key>free.txt</Key><VersionId>{vid_free}</VersionId></Object></Delete>");
-  let batch_resp = send_signed(addr, &host, "POST", "/sec-bkt?delete", creds, &[], batch_xml.as_bytes()).await;
+  let batch_xml = format!(
+    "<Delete><Object><Key>locked.txt</Key><VersionId>{vid_gov}</VersionId></Object><Object><Key>free.txt</Key><VersionId>{vid_free}</VersionId></Object></Delete>"
+  );
+  let batch_resp = send_signed(
+    addr,
+    &host,
+    "POST",
+    "/sec-bkt?delete",
+    creds,
+    &[],
+    batch_xml.as_bytes(),
+  )
+  .await;
   assert_eq!(batch_resp.status, 200);
-  assert!(batch_resp.body_str().contains("<Deleted><Key>free.txt</Key>"));
-  assert!(batch_resp.body_str().contains("<Error><Key>locked.txt</Key><Code>AccessDenied</Code>"));
+  assert!(
+    batch_resp
+      .body_str()
+      .contains("<Deleted><Key>free.txt</Key>")
+  );
+  assert!(
+    batch_resp
+      .body_str()
+      .contains("<Error><Key>locked.txt</Key><Code>AccessDenied</Code>")
+  );
 
   // Turn Legal Hold OFF -> still blocked without bypass, allowed WITH bypass!
   let lh_off = b"<LegalHold><Status>OFF</Status></LegalHold>";
-  assert_eq!(send_signed(addr, &host, "PUT", &format!("/sec-bkt/locked.txt?legal-hold&versionId={vid_gov}"), creds, &[], lh_off).await.status, 200);
-  assert_eq!(send_signed(addr, &host, "DELETE", &format!("/sec-bkt/locked.txt?versionId={vid_gov}"), creds, &[], b"").await.status, 403);
   assert_eq!(
-    send_signed(addr, &host, "DELETE", &format!("/sec-bkt/locked.txt?versionId={vid_gov}"), creds, &[("x-amz-bypass-governance-retention", "true")], b"").await.status,
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      &format!("/sec-bkt/locked.txt?legal-hold&versionId={vid_gov}"),
+      creds,
+      &[],
+      lh_off
+    )
+    .await
+    .status,
+    200
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "DELETE",
+      &format!("/sec-bkt/locked.txt?versionId={vid_gov}"),
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
+    403
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "DELETE",
+      &format!("/sec-bkt/locked.txt?versionId={vid_gov}"),
+      creds,
+      &[("x-amz-bypass-governance-retention", "true")],
+      b""
+    )
+    .await
+    .status,
     204
   );
 
   // Default bucket encryption + SSE-C single & multipart + at-rest ciphertext verification.
   let enc_xml = b"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>";
-  assert_eq!(send_signed(addr, &host, "PUT", "/sec-bkt?encryption", creds, &[], enc_xml).await.status, 200);
-  let p_sse = send_signed(addr, &host, "PUT", "/sec-bkt/default-sse.txt", creds, &[], b"sse-s3").await;
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/sec-bkt?encryption",
+      creds,
+      &[],
+      enc_xml
+    )
+    .await
+    .status,
+    200
+  );
+  let p_sse = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/sec-bkt/default-sse.txt",
+    creds,
+    &[],
+    b"sse-s3",
+  )
+  .await;
   assert_eq!(p_sse.header("x-amz-server-side-encryption"), Some("AES256"));
 
   let k1 = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
@@ -458,7 +811,9 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
         ("x-amz-server-side-encryption-customer-key-MD5", md2),
       ],
       secret_msg,
-    ).await.status,
+    )
+    .await
+    .status,
     400
   );
   assert_eq!(
@@ -474,17 +829,36 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
         ("x-amz-server-side-encryption-customer-key-MD5", md1),
       ],
       secret_msg,
-    ).await.status,
+    )
+    .await
+    .status,
     200
   );
 
   // Verify raw KV row does NOT contain plaintext bytes!
-  let sec_res = plane.resource_by_name(tid, "default", EngineId::S3.get(), "sec-bkt").await.unwrap().unwrap();
-  let raw_kv = kv.get(&object_current_key(sec_res.resource_id, "ssec.bin"), None, None).await.unwrap().unwrap();
+  let sec_res = plane
+    .resource_by_name(tid, "default", EngineId::S3.get(), "sec-bkt")
+    .await
+    .unwrap()
+    .unwrap();
+  let raw_kv = kv
+    .get(
+      &object_current_key(sec_res.resource_id, "ssec.bin"),
+      None,
+      None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
   assert!(!raw_kv.windows(secret_msg.len()).any(|w| w == secret_msg));
 
   // Missing key on GET -> 400; wrong key -> 403; right key + Range -> 206; GetObjectAttributes -> ObjectSize.
-  assert_eq!(send_signed(addr, &host, "GET", "/sec-bkt/ssec.bin", creds, &[], b"").await.status, 400);
+  assert_eq!(
+    send_signed(addr, &host, "GET", "/sec-bkt/ssec.bin", creds, &[], b"")
+      .await
+      .status,
+    400
+  );
   assert_eq!(
     send_signed(
       addr,
@@ -498,7 +872,9 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
         ("x-amz-server-side-encryption-customer-key-MD5", md2),
       ],
       b"",
-    ).await.status,
+    )
+    .await
+    .status,
     403
   );
   let r_ssec = send_signed(
@@ -514,13 +890,27 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
       ("Range", "bytes=4-9"),
     ],
     b"",
-  ).await;
+  )
+  .await;
   assert_eq!(r_ssec.status, 206);
   assert_eq!(r_ssec.body, b"SECRET");
 
-  let attrs = send_signed(addr, &host, "GET", "/sec-bkt/ssec.bin?attributes", creds, &[], b"").await;
+  let attrs = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/sec-bkt/ssec.bin?attributes",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(attrs.status, 200);
-  assert!(attrs.body_str().contains(&format!("<ObjectSize>{}</ObjectSize>", secret_msg.len())));
+  assert!(
+    attrs
+      .body_str()
+      .contains(&format!("<ObjectSize>{}</ObjectSize>", secret_msg.len()))
+  );
 
   // Large SSE-C MultipartUpload (> 16KiB out-of-line in ObjStore) without resending key on Complete!
   let init_mp = send_signed(
@@ -535,7 +925,8 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
       ("x-amz-server-side-encryption-customer-key-MD5", md1),
     ],
     b"",
-  ).await;
+  )
+  .await;
   assert_eq!(init_mp.status, 200);
   let uid = xml_tag(init_mp.body_str(), "UploadId").expect("uid");
   let part1 = vec![0x7au8; 20 * 1024];
@@ -551,11 +942,27 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
       ("x-amz-server-side-encryption-customer-key-MD5", md1),
     ],
     &part1,
-  ).await;
+  )
+  .await;
   assert_eq!(up1.status, 200);
   let et1 = up1.header("etag").expect("et1").to_owned();
-  let comp = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part></CompleteMultipartUpload>");
-  assert_eq!(send_signed(addr, &host, "POST", &format!("/sec-bkt/mp-ssec.bin?uploadId={uid}"), creds, &[], comp.as_bytes()).await.status, 200);
+  let comp = format!(
+    "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part></CompleteMultipartUpload>"
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "POST",
+      &format!("/sec-bkt/mp-ssec.bin?uploadId={uid}"),
+      creds,
+      &[],
+      comp.as_bytes()
+    )
+    .await
+    .status,
+    200
+  );
 
   // Confirm stored ObjStore blob is sealed (not 0x7a repeated plaintext).
   let page = obj.list_page(&ListPageReq::prefix("", 100)).await.unwrap();
@@ -577,7 +984,8 @@ async fn lifecycle_object_lock_encryption_and_ssec_at_rest() {
       ("x-amz-server-side-encryption-customer-key-MD5", md1),
     ],
     b"",
-  ).await;
+  )
+  .await;
   assert_eq!(get_mp_ssec.status, 200);
   assert_eq!(get_mp_ssec.body, part1);
 

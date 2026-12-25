@@ -9,9 +9,7 @@ use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms, percent_decode},
-  checksum::{
-    open_sse_c_stored, parse_sse_c_headers, seal_sse_c, ssec_part_aad,
-  },
+  checksum::{open_sse_c_stored, parse_sse_c_headers, seal_sse_c, ssec_part_aad},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     MultipartPartRecord, ObjectExtraMeta, S3Store, compute_etag_128, format_etag_str, mp_part_key,
@@ -44,17 +42,24 @@ fn parse_copy_source_hdr(raw: &str) -> S3Result<(String, String, Option<String>)
 }
 
 fn parse_copy_source_range(raw: &str, total: u64) -> S3Result<(u64, u64)> {
-  let spec = raw
-    .trim()
-    .strip_prefix("bytes=")
-    .ok_or_else(|| S3Error::new(S3ErrCode::InvalidArgument, "invalid x-amz-copy-source-range"))?;
-  let (s_str, e_str) = spec
-    .split_once('-')
-    .ok_or_else(|| S3Error::new(S3ErrCode::InvalidArgument, "invalid x-amz-copy-source-range"))?;
-  let start = s_str
-    .trim()
-    .parse::<u64>()
-    .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid copy source range start"))?;
+  let spec = raw.trim().strip_prefix("bytes=").ok_or_else(|| {
+    S3Error::new(
+      S3ErrCode::InvalidArgument,
+      "invalid x-amz-copy-source-range",
+    )
+  })?;
+  let (s_str, e_str) = spec.split_once('-').ok_or_else(|| {
+    S3Error::new(
+      S3ErrCode::InvalidArgument,
+      "invalid x-amz-copy-source-range",
+    )
+  })?;
+  let start = s_str.trim().parse::<u64>().map_err(|_| {
+    S3Error::new(
+      S3ErrCode::InvalidArgument,
+      "invalid copy source range start",
+    )
+  })?;
   let end = e_str
     .trim()
     .parse::<u64>()
@@ -110,7 +115,10 @@ impl<
       .load_object_by_version(src_res.resource_id, &src_key, src_vid.as_deref())
       .await?
     else {
-      return Err(S3Error::new(S3ErrCode::NoSuchKey, "copy source does not exist"));
+      return Err(S3Error::new(
+        S3ErrCode::NoSuchKey,
+        "copy source does not exist",
+      ));
     };
     if is_dm {
       return Err(S3Error::new(
@@ -119,9 +127,10 @@ impl<
       ));
     }
 
-    let src_etag = src_ex_opt
-      .as_ref()
-      .map_or_else(|| format!("{:016x}", src_cur.etag), ObjectExtraMeta::etag_str);
+    let src_etag = src_ex_opt.as_ref().map_or_else(
+      || format!("{:016x}", src_cur.etag),
+      ObjectExtraMeta::etag_str,
+    );
     if let Some(cond_resp) = check_read_preconditions(ctx, &src_etag, src_cur.updated_ms, true)? {
       return Ok(cond_resp);
     }
@@ -175,7 +184,13 @@ impl<
       };
       let plain = if let Some(sk) = &src_ssec {
         let mp_parts = src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts);
-        open_sse_c_stored(&sk.key, src_res.resource_id, &src_key, mp_parts, &raw_stored)?
+        open_sse_c_stored(
+          &sk.key,
+          src_res.resource_id,
+          &src_key,
+          mp_parts,
+          &raw_stored,
+        )?
       } else {
         raw_stored
       };
@@ -187,9 +202,9 @@ impl<
         None => plain,
       }
     } else {
-      let ex = src_ex_opt.as_ref().ok_or_else(|| {
-        S3Error::new(S3ErrCode::InternalError, "missing source ObjectExtraMeta")
-      })?;
+      let ex = src_ex_opt
+        .as_ref()
+        .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing source ObjectExtraMeta"))?;
       let ok = ObjKey::parse(&ex.obj_key)?;
       match range_bounds {
         Some((start, end)) => {
@@ -277,7 +292,10 @@ impl<
         .get(&mp_upload_key(dst_bucket_id, upload_id), None)
         .await?
         .ok_or_else(|| {
-          S3Error::new(S3ErrCode::NoSuchUpload, "multipart upload aborted or completed")
+          S3Error::new(
+            S3ErrCode::NoSuchUpload,
+            "multipart upload aborted or completed",
+          )
         })?;
       push_unique_fence(kv, &mut fence_li, &pkey)?;
       txn.put(pkey, icode::encode(&part_rec))?;
@@ -303,8 +321,14 @@ impl<
         }
         if !up.sse_c_alg.is_empty() {
           resp = resp
-            .header("x-amz-server-side-encryption-customer-algorithm", up.sse_c_alg)
-            .header("x-amz-server-side-encryption-customer-key-md5", up.sse_c_key_md5);
+            .header(
+              "x-amz-server-side-encryption-customer-algorithm",
+              up.sse_c_alg,
+            )
+            .header(
+              "x-amz-server-side-encryption-customer-key-md5",
+              up.sse_c_key_md5,
+            );
         }
         Ok(resp)
       }

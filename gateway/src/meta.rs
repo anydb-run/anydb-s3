@@ -12,15 +12,15 @@ use anydb_rel_sys::ResourceRow;
 use anydb_spi_kv::{CdcSource, KvStore, KvTxn, ShardFence};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_proto::{EventTxnSink, ProtoErr, ProtoResult};
-use anydb_spi_rel::{
-  IdRange, RelAutoId, RelIndex, RelResult, RelRow, RelTable, RelTxn, ShardKey,
-};
+use anydb_spi_rel::{IdRange, RelAutoId, RelIndex, RelResult, RelRow, RelTable, RelTxn, ShardKey};
 use anydb_spi_tenant::{
   AuthSession, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineEnd, EngineHub,
   EngineLink, Error as SpiTenantError, ProvisionReq, ProvisionRes, Result as SpiTenantResult,
   RetireReq, TenantAuthSpi,
 };
-use anydb_spi_type::{ColId, DatabaseId, Datum, EngineId, IndexId, ResourceId, SchemaId, TableId, TenantId};
+use anydb_spi_type::{
+  ColId, DatabaseId, Datum, EngineId, IndexId, ResourceId, SchemaId, TableId, TenantId,
+};
 use anydb_store::KvRelEngine;
 use anydb_tenant::TenantPlane;
 use icode::{Decode, Encode};
@@ -30,7 +30,7 @@ use crate::{
   auth::{CAP_S3_WRITE, now_ms, refresh_tenant_state},
   error::{S3ErrCode, S3Error, S3Result},
   usage_quota::{
-    NoopQuotaLease, NoopUsageSink, S3QuotaLedger, S3QuotaLeaseSpi, S3UsageAccumulator, S3UsageSink,
+    NoopQuotaLease, NoopUsageSink, S3QuotaLeaseSpi, S3QuotaLedger, S3UsageAccumulator, S3UsageSink,
   },
 };
 
@@ -487,7 +487,10 @@ pub fn push_unique_fence<K: KvStore>(
   key: &[u8],
 ) -> S3Result<()> {
   let fence = kv.shard_fence(key)?;
-  if !fence_li.iter().any(|existing| existing.shard == fence.shard) {
+  if !fence_li
+    .iter()
+    .any(|existing| existing.shard == fence.shard)
+  {
     fence_li.push(fence);
   }
   Ok(())
@@ -554,7 +557,12 @@ impl<K: KvStore + Clone> RelIndex for TenantRel<'_, K> {
       let tbl = self.rel.table_handle(ResourceRow::TABLE)?;
       let shard = ShardKey::from_u64(self.tenant_id.get());
       let ukey = tbl.index_key(&shard, index, key_li)?;
-      if let Some(handle_raw) = self.rel.kv().get(ukey.as_slice(), Some(txn.start_ts().get()), None).await? {
+      if let Some(handle_raw) = self
+        .rel
+        .kv()
+        .get(ukey.as_slice(), Some(txn.start_ts().get()), None)
+        .await?
+      {
         return Ok(vec![anydb_spi_rel::Handle::new(handle_raw)]);
       }
       return Ok(Vec::new());
@@ -656,7 +664,10 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     if !is_valid_bucket_name(bucket) {
-      return Err(S3Error::new(S3ErrCode::InvalidBucketName, "invalid bucket name"));
+      return Err(S3Error::new(
+        S3ErrCode::InvalidBucketName,
+        "invalid bucket name",
+      ));
     }
     refresh_tenant_state(&self.plane, session.tenant_id).await?;
     let Some(res) = self
@@ -669,10 +680,16 @@ impl<
       )
       .await?
     else {
-      return Err(S3Error::new(S3ErrCode::NoSuchBucket, "bucket does not exist"));
+      return Err(S3Error::new(
+        S3ErrCode::NoSuchBucket,
+        "bucket does not exist",
+      ));
     };
     let Some(rid) = ResourceId::new(res.resource_id) else {
-      return Err(S3Error::new(S3ErrCode::InternalError, "zero bucket resource id"));
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "zero bucket resource id",
+      ));
     };
     self.plane.sync_gate_cdc().await?;
     let gate = self.plane.check_gate_fresh(session.tenant_id)?;
@@ -710,7 +727,9 @@ impl<
     push_unique_fence(self.plane.store(), fence_li, &bkey)?;
     if entry.ref_cnt <= 1 {
       txn.delete(bkey)?;
-      return ObjKey::parse(&entry.obj_key).map(Some).map_err(S3Error::from);
+      return ObjKey::parse(&entry.obj_key)
+        .map(Some)
+        .map_err(S3Error::from);
     }
     entry.ref_cnt = entry.ref_cnt.saturating_sub(1);
     txn.put(bkey, icode::encode(&entry))?;

@@ -91,11 +91,7 @@ impl<
   L: S3QuotaLeaseSpi + 'static,
 > S3Store<B, O, S, L>
 {
-  pub(crate) async fn store_large_payload(
-    &self,
-    obj_key: &ObjKey,
-    data: &[u8],
-  ) -> S3Result<u32> {
+  pub(crate) async fn store_large_payload(&self, obj_key: &ObjKey, data: &[u8]) -> S3Result<u32> {
     let crc = crc32c(data);
     let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
     let meta = if data.len() <= MAX_SMALL_OBJ_BYTE {
@@ -307,7 +303,10 @@ impl<
         if matches!(err, KvErr::Conflict | KvErr::AlreadyExists)
           && (if_match.is_some() || if_none_match.is_some())
         {
-          S3Error::new(S3ErrCode::PreconditionFailed, "concurrent conditional conflict")
+          S3Error::new(
+            S3ErrCode::PreconditionFailed,
+            "concurrent conditional conflict",
+          )
         } else {
           S3Error::from(err)
         }
@@ -354,7 +353,10 @@ impl<
         if !sse_c_alg.is_empty() {
           resp = resp
             .header("x-amz-server-side-encryption-customer-algorithm", sse_c_alg)
-            .header("x-amz-server-side-encryption-customer-key-md5", sse_c_key_md5);
+            .header(
+              "x-amz-server-side-encryption-customer-key-md5",
+              sse_c_key_md5,
+            );
         }
         resp = apply_checksum_header(resp, checksum_alg, &checksum_b64);
         Ok(resp)
@@ -383,8 +385,9 @@ impl<
       .authorize_bucket(session, bucket, CapMask::from_raw(CAP_S3_READ))
       .await?;
     let req_vid = query.get("versionId");
-    let Some((cur, ex, is_delete_marker)) =
-      self.load_object_by_version(res.resource_id, key, req_vid).await?
+    let Some((cur, ex, is_delete_marker)) = self
+      .load_object_by_version(res.resource_id, key, req_vid)
+      .await?
     else {
       if let Some(dm_vid) = self.latest_is_delete_marker(res.resource_id, key).await? {
         return Ok(
@@ -394,7 +397,10 @@ impl<
             .header("x-amz-version-id", dm_vid),
         );
       }
-      return Err(S3Error::new(S3ErrCode::NoSuchKey, "object key does not exist"));
+      return Err(S3Error::new(
+        S3ErrCode::NoSuchKey,
+        "object key does not exist",
+      ));
     };
     if is_delete_marker {
       let dm_vid = ex.as_ref().map_or("", |e| e.version_id.as_str());
@@ -468,10 +474,19 @@ impl<
         resp = resp.stream_body(stream);
       }
       if let Some((start, end)) = range_bounds {
-        resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
+        resp = resp.header(
+          "content-range",
+          format!("bytes {start}-{end}/{}", cur.size_byte),
+        );
       }
       self.record_read_usage(session.tenant_id, &res, 0, now_ms());
-      return Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, ex.as_ref()));
+      return Ok(apply_object_headers(
+        resp,
+        query,
+        &etag,
+        cur.updated_ms,
+        ex.as_ref(),
+      ));
     }
 
     if let Some(ssec) = &req_ssec {
@@ -479,7 +494,10 @@ impl<
         cur.inline_data
       } else {
         let extra = ex.as_ref().ok_or_else(|| {
-          S3Error::new(S3ErrCode::InternalError, "missing ObjectExtraMeta for out-of-line object")
+          S3Error::new(
+            S3ErrCode::InternalError,
+            "missing ObjectExtraMeta for out-of-line object",
+          )
         })?;
         let obj_key = ObjKey::parse(&extra.obj_key)?;
         self.obj.get(&obj_key).await?.data
@@ -495,10 +513,19 @@ impl<
       };
       let mut resp = Response::from_vec(status, payload);
       if let Some((start, end)) = range_bounds {
-        resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
+        resp = resp.header(
+          "content-range",
+          format!("bytes {start}-{end}/{}", cur.size_byte),
+        );
       }
       self.record_read_usage(session.tenant_id, &res, slice_len, now_ms());
-      return Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, ex.as_ref()));
+      return Ok(apply_object_headers(
+        resp,
+        query,
+        &etag,
+        cur.updated_ms,
+        ex.as_ref(),
+      ));
     }
 
     if cur.placement == Placement::Inline {
@@ -512,14 +539,26 @@ impl<
       };
       let mut resp = Response::from_vec(status, payload);
       if let Some((start, end)) = range_bounds {
-        resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
+        resp = resp.header(
+          "content-range",
+          format!("bytes {start}-{end}/{}", cur.size_byte),
+        );
       }
       self.record_read_usage(session.tenant_id, &res, slice_len, now_ms());
-      return Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, ex.as_ref()));
+      return Ok(apply_object_headers(
+        resp,
+        query,
+        &etag,
+        cur.updated_ms,
+        ex.as_ref(),
+      ));
     }
 
     let extra = ex.as_ref().ok_or_else(|| {
-      S3Error::new(S3ErrCode::InternalError, "missing ObjectExtraMeta for out-of-line object")
+      S3Error::new(
+        S3ErrCode::InternalError,
+        "missing ObjectExtraMeta for out-of-line object",
+      )
     })?;
     let obj_key = ObjKey::parse(&extra.obj_key)?;
     if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
@@ -545,10 +584,19 @@ impl<
       };
       let mut resp = Response::from_vec(status, payload);
       if let Some((start, end)) = range_bounds {
-        resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
+        resp = resp.header(
+          "content-range",
+          format!("bytes {start}-{end}/{}", cur.size_byte),
+        );
       }
       self.record_read_usage(session.tenant_id, &res, slice_len, now_ms());
-      return Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, Some(extra)));
+      return Ok(apply_object_headers(
+        resp,
+        query,
+        &etag,
+        cur.updated_ms,
+        Some(extra),
+      ));
     }
 
     let range_spec = match range_bounds {
@@ -602,10 +650,19 @@ impl<
 
     let mut resp = Response::stream_with(status, stream_body);
     if let Some((start, end)) = range_bounds {
-      resp = resp.header("content-range", format!("bytes {start}-{end}/{}", cur.size_byte));
+      resp = resp.header(
+        "content-range",
+        format!("bytes {start}-{end}/{}", cur.size_byte),
+      );
     }
     self.record_read_usage(session.tenant_id, &res, slice_len, now_ms());
-    Ok(apply_object_headers(resp, query, &etag, cur.updated_ms, Some(extra)))
+    Ok(apply_object_headers(
+      resp,
+      query,
+      &etag,
+      cur.updated_ms,
+      Some(extra),
+    ))
   }
 }
 

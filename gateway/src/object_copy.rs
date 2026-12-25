@@ -1,8 +1,6 @@
 //! S3 server-side `CopyObject` operation with versionId, SSE-C, tagging directive, and conditionals.
 
-use anydb_obj_s3::{
-  ObjectCurrentRecord, Placement, key::object_current_key, placement_for,
-};
+use anydb_obj_s3::{ObjectCurrentRecord, Placement, key::object_current_key, placement_for};
 use anydb_spi_kv::{CdcSource, KeyVersion, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
@@ -18,7 +16,9 @@ use crate::{
     format_etag_str, push_unique_fence, scoped_obj_key,
   },
   object::{check_write_preconditions, validate_object_key},
-  object_version::{WriteObjectOutcome, WriteObjectSpec, check_read_preconditions, extract_put_headers},
+  object_version::{
+    WriteObjectOutcome, WriteObjectSpec, check_read_preconditions, extract_put_headers,
+  },
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::render_copy_object,
@@ -82,9 +82,10 @@ impl<
       }
     }
 
-    let src_etag = src_ex_opt
-      .as_ref()
-      .map_or_else(|| format!("{:016x}", src_cur.etag), ObjectExtraMeta::etag_str);
+    let src_etag = src_ex_opt.as_ref().map_or_else(
+      || format!("{:016x}", src_cur.etag),
+      ObjectExtraMeta::etag_str,
+    );
     if let Some(resp) = check_read_preconditions(ctx, &src_etag, src_cur.updated_ms, true)? {
       return Ok(resp);
     }
@@ -101,12 +102,7 @@ impl<
     let (dst_ver_state, dst_lock_cfg, dst_enc_cfg) =
       self.load_bucket_write_cfgs(dst_res.resource_id).await?;
     let now = now_ms();
-    let dst_hdrs = extract_put_headers(
-      ctx,
-      dst_lock_cfg.as_ref(),
-      dst_enc_cfg.as_ref(),
-      now,
-    )?;
+    let dst_hdrs = extract_put_headers(ctx, dst_lock_cfg.as_ref(), dst_enc_cfg.as_ref(), now)?;
 
     let quota_guard = self
       .reserve_object_write_quota(WriteQuotaReq {
@@ -127,73 +123,89 @@ impl<
     let kv = self.plane.store();
     let dst_cur_key = object_current_key(dst_res.resource_id, dst_key);
     let commit_res: S3Result<(WriteObjectOutcome, KeyVersion)> = async {
-      let (new_inline, new_blob_entry, final_size, final_crc, final_placement, sse_c_alg, sse_c_key_md5) =
-        if needs_reencrypt {
-          let raw_stored = if src_cur.placement == Placement::Inline {
-            src_cur.inline_data.clone()
-          } else {
-            let ex = src_ex_opt.as_ref().ok_or_else(|| {
-              S3Error::new(S3ErrCode::InternalError, "missing source ObjectExtraMeta")
-            })?;
-            let ok = ObjKey::parse(&ex.obj_key)?;
-            self.obj.get(&ok).await?.data
-          };
-          let plain = if let Some(sk) = &src_ssec {
-            let mp_parts = src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts);
-            open_sse_c_stored(&sk.key, src_res.resource_id, &src_key, mp_parts, &raw_stored)?
-          } else {
-            raw_stored
-          };
-          let (ehi, elo) = compute_etag_128(&plain);
-          final_etag_hi = ehi;
-          final_etag_lo = elo;
-          let p_size = plain.len() as u64;
-          let (alg, md5, stored) = if let Some(dk) = &dst_hdrs.sse_c {
-            (
-              String::from("AES256"),
-              dk.key_md5_b64.clone(),
-              seal_sse_c(&dk.key, &ssec_object_aad(dst_res.resource_id, dst_key), &plain)?,
-            )
-          } else {
-            (String::new(), String::new(), plain)
-          };
-          let scrc = crc32c(&stored);
-          let plc = placement_for(stored.len() as u64, false);
-          if plc == Placement::Inline {
-            (stored, None, p_size, scrc, plc, alg, md5)
-          } else {
-            let bid = self.plane.alloc_global(b"s3_blob").await?;
-            let ok = scoped_obj_key(session.tenant_id, dst_res.resource_id, "o", dst_key, bid)?;
-            new_ok_cleanup = Some(ok.clone());
-            let vcrc = self.store_large_payload(&ok, &stored).await?;
-            let entry = BlobEntry {
-              blob_id: bid,
-              obj_key: ok.as_str().to_owned(),
-              ref_cnt: 1,
-              crc32c: vcrc,
-              size_byte: stored.len() as u64,
-            };
-            (Vec::new(), Some(entry), p_size, scrc, plc, alg, md5)
-          }
+      let (
+        new_inline,
+        new_blob_entry,
+        final_size,
+        final_crc,
+        final_placement,
+        sse_c_alg,
+        sse_c_key_md5,
+      ) = if needs_reencrypt {
+        let raw_stored = if src_cur.placement == Placement::Inline {
+          src_cur.inline_data.clone()
         } else {
-          (
-            src_cur.inline_data.clone(),
-            None,
-            src_cur.size_byte,
-            src_ex_opt.as_ref().map_or(0, |e| e.crc32c),
-            src_cur.placement,
-            String::new(),
-            String::new(),
-          )
+          let ex = src_ex_opt.as_ref().ok_or_else(|| {
+            S3Error::new(S3ErrCode::InternalError, "missing source ObjectExtraMeta")
+          })?;
+          let ok = ObjKey::parse(&ex.obj_key)?;
+          self.obj.get(&ok).await?.data
         };
+        let plain = if let Some(sk) = &src_ssec {
+          let mp_parts = src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts);
+          open_sse_c_stored(
+            &sk.key,
+            src_res.resource_id,
+            &src_key,
+            mp_parts,
+            &raw_stored,
+          )?
+        } else {
+          raw_stored
+        };
+        let (ehi, elo) = compute_etag_128(&plain);
+        final_etag_hi = ehi;
+        final_etag_lo = elo;
+        let p_size = plain.len() as u64;
+        let (alg, md5, stored) = if let Some(dk) = &dst_hdrs.sse_c {
+          (
+            String::from("AES256"),
+            dk.key_md5_b64.clone(),
+            seal_sse_c(
+              &dk.key,
+              &ssec_object_aad(dst_res.resource_id, dst_key),
+              &plain,
+            )?,
+          )
+        } else {
+          (String::new(), String::new(), plain)
+        };
+        let scrc = crc32c(&stored);
+        let plc = placement_for(stored.len() as u64, false);
+        if plc == Placement::Inline {
+          (stored, None, p_size, scrc, plc, alg, md5)
+        } else {
+          let bid = self.plane.alloc_global(b"s3_blob").await?;
+          let ok = scoped_obj_key(session.tenant_id, dst_res.resource_id, "o", dst_key, bid)?;
+          new_ok_cleanup = Some(ok.clone());
+          let vcrc = self.store_large_payload(&ok, &stored).await?;
+          let entry = BlobEntry {
+            blob_id: bid,
+            obj_key: ok.as_str().to_owned(),
+            ref_cnt: 1,
+            crc32c: vcrc,
+            size_byte: stored.len() as u64,
+          };
+          (Vec::new(), Some(entry), p_size, scrc, plc, alg, md5)
+        }
+      } else {
+        (
+          src_cur.inline_data.clone(),
+          None,
+          src_cur.size_byte,
+          src_ex_opt.as_ref().map_or(0, |e| e.crc32c),
+          src_cur.placement,
+          String::new(),
+          String::new(),
+        )
+      };
 
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
       let prev_dst = match txn.get(&dst_cur_key, None).await? {
-        Some(raw) => Some(
-          icode::decode::<ObjectCurrentRecord>(&raw)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectCurrentRecord"))?,
-        ),
+        Some(raw) => Some(icode::decode::<ObjectCurrentRecord>(&raw).map_err(|_| {
+          S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectCurrentRecord")
+        })?),
         None => None,
       };
       let prev_dst_ex = match txn

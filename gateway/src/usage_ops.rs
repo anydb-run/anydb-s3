@@ -173,8 +173,9 @@ impl<
       }
 
       let (guard, seed_gen) = self.quota.begin_seed(scope_key);
-      let (used_bytes, used_objs, snapshot_ts) =
-        self.scan_bucket_logical_usage_at(scope_key.bucket_id).await?;
+      let (used_bytes, used_objs, snapshot_ts) = self
+        .scan_bucket_logical_usage_at(scope_key.bucket_id)
+        .await?;
       let fresh_cfg = self
         .load_bucket_cfg::<S3BucketQuotaCfg>(scope_key.bucket_id, CFG_QUOTA)
         .await?
@@ -387,7 +388,9 @@ impl<
       max_object_count,
       incarnation: res.incarnation,
     };
-    self.save_bucket_cfg(res.resource_id, CFG_QUOTA, &cfg).await?;
+    self
+      .save_bucket_cfg(res.resource_id, CFG_QUOTA, &cfg)
+      .await?;
     let scope_key = QuotaScopeKey {
       tenant_id: session.tenant_id,
       bucket_id: res.resource_id,
@@ -432,11 +435,10 @@ impl<
         (bytes, objs)
       }
     };
-    let (pending_bytes, pending_objs) = self.usage.pending_bucket_delta(
-      session.tenant_id,
-      res.resource_id,
-      res.incarnation,
-    );
+    let (pending_bytes, pending_objs) =
+      self
+        .usage
+        .pending_bucket_delta(session.tenant_id, res.resource_id, res.incarnation);
     let xml = render_bucket_usage_xml(
       bucket,
       res.incarnation,

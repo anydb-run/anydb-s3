@@ -261,8 +261,14 @@ pub(crate) fn apply_object_headers(
     }
     if !ex.sse_c_alg.is_empty() {
       resp = resp
-        .header("x-amz-server-side-encryption-customer-algorithm", ex.sse_c_alg.clone())
-        .header("x-amz-server-side-encryption-customer-key-md5", ex.sse_c_key_md5.clone());
+        .header(
+          "x-amz-server-side-encryption-customer-algorithm",
+          ex.sse_c_alg.clone(),
+        )
+        .header(
+          "x-amz-server-side-encryption-customer-key-md5",
+          ex.sse_c_key_md5.clone(),
+        );
     }
     if ex.retention_mode != RETENTION_NONE {
       let m = if ex.retention_mode == RETENTION_COMPLIANCE {
@@ -270,12 +276,10 @@ pub(crate) fn apply_object_headers(
       } else {
         "GOVERNANCE"
       };
-      resp = resp
-        .header("x-amz-object-lock-mode", m)
-        .header(
-          "x-amz-object-lock-retain-until-date",
-          format_iso8601_ms(ex.retain_until_ms),
-        );
+      resp = resp.header("x-amz-object-lock-mode", m).header(
+        "x-amz-object-lock-retain-until-date",
+        format_iso8601_ms(ex.retain_until_ms),
+      );
     }
     if ex.legal_hold {
       resp = resp.header("x-amz-object-lock-legal-hold", "ON");
@@ -289,7 +293,10 @@ pub(crate) fn apply_object_headers(
       .or_else(|| stored.filter(|s| !s.is_empty()))
       .map(str::to_owned)
   };
-  if let Some(v) = opt_hdr("response-cache-control", extra.map(|e| e.cache_control.as_str())) {
+  if let Some(v) = opt_hdr(
+    "response-cache-control",
+    extra.map(|e| e.cache_control.as_str()),
+  ) {
     resp = resp.header("cache-control", v);
   }
   if let Some(v) = opt_hdr(
@@ -330,12 +337,20 @@ pub(crate) fn check_read_preconditions<G>(
       "x-amz-copy-source-if-unmodified-since",
     )
   } else {
-    ("if-match", "if-none-match", "if-modified-since", "if-unmodified-since")
+    (
+      "if-match",
+      "if-none-match",
+      "if-modified-since",
+      "if-unmodified-since",
+    )
   };
   if let Some(m) = ctx.header(h_match)
     && !etag_header_matches(m, etag)
   {
-    return Err(S3Error::new(S3ErrCode::PreconditionFailed, "If-Match failed"));
+    return Err(S3Error::new(
+      S3ErrCode::PreconditionFailed,
+      "If-Match failed",
+    ));
   }
   if let Some(nm) = ctx.header(h_none)
     && etag_header_matches(nm, etag)
@@ -543,7 +558,9 @@ impl<
     };
     let v_cand = format_version_id(hlc_physical_ms, seq);
     for vid in [v_cand.as_str(), "null"] {
-      if let Some(raw) = kv.get(&version_meta_key(bucket_id, key, vid), None, None).await?
+      if let Some(raw) = kv
+        .get(&version_meta_key(bucket_id, key, vid), None, None)
+        .await?
         && let Ok(vm) = icode::decode::<ObjectVersionMeta>(&raw)
         && vm.hlc_ms == hlc_physical_ms
         && vm.seq == seq

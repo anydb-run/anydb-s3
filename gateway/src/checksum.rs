@@ -364,8 +364,7 @@ pub fn parse_sse_c_headers<G>(ctx: &Ctx<G>, copy_source: bool) -> S3Result<Optio
 /// Encrypts `plain` with customer key via HMAC-SHA256-CTR + MAC (`nonce(16) || tag(32) || ct`).
 pub fn seal_sse_c(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> S3Result<Vec<u8>> {
   let mut nonce = [0u8; 16];
-  random_fill(&mut nonce)
-    .map_err(|_| S3Error::new(S3ErrCode::InternalError, "CSPRNG failure"))?;
+  random_fill(&mut nonce).map_err(|_| S3Error::new(S3ErrCode::InternalError, "CSPRNG failure"))?;
   let mut out = Vec::with_capacity(48 + plain.len());
   out.extend_from_slice(&nonce);
   out.extend_from_slice(&[0u8; 32]);
@@ -456,7 +455,11 @@ pub fn parse_http_or_iso_secs(raw: &str) -> Option<i64> {
         let day = d_parts[0].parse::<u8>().ok()?;
         let month = parse_month_abbr(d_parts[1])?;
         let y_short = d_parts[2].parse::<i64>().ok()?;
-        let year = if y_short < 70 { 2000 + y_short } else { 1900 + y_short };
+        let year = if y_short < 70 {
+          2000 + y_short
+        } else {
+          1900 + y_short
+        };
         let (h, m, sec) = parse_hms(parts[1])?;
         return unix_secs_from_utc(year, month, day, h, m, sec);
       }
@@ -544,7 +547,10 @@ pub fn parse_byte_range(header_val: &str, total: u64) -> S3Result<(u64, u64)> {
     .strip_prefix("bytes=")
     .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "unsupported Range unit"))?;
   if spec.contains(',') {
-    return Err(S3Error::new(S3ErrCode::InvalidRange, "multi-range requests unsupported"));
+    return Err(S3Error::new(
+      S3ErrCode::InvalidRange,
+      "multi-range requests unsupported",
+    ));
   }
   let (start_s, end_s) = spec
     .split_once('-')
@@ -552,14 +558,20 @@ pub fn parse_byte_range(header_val: &str, total: u64) -> S3Result<(u64, u64)> {
   let start_s = start_s.trim();
   let end_s = end_s.trim();
   if total == 0 {
-    return Err(S3Error::new(S3ErrCode::InvalidRange, "empty object cannot satisfy range"));
+    return Err(S3Error::new(
+      S3ErrCode::InvalidRange,
+      "empty object cannot satisfy range",
+    ));
   }
   if start_s.is_empty() {
     let suffix = end_s
       .parse::<u64>()
       .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "invalid suffix byte range"))?;
     if suffix == 0 {
-      return Err(S3Error::new(S3ErrCode::InvalidRange, "zero-byte suffix range"));
+      return Err(S3Error::new(
+        S3ErrCode::InvalidRange,
+        "zero-byte suffix range",
+      ));
     }
     let start = total.saturating_sub(suffix);
     return Ok((start, total - 1));
@@ -568,7 +580,10 @@ pub fn parse_byte_range(header_val: &str, total: u64) -> S3Result<(u64, u64)> {
     .parse::<u64>()
     .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "invalid range start"))?;
   if start >= total {
-    return Err(S3Error::new(S3ErrCode::InvalidRange, "range start exceeds object size"));
+    return Err(S3Error::new(
+      S3ErrCode::InvalidRange,
+      "range start exceeds object size",
+    ));
   }
   let end = if end_s.is_empty() {
     total - 1
@@ -577,7 +592,10 @@ pub fn parse_byte_range(header_val: &str, total: u64) -> S3Result<(u64, u64)> {
       .parse::<u64>()
       .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "invalid range end"))?;
     if parsed_end < start {
-      return Err(S3Error::new(S3ErrCode::InvalidRange, "range end precedes start"));
+      return Err(S3Error::new(
+        S3ErrCode::InvalidRange,
+        "range end precedes start",
+      ));
     }
     parsed_end.min(total - 1)
   };
@@ -679,7 +697,11 @@ pub fn open_sse_c_stored(
           "truncated multipart SSE-C part body",
         ));
       }
-      let chunk = open_sse_c(key, &ssec_part_aad(bucket_id, upload_id, part_num), &raw[off..off + plen])?;
+      let chunk = open_sse_c(
+        key,
+        &ssec_part_aad(bucket_id, upload_id, part_num),
+        &raw[off..off + plen],
+      )?;
       plain.extend_from_slice(&chunk);
       off += plen;
     }
