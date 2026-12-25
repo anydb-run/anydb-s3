@@ -439,14 +439,11 @@ impl<
           None,
         )
         .await?;
+      consume_page_budget(rem_pages);
       if parts.is_empty() {
         return Ok(true);
       }
       let batch_len = parts.len();
-      // Count full 256-row part pages against the shared round budget without starving single-part upload sweeps.
-      if batch_len == DELETE_BATCH_LIMIT {
-        consume_page_budget(rem_pages);
-      }
       // Delete part blobs before removing KV tracking rows so transient ObjStore errors keep cleanup recoverable.
       let mut del_keys = Vec::with_capacity(batch_len);
       for p in parts {

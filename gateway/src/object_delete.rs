@@ -17,12 +17,12 @@ use crate::{
   checksum::verify_content_md5,
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    GatewayTxnSink, ObjectExtraMeta, ObjectVersionMeta, S3Store, VersionListEntry, extra_meta_key,
-    object_version_range, push_unique_fence, version_list_key, version_meta_key,
+    GatewayTxnSink, ObjectExtraMeta, ObjectVersionMeta, S3Store, VersionListEntry,
+    eval_auth_decision, extra_meta_key, object_version_range, push_unique_fence, version_list_key,
+    version_meta_key,
   },
   object::{build_event_payload, validate_object_key},
   object_version::{enforce_delete_lock, format_version_id},
-  policy_eval::{PolicyDecision, PolicyEvalReq, evaluate_bucket_policy},
   usage_ops::UsageDeltaSummary,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{DeletedXmlEntry, parse_delete_xml, render_delete_objects},
@@ -478,19 +478,20 @@ impl<
     } else {
       "s3:DeleteObject"
     };
+    let bypass_governance = ctx
+      .header("x-amz-bypass-governance-retention")
+      .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let res = self
-      .authorize_object(
+      .authorize_object_actions(
         session,
         bucket,
         key,
         action,
+        bypass_governance.then_some("s3:BypassGovernanceRetention"),
         CapMask::from_raw(CAP_S3_DELETE),
       )
       .await?;
     let versioning = self.load_versioning_state(res.resource_id).await?;
-    let bypass_governance = ctx
-      .header("x-amz-bypass-governance-retention")
-      .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let now = now_ms();
     let kv = self.plane.store();
 
@@ -572,116 +573,129 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     verify_content_md5(ctx.header("content-md5"), body)?;
-    let res = self
-      .authorize_bucket_action(
-        session,
-        bucket,
-        "s3:DeleteObject",
-        CapMask::from_raw(CAP_S3_DELETE),
-      )
-      .await?;
+    let del_cap = CapMask::from_raw(CAP_S3_DELETE);
+    let auth = self.prepare_bucket_auth(session, bucket, del_cap).await?;
+    let res = auth.res;
     let req = parse_delete_xml(body)?;
-    let policy_ctx = self.load_policy_ctx(session, res.resource_id).await?;
     let versioning = self.load_versioning_state(res.resource_id).await?;
     let bypass_governance = ctx
       .header("x-amz-bypass-governance-retention")
       .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let session_has_cap = session.cap_mask.contains(del_cap);
+
+    let mut allowed_targets = Vec::with_capacity(req.target_li.len());
+    let mut pre_err_li = Vec::new();
+    for target in &req.target_li {
+      validate_object_key(&target.key)?;
+      let action = if target.version_id.is_some() {
+        "s3:DeleteObjectVersion"
+      } else {
+        "s3:DeleteObject"
+      };
+      let decision = Self::evaluate_loaded_policy(
+        auth.policy_ctx.as_ref(),
+        session,
+        bucket,
+        action,
+        Some(&target.key),
+        None,
+      );
+      let mut permitted = eval_auth_decision(decision, auth.rbac_ok, session_has_cap);
+      if permitted && bypass_governance {
+        let bypass_decision = Self::evaluate_loaded_policy(
+          auth.policy_ctx.as_ref(),
+          session,
+          bucket,
+          "s3:BypassGovernanceRetention",
+          Some(&target.key),
+          None,
+        );
+        permitted = eval_auth_decision(bypass_decision, auth.rbac_ok, session_has_cap);
+      }
+      if permitted {
+        allowed_targets.push(target);
+      } else {
+        pre_err_li.push((
+          target.key.clone(),
+          S3ErrCode::AccessDenied,
+          String::from("Access Denied"),
+        ));
+      }
+    }
+
     let kv = self.plane.store();
     let now = now_ms();
 
     let mut orphan_li = Vec::new();
-    let mut deleted_li = Vec::with_capacity(req.target_li.len());
-    let mut err_li = Vec::new();
-    for attempt in 0..16_usize {
-      let mut txn = kv.begin(None).await?;
-      let mut fence_li = Vec::new();
-      let mut deleted_vks = HashSet::new();
-      orphan_li.clear();
-      deleted_li.clear();
-      err_li.clear();
-      let mut total_delta = UsageDeltaSummary::default();
+    let mut deleted_li = Vec::with_capacity(allowed_targets.len());
+    let mut err_li = pre_err_li.clone();
+    if !allowed_targets.is_empty() {
+      for attempt in 0..16_usize {
+        let mut txn = kv.begin(None).await?;
+        let mut fence_li = Vec::new();
+        let mut deleted_vks = HashSet::new();
+        orphan_li.clear();
+        deleted_li.clear();
+        err_li.clone_from(&pre_err_li);
+        let mut total_delta = UsageDeltaSummary::default();
 
-      for target in &req.target_li {
-        validate_object_key(&target.key)?;
-        if let Some((compiled, pab, principal_name)) = &policy_ctx {
-          let action = if target.version_id.is_some() {
-            "s3:DeleteObjectVersion"
-          } else {
-            "s3:DeleteObject"
-          };
-          let eval_req = PolicyEvalReq {
-            tenant_id: session.tenant_id.get(),
-            principal_id: session.principal_id.get(),
-            principal_name: principal_name.as_deref(),
-            action,
-            bucket,
-            key: Some(&target.key),
-            prefix: None,
-          };
-          if evaluate_bucket_policy(compiled, *pab, &eval_req) == PolicyDecision::ExplicitDeny {
-            err_li.push((
-              target.key.clone(),
-              S3ErrCode::AccessDenied,
-              String::from("Access Denied"),
-            ));
-            continue;
+        for target in &allowed_targets {
+          match self
+            .delete_single_in_txn(
+              &mut txn,
+              &mut fence_li,
+              &mut deleted_vks,
+              &mut orphan_li,
+              DeleteCtx {
+                versioning,
+                bucket_id: res.resource_id,
+                bucket,
+                key: &target.key,
+                version_id: target.version_id.as_deref(),
+                bypass_governance,
+                now,
+                session,
+              },
+            )
+            .await
+          {
+            Ok(outcome) => {
+              total_delta.logical_bytes = total_delta
+                .logical_bytes
+                .saturating_add(outcome.delta.logical_bytes);
+              total_delta.obj_cnt = total_delta.obj_cnt.saturating_add(outcome.delta.obj_cnt);
+              total_delta.meta_bytes = total_delta
+                .meta_bytes
+                .saturating_add(outcome.delta.meta_bytes);
+              deleted_li.push(DeletedXmlEntry {
+                key: target.key.clone(),
+                version_id: outcome.deleted_version_id,
+                delete_marker: outcome.delete_marker,
+                delete_marker_version_id: outcome.delete_marker_version_id,
+              });
+            }
+            Err(err) => err_li.push((target.key.clone(), err.code(), err.message().to_owned())),
           }
         }
-        match self
-          .delete_single_in_txn(
-            &mut txn,
-            &mut fence_li,
-            &mut deleted_vks,
-            &mut orphan_li,
-            DeleteCtx {
-              versioning,
-              bucket_id: res.resource_id,
-              bucket,
-              key: &target.key,
-              version_id: target.version_id.as_deref(),
-              bypass_governance,
-              now,
-              session,
-            },
-          )
-          .await
-        {
-          Ok(outcome) => {
-            total_delta.logical_bytes = total_delta
-              .logical_bytes
-              .saturating_add(outcome.delta.logical_bytes);
-            total_delta.obj_cnt = total_delta.obj_cnt.saturating_add(outcome.delta.obj_cnt);
-            total_delta.meta_bytes = total_delta
-              .meta_bytes
-              .saturating_add(outcome.delta.meta_bytes);
-            deleted_li.push(DeletedXmlEntry {
-              key: target.key.clone(),
-              version_id: outcome.deleted_version_id,
-              delete_marker: outcome.delete_marker,
-              delete_marker_version_id: outcome.delete_marker_version_id,
-            });
+        if !fence_li.is_empty() {
+          match txn.commit(&fence_li, None).await {
+            Ok(commit) => {
+              self.record_delete_usage(
+                session.tenant_id,
+                &res,
+                KeyVersion::new(commit.commit_ts),
+                total_delta,
+                now,
+              );
+              break;
+            }
+            Err(KvErr::Conflict) if attempt + 1 < 16 => continue,
+            Err(err) => return Err(err.into()),
           }
-          Err(err) => err_li.push((target.key.clone(), err.code(), err.message().to_owned())),
+        } else {
+          txn.rollback().await?;
+          break;
         }
-      }
-      if !fence_li.is_empty() {
-        match txn.commit(&fence_li, None).await {
-          Ok(commit) => {
-            self.record_delete_usage(
-              session.tenant_id,
-              &res,
-              KeyVersion::new(commit.commit_ts),
-              total_delta,
-              now,
-            );
-            break;
-          }
-          Err(KvErr::Conflict) if attempt + 1 < 16 => continue,
-          Err(err) => return Err(err.into()),
-        }
-      } else {
-        txn.rollback().await?;
-        break;
       }
     }
     self.delete_orphan_blobs(orphan_li).await;

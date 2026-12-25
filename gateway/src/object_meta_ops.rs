@@ -206,17 +206,17 @@ impl<
     query: &QueryParams,
   ) -> S3Result<Response> {
     validate_object_key(key)?;
+    let version_id = query.get("versionId");
+    let action = if version_id.is_some() {
+      "s3:GetObjectVersionTagging"
+    } else {
+      "s3:GetObjectTagging"
+    };
     let res = self
-      .authorize_object(
-        session,
-        bucket,
-        key,
-        "s3:GetObjectTagging",
-        CapMask::from_raw(CAP_S3_READ),
-      )
+      .authorize_object(session, bucket, key, action, CapMask::from_raw(CAP_S3_READ))
       .await?;
     let target = self
-      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .resolve_target_version(res.resource_id, key, version_id)
       .await?;
     let xml = render_tagging_xml(&target.extra.tags);
     let mut resp = Response::new(StatusCode::OK)
@@ -240,18 +240,24 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(key)?;
     verify_content_md5(ctx.header("content-md5"), body)?;
+    let version_id = query.get("versionId");
+    let action = if version_id.is_some() {
+      "s3:PutObjectVersionTagging"
+    } else {
+      "s3:PutObjectTagging"
+    };
     let res = self
       .authorize_object(
         session,
         bucket,
         key,
-        "s3:PutObjectTagging",
+        action,
         CapMask::from_raw(CAP_S3_WRITE),
       )
       .await?;
     let tags = parse_tagging_xml(body)?;
     let updated = self
-      .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
+      .mutate_object_extra_in_txn(res.resource_id, key, version_id, |extra| {
         extra.tags = tags.clone();
         Ok(())
       })
@@ -272,17 +278,23 @@ impl<
     query: &QueryParams,
   ) -> S3Result<Response> {
     validate_object_key(key)?;
+    let version_id = query.get("versionId");
+    let action = if version_id.is_some() {
+      "s3:DeleteObjectVersionTagging"
+    } else {
+      "s3:DeleteObjectTagging"
+    };
     let res = self
       .authorize_object(
         session,
         bucket,
         key,
-        "s3:DeleteObjectTagging",
+        action,
         CapMask::from_raw(CAP_S3_WRITE),
       )
       .await?;
     let updated = self
-      .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
+      .mutate_object_extra_in_txn(res.resource_id, key, version_id, |extra| {
         extra.tags.clear();
         Ok(())
       })
@@ -341,12 +353,16 @@ impl<
     body: &[u8],
   ) -> S3Result<Response> {
     validate_object_key(key)?;
+    let bypass = ctx
+      .header("x-amz-bypass-governance-retention")
+      .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let res = self
-      .authorize_object(
+      .authorize_object_actions(
         session,
         bucket,
         key,
         "s3:PutObjectRetention",
+        bypass.then_some("s3:BypassGovernanceRetention"),
         CapMask::from_raw(CAP_S3_WRITE),
       )
       .await?;
@@ -359,9 +375,6 @@ impl<
         "RetainUntilDate must be in the future",
       ));
     }
-    let bypass = ctx
-      .header("x-amz-bypass-governance-retention")
-      .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     self
       .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
         let ex_mode = extra.retention_mode;
@@ -462,17 +475,17 @@ impl<
     query: &QueryParams,
   ) -> S3Result<Response> {
     validate_object_key(key)?;
+    let version_id = query.get("versionId");
+    let action = if version_id.is_some() {
+      "s3:GetObjectVersionAttributes"
+    } else {
+      "s3:GetObjectAttributes"
+    };
     let res = self
-      .authorize_object(
-        session,
-        bucket,
-        key,
-        "s3:GetObject",
-        CapMask::from_raw(CAP_S3_READ),
-      )
+      .authorize_object(session, bucket, key, action, CapMask::from_raw(CAP_S3_READ))
       .await?;
     let target = self
-      .resolve_target_version(res.resource_id, key, query.get("versionId"))
+      .resolve_target_version(res.resource_id, key, version_id)
       .await?;
     let parts_cnt = target.extra.multipart_parts;
     let etag_hi = target.extra.etag_hi;

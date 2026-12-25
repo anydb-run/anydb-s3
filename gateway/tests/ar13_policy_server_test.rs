@@ -38,14 +38,44 @@ use hio::{
   time::{sleep, timeout},
 };
 
+macro_rules! sweep_ok {
+  ($s:expr) => {
+    $s.sweep_pending_cleanups(None).await.expect("sweep ok")
+  };
+}
+macro_rules! sweep_err {
+  ($s:expr) => {
+    $s.sweep_pending_cleanups(None).await.expect_err("e").code()
+  };
+}
+macro_rules! sweep_until_ok {
+  ($s:expr, $max:expr) => {{
+    let mut got = 0usize;
+    for _ in 0..$max {
+      if let Ok(n) = $s.sweep_pending_cleanups(None).await
+        && n > 0
+      {
+        got = n;
+        break;
+      }
+    }
+    assert_eq!(got, 1);
+  }};
+}
+macro_rules! mem_store {
+  () => {{
+    let (kv, obj) = (MemKvStore::new(), FailDeleteObjStore::new());
+    (kv.clone(), obj.clone(), S3Store::new(kv, obj).expect("s"))
+  }};
+}
+
 #[derive(Clone)]
 struct FailDeleteObjStore {
   inner: MemObjStore,
   recorded_puts: Rc<RefCell<Vec<String>>>,
   fail_key_substr: Rc<RefCell<Option<String>>>,
   delete_calls: Rc<Cell<usize>>,
-  delete_started: Rc<RefCell<Option<Shutdown>>>,
-  delete_resume: Rc<RefCell<Option<Shutdown>>>,
+  pause_gate: Rc<RefCell<Option<(Shutdown, Shutdown)>>>,
 }
 
 impl FailDeleteObjStore {
@@ -55,8 +85,7 @@ impl FailDeleteObjStore {
       recorded_puts: Rc::new(RefCell::new(Vec::new())),
       fail_key_substr: Rc::new(RefCell::new(None)),
       delete_calls: Rc::new(Cell::new(0)),
-      delete_started: Rc::new(RefCell::new(None)),
-      delete_resume: Rc::new(RefCell::new(None)),
+      pause_gate: Rc::new(RefCell::new(None)),
     }
   }
   fn should_fail(&self, key: &ObjKey) -> bool {
@@ -91,23 +120,23 @@ impl ObjStore for FailDeleteObjStore {
   }
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
     self.delete_calls.set(self.delete_calls.get() + 1);
-    if let Some(started) = self.delete_started.borrow_mut().take() {
+    let gate = self.pause_gate.borrow_mut().take();
+    if let Some((started, resume)) = gate {
       started.trigger();
-    }
-    let resume = self.delete_resume.borrow_mut().take();
-    if let Some(gate) = resume {
-      gate.wait().await;
+      resume.wait().await;
     }
     if self.should_fail(key) {
-      return Err(ObjErr::InvalidKey);
+      Err(ObjErr::InvalidKey)
+    } else {
+      self.inner.delete(key).await
     }
-    self.inner.delete(key).await
   }
   async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
     if self.should_fail(key) {
-      return Err(ObjErr::InvalidKey);
+      Err(ObjErr::InvalidKey)
+    } else {
+      self.inner.delete_if_version(key, expected_version).await
     }
-    self.inner.delete_if_version(key, expected_version).await
   }
 }
 
@@ -181,8 +210,7 @@ impl KvStore for FailScanKvStore {
     ts: Option<HlcTs>,
     dl: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
-    let matches_prefix = range.start.starts_with(&self.fail_prefix.borrow());
-    let n = if matches_prefix {
+    let n = if range.start.starts_with(&self.fail_prefix.borrow()) {
       self.fail_on_nth_scan.get()
     } else {
       0
@@ -206,20 +234,19 @@ impl CdcSource for FailScanKvStore {
 
 #[hio::test]
 async fn policy_enforces_20kib_limit_before_parsing_and_handles_many_keys_linearly() {
-  let kv = MemKvStore::new();
-  let obj = MemObjStore::new();
+  let (kv, obj) = (MemKvStore::new(), MemObjStore::new());
   let plane = TenantPlane::new(kv.clone()).expect("plane");
   plane.bootstrap_root(EngineMask::ALL).await.expect("root");
-  let (_tid, _owner, ak, sk) =
+  let (_, _, ak, sk) =
     setup_tenant_owner(&plane, "ar13-pol", "ar13pol", b"secret-ar13-policy").await;
 
   let stop = Shutdown::new();
   let bound = bind_test(kv, obj, None, stop.clone());
-  let addr = bound.local_addr().expect("local_addr");
-  let srv = spawn_local(async move { bound.serve().await });
-
-  let host = addr.to_string();
-  let creds = (ak.as_str(), sk.as_slice());
+  let (addr, srv) = (
+    bound.local_addr().expect("addr"),
+    spawn_local(async move { bound.serve().await }),
+  );
+  let (host, creds) = (addr.to_string(), (ak.as_str(), sk.as_slice()));
   assert_eq!(
     send_signed(addr, &host, "PUT", "/pol-bkt", creds, &[], b"")
       .await
@@ -228,47 +255,30 @@ async fn policy_enforces_20kib_limit_before_parsing_and_handles_many_keys_linear
   );
 
   macro_rules! put_pol {
-    ($body:expr) => {
-      send_signed(addr, &host, "PUT", "/pol-bkt?policy", creds, &[], $body).await
+    ($b:expr) => {
+      send_signed(addr, &host, "PUT", "/pol-bkt?policy", creds, &[], $b).await
     };
   }
-  let mut over = String::from(
-    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::pol-bkt/*","Condition":{"StringEquals":{"aws:Referer":[""#,
+  let over = format!(
+    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::pol-bkt/*","Condition":{{"StringEquals":{{"aws:Referer":["{}"]}}}}}}],"Pad":"end"}}"#,
+    "a".repeat(21 * 1024)
   );
-  while over.len() < 21 * 1024 {
-    over.push('a');
-  }
-  over.push_str(r#""]}}}],"Pad":"end"}"#);
-  let r_over = put_pol!(over.as_bytes());
-  assert_eq!(r_over.status, 400);
-  assert!(r_over.body_str().contains("<Code>MalformedPolicy</Code>"));
+  let r = put_pol!(over.as_bytes());
+  assert!(r.status == 400 && r.body_str().contains("<Code>MalformedPolicy</Code>"));
 
-  let r_raw = put_pol!(&vec![0xffu8; 21 * 1024]);
-  assert_eq!(r_raw.status, 400);
-  assert!(r_raw.body_str().contains("exceeds 20 KiB limit"));
+  let r = put_pol!(&vec![0xffu8; 21 * 1024]);
+  assert!(r.status == 400 && r.body_str().contains("exceeds 20 KiB limit"));
 
-  let mut many = String::from(
-    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":"123456789012"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pol-bkt/*","Condition":{"StringEquals":{"#,
+  let keys_json: Vec<String> = (0..1500).map(|i| format!(r#""k{i}":1"#)).collect();
+  let many = format!(
+    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Deny","Principal":{{"AWS":"123456789012"}},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pol-bkt/*","Condition":{{"StringEquals":{{"aws:PrincipalAccount":"1"}}}}}}],"Extra":{{{}}}}}"#,
+    keys_json.join(",")
   );
-  let mut idx = 0usize;
-  while many.len() < 18 * 1024 {
-    if idx > 0 {
-      many.push(',');
-    }
-    many.push_str(&format!(r#""k{idx}":1"#));
-    idx += 1;
-  }
-  many.push_str(r#"}}}]}"#);
-  assert!(many.len() <= 20 * 1024 && idx > 1400);
-  let r_many = put_pol!(many.as_bytes());
-  assert_eq!(r_many.status, 204, "status: {}", r_many.body_str());
-  assert!(r_many.header("x-amz-request-id").is_some());
-
-  let dup = many.replacen(r#""k10":1"#, r#""k0":1"#, 1);
-  let r_dup = put_pol!(dup.as_bytes());
-  assert_eq!(r_dup.status, 400);
-  assert!(r_dup.body_str().contains("duplicate key"));
-
+  assert!(many.len() <= 20 * 1024);
+  let r = put_pol!(many.as_bytes());
+  assert!(r.status == 204 && r.header("x-amz-request-id").is_some());
+  let r = put_pol!(many.replacen(r#""k10":1"#, r#""k0":1"#, 1).as_bytes());
+  assert!(r.status == 400 && r.body_str().contains("duplicate key"));
   stop.trigger();
   let _ = srv.await;
   sleep(Duration::from_millis(10)).await;
@@ -276,20 +286,23 @@ async fn policy_enforces_20kib_limit_before_parsing_and_handles_many_keys_linear
 
 #[hio::test]
 async fn bound_server_early_exit_without_stop_trigger_wakes_sweep_task() {
-  let (kv, obj) = (MemKvStore::new(), MemObjStore::new());
-  let bound = bind_test(kv, obj, Some(Duration::from_secs(60)), Shutdown::new());
-  let flag = bound.shutdown_flag();
-  let srv = spawn_local(async move { bound.serve().await });
-
+  let bound = bind_test(
+    MemKvStore::new(),
+    MemObjStore::new(),
+    Some(Duration::from_secs(60)),
+    Shutdown::new(),
+  );
+  let (flag, srv) = (
+    bound.shutdown_flag(),
+    spawn_local(async move { bound.serve().await }),
+  );
   sleep(Duration::from_millis(20)).await;
-  // Trigger HTTP server exit directly without calling external stop.trigger().
   flag.set();
-
-  timeout(Duration::from_millis(500), srv)
-    .await
-    .expect("serve() must exit within 500ms rather than hanging on sweep_task")
-    .expect("serve task must not panic")
-    .expect("unexpected serve IO error");
+  let res = timeout(Duration::from_millis(500), srv).await;
+  res
+    .expect("serve exit 500ms")
+    .expect("no panic")
+    .expect("no io err");
 }
 
 fn bind_test<
@@ -301,25 +314,15 @@ fn bind_test<
   interval: Option<Duration>,
   stop: Shutdown,
 ) -> BoundS3Server<B, O> {
-  bind_s3_gateway(
-    "127.0.0.1:0".parse().expect("addr"),
-    kv,
-    obj,
-    S3GatewayCfg {
-      max_skew_secs: None,
-      cleanup_sweep_interval: interval,
-      ..S3GatewayCfg::default()
-    },
-    stop,
-  )
-  .expect("bind")
+  let mut cfg = S3GatewayCfg::default();
+  (cfg.max_skew_secs, cfg.cleanup_sweep_interval) = (None, interval);
+  bind_s3_gateway("127.0.0.1:0".parse().expect("addr"), kv, obj, cfg, stop).expect("bind")
 }
 
 async fn put_kv_batches<B: KvStore>(kv: &B, mut items: Vec<(Vec<u8>, Vec<u8>)>) {
   while !items.is_empty() {
     let chunk_len = items.len().min(128);
-    let mut txn = kv.begin(None).await.expect("begin");
-    let mut fences = Vec::new();
+    let (mut txn, mut fences) = (kv.begin(None).await.expect("begin"), Vec::new());
     for (k, v) in items.drain(..chunk_len) {
       push_unique_fence(kv, &mut fences, &k).expect("fence");
       txn.put(k, v).expect("put");
@@ -329,11 +332,12 @@ async fn put_kv_batches<B: KvStore>(kv: &B, mut items: Vec<(Vec<u8>, Vec<u8>)>) 
 }
 
 fn part_rec_val(part_number: u32, obj_key: &str) -> Vec<u8> {
-  icode::encode(&MultipartPartRecord {
+  let rec = MultipartPartRecord {
     part_number,
     obj_key: obj_key.to_owned(),
     ..Default::default()
-  })
+  };
+  icode::encode(&rec)
 }
 
 async fn kv_get<B: KvStore>(kv: &B, key: &[u8]) -> Option<Vec<u8>> {
@@ -354,27 +358,54 @@ async fn put_obj(obj: &FailDeleteObjStore, key: &str, data: &[u8]) {
 }
 
 async fn seed_failing_upload_prefix<B: KvStore>(kv: &B, count: usize, tail_key: &[u8]) {
-  let fail_val = part_rec_val(1, "mp/fail-part");
-  let mut items = Vec::with_capacity(count * 2);
+  let (fail_val, mut items) = (
+    part_rec_val(1, "mp/fail-part"),
+    Vec::with_capacity(count * 2),
+  );
   for i in 0..count {
     let uid = format!("fail-{i:05}");
     let mk = cleanup_upload_key(0, &uid);
     assert!(mk.as_slice() < tail_key);
-    items.push((mk, vec![1]));
-    items.push((mp_part_key(0, &uid, 1), fail_val.clone()));
+    items.extend([(mk, vec![1]), (mp_part_key(0, &uid, 1), fail_val.clone())]);
   }
   put_kv_batches(kv, items).await;
 }
 
+async fn seed_tail_upload(
+  kv: &MemKvStore,
+  obj: &FailDeleteObjStore,
+  cnt: usize,
+  tail: &str,
+) -> Vec<u8> {
+  put_obj(obj, tail, b"tail").await;
+  let mk = cleanup_upload_key(9, tail);
+  seed_failing_upload_prefix(kv, cnt, &mk).await;
+  let recs = vec![
+    (mk.clone(), vec![1]),
+    (mp_part_key(9, tail, 1), part_rec_val(1, tail)),
+  ];
+  put_kv_batches(kv, recs).await;
+  *obj.fail_key_substr.borrow_mut() = Some(String::from("fail-part"));
+  mk
+}
+
+macro_rules! up_rec {
+  ($b:expr, $u:expr) => {{
+    let mut rec = MultipartUploadRecord::default();
+    (rec.bucket_id, rec.upload_id, rec.key) = ($b, $u.to_owned(), String::from("obj"));
+    icode::encode(&rec)
+  }};
+}
+
 async fn setup_sweep_env(
-  tenant_name: &str,
+  name: &str,
   slug: &str,
   secret: &[u8],
 ) -> (MemKvStore, FailDeleteObjStore, String, Vec<u8>) {
   let (kv, obj) = (MemKvStore::new(), FailDeleteObjStore::new());
   let plane = TenantPlane::new(kv.clone()).expect("plane");
   plane.bootstrap_root(EngineMask::ALL).await.expect("root");
-  let (_tid, _owner, ak, sk) = setup_tenant_owner(&plane, tenant_name, slug, secret).await;
+  let (_, _, ak, sk) = setup_tenant_owner(&plane, name, slug, secret).await;
   (kv, obj, ak, sk)
 }
 
@@ -382,30 +413,32 @@ async fn stage_bucket_aborted_uploads(
   kv: &MemKvStore,
   obj: &FailDeleteObjStore,
   creds: (&str, &[u8]),
-  bucket: &str,
-  key_prefix: &str,
-  upload_cnt: usize,
+  bkt: &str,
+  pfx: &str,
+  cnt: usize,
   parts: u32,
 ) {
   let stop = Shutdown::new();
   let bound = bind_test(kv.clone(), obj.clone(), None, stop.clone());
-  let addr = bound.local_addr().expect("addr");
+  let (addr, srv) = (
+    bound.local_addr().expect("addr"),
+    spawn_local(async move { bound.serve().await }),
+  );
   let host = addr.to_string();
-  let srv = spawn_local(async move { bound.serve().await });
 
   macro_rules! req {
     ($m:expr, $p:expr, $b:expr) => {
       send_signed(addr, &host, $m, $p, creds, &[], $b).await
     };
   }
-  assert_eq!(req!("PUT", &format!("/{bucket}"), b"").status, 200);
+  assert_eq!(req!("PUT", &format!("/{bkt}"), b"").status, 200);
   *obj.fail_key_substr.borrow_mut() = Some(String::from("mp/"));
   let part_17k = vec![0x5au8; 17 * 1024];
-  for i in 0..upload_cnt {
-    let path = if upload_cnt == 1 {
-      format!("/{bucket}/{key_prefix}")
+  for i in 0..cnt {
+    let path = if cnt == 1 {
+      format!("/{bkt}/{pfx}")
     } else {
-      format!("/{bucket}/{key_prefix}-{i:03}")
+      format!("/{bkt}/{pfx}-{i:03}")
     };
     let init = req!("POST", &format!("{path}?uploads"), b"");
     assert_eq!(init.status, 200);
@@ -416,8 +449,7 @@ async fn stage_bucket_aborted_uploads(
         &format!("{path}?partNumber={pn}&uploadId={uid}"),
         &part_17k
       );
-      assert_eq!(up.status, 200);
-      assert!(up.header("etag").is_some());
+      assert!(up.status == 200 && up.header("etag").is_some());
     }
     assert_eq!(
       req!("DELETE", &format!("{path}?uploadId={uid}"), b"").status,
@@ -431,40 +463,39 @@ async fn stage_bucket_aborted_uploads(
 
 async fn run_paused_sweep_and_stop(kv: &MemKvStore, obj: &FailDeleteObjStore) -> u64 {
   obj.delete_calls.set(0);
-  let entered = Shutdown::new();
-  let resume = Shutdown::new();
-  *obj.delete_started.borrow_mut() = Some(entered.clone());
-  *obj.delete_resume.borrow_mut() = Some(resume.clone());
+  let (entered, resume) = (Shutdown::new(), Shutdown::new());
+  *obj.pause_gate.borrow_mut() = Some((entered.clone(), resume.clone()));
 
   let stop = Shutdown::new();
-  let bound = bind_test(
-    kv.clone(),
-    obj.clone(),
-    Some(Duration::from_millis(5)),
-    stop.clone(),
-  );
+  let interval = Some(Duration::from_millis(5));
+  let bound = bind_test(kv.clone(), obj.clone(), interval, stop.clone());
   let srv = spawn_local(async move { bound.serve().await });
 
   entered.wait().await;
   let scans_at_pause = kv.scan_call_cnt();
   stop.trigger();
   resume.trigger();
-
-  timeout(Duration::from_millis(500), srv)
-    .await
-    .expect("serve stop timeout")
-    .expect("serve join")
-    .expect("serve error");
+  let res = timeout(Duration::from_millis(500), srv).await;
+  res.expect("stop").expect("join").expect("serve");
   scans_at_pause
 }
 
 async fn blob_count(obj: &FailDeleteObjStore, limit: usize) -> usize {
-  obj
-    .list_page(&ListPageReq::prefix("", limit))
-    .await
-    .expect("list")
-    .item_li
-    .len()
+  let req = ListPageReq::prefix("", limit);
+  obj.list_page(&req).await.expect("list").item_li.len()
+}
+
+async fn assert_drained(
+  kv: &MemKvStore,
+  obj: &FailDeleteObjStore,
+  mk: &[u8],
+  range: Option<(Vec<u8>, Vec<u8>)>,
+) {
+  assert_eq!(kv_get(kv, mk).await, None);
+  if let Some(r) = range {
+    assert!(kv_scan(kv, r).await.is_empty());
+  }
+  assert_eq!(blob_count(obj, 16).await, 0);
 }
 
 #[hio::test]
@@ -478,17 +509,29 @@ async fn sweep_pending_cleanups_paginates_past_256_and_isolates_item_failure() {
   *obj.fail_key_substr.borrow_mut() = Some(bad_blob_key.clone());
   let bound2 = bind_test(kv, obj.clone(), None, Shutdown::new());
 
-  assert_eq!(sweep_ok(bound2.store()).await, 259);
-  let mid_blobs = obj
+  let mut swept = 0usize;
+  for r in 0..16 {
+    let n = match bound2.store().sweep_pending_cleanups(None).await {
+      Ok(n) => n,
+      Err(err) => {
+        assert_eq!(err.code(), S3ErrCode::InvalidArgument);
+        break;
+      }
+    };
+    if r == 0 {
+      assert!(n > 0 && n <= 31, "round 0 swept {n}");
+    }
+    swept += n;
+  }
+  assert_eq!(swept, 259);
+  let page = obj
     .list_page(&ListPageReq::prefix("", 512))
     .await
-    .expect("list")
-    .item_li;
-  assert_eq!(mid_blobs.len(), 1);
-  assert_eq!(mid_blobs[0].key.as_str(), bad_blob_key);
+    .expect("list");
+  assert!(page.item_li.len() == 1 && page.item_li[0].key.as_str() == bad_blob_key);
 
   *obj.fail_key_substr.borrow_mut() = None;
-  assert_eq!(sweep_ok(bound2.store()).await, 1);
+  assert_eq!(sweep_ok!(bound2.store()), 1);
   assert_eq!(blob_count(&obj, 512).await, 0);
 }
 
@@ -497,8 +540,7 @@ async fn ar22_01_inflight_sweep_cancels_on_stop_without_next_page_or_item() {
   let (kv, obj, ak, sk) = setup_sweep_env("ar22-stop", "ar22stp", b"secret-ar22-stop").await;
   stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), "cancel-bkt", "k", 260, 1).await;
   let scans_at_pause = run_paused_sweep_and_stop(&kv, &obj).await;
-  assert_eq!(obj.delete_calls.get(), 1);
-  assert_eq!(kv.scan_call_cnt(), scans_at_pause);
+  assert!(obj.delete_calls.get() == 1 && kv.scan_call_cnt() == scans_at_pause);
   assert_eq!(blob_count(&obj, 512).await, 259);
 }
 
@@ -507,39 +549,34 @@ async fn ar22_01_sweep_corrupt_markers_discarded_and_some_bucket_uses_point_look
   let (kv, obj, ak, sk) = setup_sweep_env("ar22-cor", "ar22cor", b"secret-ar22-corrupt").await;
   stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), "cor-bkt", "u1", 1, 1).await;
 
-  let (mut bad_up, _) = cleanup_upload_all_range();
+  let (mut bad_up, mut bad_bkt, other_mk) = (
+    cleanup_upload_all_range().0,
+    cleanup_bucket_all_range().0,
+    cleanup_bucket_key(777),
+  );
   bad_up.extend_from_slice(&[0x00, 0x01]);
-  let (mut bad_bkt, _) = cleanup_bucket_all_range();
   bad_bkt.extend_from_slice(&[0x00, 0x01]);
-  let other_bkt_marker = cleanup_bucket_key(777);
   put_kv_batches(
     &kv,
     vec![
       (bad_up.clone(), vec![1]),
       (bad_bkt.clone(), vec![1]),
-      (other_bkt_marker.clone(), vec![1]),
+      (other_mk.clone(), vec![1]),
     ],
   )
   .await;
 
   let bound2 = bind_test(kv.clone(), obj.clone(), None, Shutdown::new());
-  let scans_before = kv.scan_call_cnt();
+  let (scans0, store2) = (kv.scan_call_cnt(), bound2.store());
   assert_eq!(
-    bound2
-      .store()
-      .sweep_pending_cleanups(Some(888))
-      .await
-      .expect("point"),
+    store2.sweep_pending_cleanups(Some(888)).await.expect("pt"),
     0
   );
-  assert_eq!(kv.scan_call_cnt(), scans_before + 1);
-  assert_eq!(kv_get(&kv, &other_bkt_marker).await, Some(vec![1]));
+  assert!(kv.scan_call_cnt() == scans0 + 1 && kv_get(&kv, &other_mk).await == Some(vec![1]));
 
-  assert_eq!(sweep_ok(bound2.store()).await, 2);
-  assert_eq!(kv_get(&kv, &bad_up).await, None);
-  assert_eq!(kv_get(&kv, &bad_bkt).await, None);
-  assert_eq!(kv_get(&kv, &other_bkt_marker).await, None);
-  assert_eq!(blob_count(&obj, 64).await, 0);
+  assert_eq!(sweep_ok!(store2), 2);
+  assert!(kv_get(&kv, &bad_up).await.is_none() && kv_get(&kv, &bad_bkt).await.is_none());
+  assert_drained(&kv, &obj, &other_mk, None).await;
 }
 
 #[hio::test]
@@ -547,19 +584,16 @@ async fn ar32_01_single_upload_300_parts_cancels_after_first_delete_and_preserve
   let (kv, obj, ak, sk) = setup_sweep_env("ar32-300", "ar32300", b"secret-ar32-300parts").await;
   stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), "big-bkt", "obj300", 1, 300).await;
 
-  let markers = kv_scan(&kv, cleanup_upload_all_range()).await;
-  assert_eq!(markers.len(), 1);
-  let marker_key = markers[0].key.clone();
-
+  let mk = kv_scan(&kv, cleanup_upload_all_range()).await[0]
+    .key
+    .clone();
   let _ = run_paused_sweep_and_stop(&kv, &obj).await;
-  assert_eq!(obj.delete_calls.get(), 1);
-  assert!(kv_get(&kv, &marker_key).await.is_some());
+  assert!(obj.delete_calls.get() == 1 && kv_get(&kv, &mk).await.is_some());
   assert_eq!(blob_count(&obj, 512).await, 299);
 
   let bound2 = bind_test(kv.clone(), obj.clone(), None, Shutdown::new());
-  assert_eq!(sweep_ok(bound2.store()).await, 1);
-  assert_eq!(kv_get(&kv, &marker_key).await, None);
-  assert_eq!(blob_count(&obj, 512).await, 0);
+  assert_eq!(sweep_ok!(bound2.store()), 1);
+  assert_drained(&kv, &obj, &mk, None).await;
 }
 
 #[hio::test]
@@ -567,227 +601,194 @@ async fn ar32_01_rolling_cursor_advances_past_8192_failing_prefix_and_reclaims_t
   let (kv, obj, ak, sk) = setup_sweep_env("ar32-cur", "ar32cur", b"secret-ar32-cursor").await;
   stage_bucket_aborted_uploads(&kv, &obj, (&ak, &sk), "tail-bkt", "valid-tail", 1, 1).await;
 
-  let tail_markers = kv_scan(&kv, cleanup_upload_all_range()).await;
-  assert_eq!(tail_markers.len(), 1);
-  let tail_mk = tail_markers[0].key.clone();
+  let tail_mk = kv_scan(&kv, cleanup_upload_all_range()).await[0]
+    .key
+    .clone();
   seed_failing_upload_prefix(&kv, 8250, &tail_mk).await;
-
   *obj.fail_key_substr.borrow_mut() = Some(String::from("fail-part"));
   let bound = bind_test(kv.clone(), obj.clone(), None, Shutdown::new());
-  assert_eq!(sweep_err(bound.store()).await, S3ErrCode::InvalidArgument);
+  assert_eq!(sweep_err!(bound.store()), S3ErrCode::InvalidArgument);
   assert_eq!(blob_count(&obj, 64).await, 1);
 
-  assert_eq!(sweep_ok(bound.store()).await, 1);
-  assert_eq!(kv_get(&kv, &tail_mk).await, None);
-  assert_eq!(blob_count(&obj, 64).await, 0);
-  assert_eq!(sweep_err(bound.store()).await, S3ErrCode::InvalidArgument);
-}
-
-async fn sweep_ok<B, O>(store: &S3Store<B, O>) -> usize
-where
-  B: KvStore + CdcSource + Clone + 'static,
-  O: ObjStore + ObjStreamStore + Clone + 'static,
-{
-  store.sweep_pending_cleanups(None).await.expect("sweep ok")
-}
-
-async fn sweep_err<B, O>(store: &S3Store<B, O>) -> S3ErrCode
-where
-  B: KvStore + CdcSource + Clone + 'static,
-  O: ObjStore + ObjStreamStore + Clone + 'static,
-{
-  store
-    .sweep_pending_cleanups(None)
-    .await
-    .expect_err("sweep err")
-    .code()
+  sweep_until_ok!(bound.store(), 300);
+  assert_drained(&kv, &obj, &tail_mk, None).await;
+  assert_eq!(sweep_err!(bound.store()), S3ErrCode::InvalidArgument);
 }
 
 #[hio::test]
 async fn ar42_01_shared_quota_cursors_isolated_and_scan_error_preserves_cursor() {
-  let shared_quota = Rc::new(S3QuotaLedger::default());
+  let quota = Rc::new(S3QuotaLedger::default());
   let (kv_a, obj_a) = (FailScanKvStore::new(), FailDeleteObjStore::new());
   let (kv_b, obj_b) = (MemKvStore::new(), FailDeleteObjStore::new());
   let (u_a, u_b) = (
     Rc::new(S3UsageAccumulator::default()),
     Rc::new(S3UsageAccumulator::default()),
   );
-  let store_a =
-    S3Store::new_with_hooks(kv_a.clone(), obj_a.clone(), u_a, Rc::clone(&shared_quota)).expect("a");
-  let store_b = S3Store::new_with_hooks(kv_b.clone(), obj_b.clone(), u_b, shared_quota).expect("b");
+  let s_a =
+    S3Store::new_with_hooks(kv_a.clone(), obj_a.clone(), u_a, Rc::clone(&quota)).expect("a");
+  let s_b = S3Store::new_with_hooks(kv_b.clone(), obj_b.clone(), u_b, quota).expect("b");
 
-  for (kv_ref, obj_ref, tail) in [
-    (&kv_a.inner, &obj_a, "mp/tail-a"),
-    (&kv_b, &obj_b, "mp/tail-b"),
-  ] {
-    put_obj(obj_ref, tail, b"tail").await;
-    let tail_mk = cleanup_upload_key(9, tail);
-    seed_failing_upload_prefix(kv_ref, 8250, &tail_mk).await;
-    put_kv_batches(
-      kv_ref,
-      vec![
-        (tail_mk, vec![1]),
-        (mp_part_key(9, tail, 1), part_rec_val(1, tail)),
-      ],
-    )
-    .await;
-    *obj_ref.fail_key_substr.borrow_mut() = Some(String::from("fail-part"));
-  }
-
-  assert_eq!(sweep_err(&store_a).await, S3ErrCode::InvalidArgument);
-  assert_eq!(sweep_err(&store_b).await, S3ErrCode::InvalidArgument);
-  assert_eq!(sweep_ok(&store_b).await, 1);
-  drop(store_b);
+  let tail_a_mk = seed_tail_upload(&kv_a.inner, &obj_a, 8250, "mp/tail-a").await;
+  let _ = seed_tail_upload(&kv_b, &obj_b, 8250, "mp/tail-b").await;
+  assert!(
+    sweep_err!(s_a) == S3ErrCode::InvalidArgument && sweep_err!(s_b) == S3ErrCode::InvalidArgument
+  );
+  sweep_until_ok!(s_b, 300);
+  drop(s_b);
 
   kv_a.fail_on_nth_scan.set(1);
-  assert_eq!(sweep_err(&store_a).await, S3ErrCode::ServiceUnavailable);
-  assert_eq!(kv_a.fail_on_nth_scan.get(), 0);
-
-  assert_eq!(sweep_ok(&store_a).await, 1);
-  assert_eq!(
-    kv_get(&kv_a, &cleanup_upload_key(9, "mp/tail-a")).await,
-    None
-  );
-  assert_eq!(blob_count(&obj_a, 16).await, 0);
+  assert!(sweep_err!(s_a) == S3ErrCode::ServiceUnavailable && kv_a.fail_on_nth_scan.get() == 0);
+  sweep_until_ok!(s_a, 300);
+  assert_drained(&kv_a.inner, &obj_a, &tail_a_mk, None).await;
 }
 
 #[hio::test]
 async fn ar42_01_retired_bucket_budget_bounded_and_corrupt_upload_discarded() {
-  let (kv, obj, store) = mem_store();
+  let (kv, obj, store) = mem_store!();
   let bid = 42u64;
   put_obj(&obj, "mp/retired-good", b"blob").await;
-
-  let mut items = Vec::with_capacity(35 * 256 + 4);
-  let up_rec = MultipartUploadRecord {
-    bucket_id: bid,
-    upload_id: String::from("good-up"),
-    key: String::from("obj"),
-    ..Default::default()
-  };
-  items.push((cleanup_bucket_key(bid), Vec::new()));
-  items.push((mp_upload_key(bid, "bad-up"), vec![0xff, 0x00, 0xfe]));
-  items.push((mp_upload_key(bid, "good-up"), icode::encode(&up_rec)));
-  items.push((
-    mp_part_key(bid, "good-up", 1),
-    part_rec_val(1, "mp/retired-good"),
-  ));
-  for i in 0..(35 * 256usize) {
-    items.push((
+  let (bkt_mk, mut items) = (cleanup_bucket_key(bid), Vec::with_capacity(35 * 256 + 4));
+  items.extend([
+    (bkt_mk.clone(), Vec::new()),
+    (mp_upload_key(bid, "bad-up"), vec![0xff, 0x00, 0xfe]),
+    (mp_upload_key(bid, "good-up"), up_rec!(bid, "good-up")),
+    (
+      mp_part_key(bid, "good-up", 1),
+      part_rec_val(1, "mp/retired-good"),
+    ),
+  ]);
+  items.extend((0..(35 * 256usize)).map(|i| {
+    (
       mp_upload_index_key(bid, &format!("k-{i:05}"), "u1"),
       vec![1],
-    ));
-  }
+    )
+  }));
   put_kv_batches(&kv, items).await;
 
-  let scans_before = kv.scan_call_cnt();
-  assert_eq!(sweep_ok(&store).await, 0);
-  let scans_round1 = kv.scan_call_cnt() - scans_before;
-  assert!(scans_round1 <= 64, "cap scans <= 64, got {scans_round1}");
-  assert!(kv_get(&kv, &cleanup_bucket_key(bid)).await.is_some());
-  assert_eq!(kv_get(&kv, &mp_upload_key(bid, "bad-up")).await, None);
-  assert_eq!(kv_get(&kv, &mp_upload_key(bid, "good-up")).await, None);
+  let b0 = kv.scan_call_cnt();
+  assert!(sweep_ok!(store) == 0 && kv.scan_call_cnt() - b0 <= 64);
+  assert!(kv_get(&kv, &bkt_mk).await.is_some());
+  for u in ["bad-up", "good-up"] {
+    assert_eq!(kv_get(&kv, &mp_upload_key(bid, u)).await, None);
+  }
   assert_eq!(blob_count(&obj, 16).await, 0);
-
-  assert_eq!(sweep_ok(&store).await, 1);
-  assert_eq!(kv_get(&kv, &cleanup_bucket_key(bid)).await, None);
-  assert!(
-    kv_scan(&kv, mp_upload_index_bucket_range(bid))
-      .await
-      .is_empty()
-  );
+  assert_eq!(sweep_ok!(store), 1);
+  assert_drained(&kv, &obj, &bkt_mk, Some(mp_upload_index_bucket_range(bid))).await;
 }
 
 #[hio::test]
 async fn ar52_01_40_page_part_drain_bounded_and_resumes() {
-  let (kv, obj, store) = mem_store();
+  let (kv, obj, store) = mem_store!();
   let (bid, uid) = (55u64, "huge-40p");
   put_obj(&obj, "mp/huge-blob", b"p1").await;
-
-  let mut items = Vec::with_capacity(40 * 256 + 1);
-  let mk = cleanup_upload_key(bid, uid);
-  items.push((mk.clone(), Vec::new()));
-  items.push((mp_part_key(bid, uid, 1), part_rec_val(1, "mp/huge-blob")));
-  let inline_part = part_rec_val(2, "");
-  for pn in 2..=(40 * 256u32) {
-    items.push((mp_part_key(bid, uid, pn), inline_part.clone()));
-  }
+  let (mk, inline, mut items) = (
+    cleanup_upload_key(bid, uid),
+    part_rec_val(2, ""),
+    Vec::with_capacity(40 * 256 + 1),
+  );
+  items.extend([
+    (mk.clone(), Vec::new()),
+    (mp_part_key(bid, uid, 1), part_rec_val(1, "mp/huge-blob")),
+  ]);
+  items.extend((2..=(40 * 256u32)).map(|pn| (mp_part_key(bid, uid, pn), inline.clone())));
   put_kv_batches(&kv, items).await;
 
-  let scans_before = kv.scan_call_cnt();
-  assert_eq!(sweep_ok(&store).await, 0);
-  let scans_r1 = kv.scan_call_cnt() - scans_before;
+  let b0 = kv.scan_call_cnt();
   assert!(
-    scans_r1 <= 64,
-    "single round must cap scans <= 64, got {scans_r1}"
+    sweep_ok!(store) == 0 && kv.scan_call_cnt() - b0 <= 64 && kv_get(&kv, &mk).await.is_some()
   );
-  assert!(kv_get(&kv, &mk).await.is_some());
-
-  assert_eq!(sweep_ok(&store).await, 1);
-  assert_eq!(kv_get(&kv, &mk).await, None);
-  assert!(kv_scan(&kv, mp_part_range(bid, uid)).await.is_empty());
-  assert_eq!(blob_count(&obj, 16).await, 0);
+  assert_eq!(sweep_ok!(store), 1);
+  assert_drained(&kv, &obj, &mk, Some(mp_part_range(bid, uid))).await;
 }
 
 #[hio::test]
 async fn ar52_01_corrupt_part_and_invalid_obj_key_discarded_without_blocking() {
-  let (kv, obj, store) = mem_store();
+  let (kv, obj, store) = mem_store!();
   let (bid, uid) = (66u64, "bad-parts");
   put_obj(&obj, "mp/good-part-3", b"ok").await;
-
   let mk = cleanup_upload_key(bid, uid);
-  put_kv_batches(
-    &kv,
-    vec![
-      (mk.clone(), Vec::new()),
-      (mp_part_key(bid, uid, 1), vec![0xff, 0x00, 0xaa]),
-      (mp_part_key(bid, uid, 2), part_rec_val(2, "/bad//obj")),
-      (mp_part_key(bid, uid, 3), part_rec_val(3, "mp/good-part-3")),
-    ],
-  )
-  .await;
-
-  assert_eq!(sweep_ok(&store).await, 1);
-  assert_eq!(kv_get(&kv, &mk).await, None);
-  assert!(kv_scan(&kv, mp_part_range(bid, uid)).await.is_empty());
-  assert_eq!(blob_count(&obj, 16).await, 0);
-}
-
-fn mem_store() -> (
-  MemKvStore,
-  FailDeleteObjStore,
-  S3Store<MemKvStore, FailDeleteObjStore>,
-) {
-  let (kv, obj) = (MemKvStore::new(), FailDeleteObjStore::new());
-  let store = S3Store::new(kv.clone(), obj.clone()).expect("store");
-  (kv, obj, store)
+  let items = vec![
+    (mk.clone(), Vec::new()),
+    (mp_part_key(bid, uid, 1), vec![0xff, 0x00, 0xaa]),
+    (mp_part_key(bid, uid, 2), part_rec_val(2, "/bad//obj")),
+    (mp_part_key(bid, uid, 3), part_rec_val(3, "mp/good-part-3")),
+  ];
+  put_kv_batches(&kv, items).await;
+  assert_eq!(sweep_ok!(store), 1);
+  assert_drained(&kv, &obj, &mk, Some(mp_part_range(bid, uid))).await;
 }
 
 #[hio::test]
 async fn ar52_01_page2_scan_error_resumes_from_page2_without_rescanning_page1() {
   let (kv, obj) = (FailScanKvStore::new(), FailDeleteObjStore::new());
   let store = S3Store::new(kv.clone(), obj.clone()).expect("store");
-  put_obj(&obj, "mp/page2-tail", b"tail").await;
-  let tail_mk = cleanup_upload_key(9, "mp/page2-tail");
-  seed_failing_upload_prefix(&kv.inner, 270, &tail_mk).await;
-  let tail_rec = part_rec_val(1, "mp/page2-tail");
-  put_kv_batches(
-    &kv.inner,
-    vec![
-      (tail_mk.clone(), vec![1]),
-      (mp_part_key(9, "mp/page2-tail", 1), tail_rec),
-    ],
-  )
-  .await;
-  *obj.fail_key_substr.borrow_mut() = Some(String::from("fail-part"));
-
+  let tail_mk = seed_tail_upload(&kv.inner, &obj, 280, "mp/page2-tail").await;
+  for _ in 0..9 {
+    assert_eq!(sweep_err!(store), S3ErrCode::InvalidArgument);
+  }
   *kv.fail_prefix.borrow_mut() = cleanup_upload_all_range().0;
-  kv.fail_on_nth_scan.set(2);
-  assert_eq!(sweep_err(&store).await, S3ErrCode::ServiceUnavailable);
+  kv.fail_on_nth_scan.set(1);
+  assert_eq!(sweep_err!(store), S3ErrCode::ServiceUnavailable);
   assert_eq!(kv.fail_on_nth_scan.get(), 0);
   kv.scan_starts.borrow_mut().clear();
-
-  assert_eq!(sweep_ok(&store).await, 1);
+  assert_eq!(sweep_ok!(store), 1);
   assert!(kv.scan_starts.borrow()[0] > cleanup_upload_key(0, "fail-00255"));
-  assert_eq!(kv_get(&kv, &tail_mk).await, None);
-  assert_eq!(blob_count(&obj, 16).await, 0);
+  assert_drained(&kv.inner, &obj, &tail_mk, None).await;
+}
+
+async fn seed_ar62_10part(
+  kv: &MemKvStore,
+  obj: &FailDeleteObjStore,
+  bid: u64,
+  bkt: bool,
+) -> Vec<u8> {
+  let tail_mk = if bkt {
+    cleanup_bucket_key(bid)
+  } else {
+    cleanup_upload_key(bid, "ar62-255")
+  };
+  let mut items = Vec::with_capacity(256 * 11 + 1);
+  if bkt {
+    items.push((tail_mk.clone(), Vec::new()));
+  }
+  for i in 0..256u32 {
+    let uid = format!("ar62-{i:03}");
+    items.push(if bkt {
+      (mp_upload_key(bid, &uid), up_rec!(bid, &uid))
+    } else {
+      (cleanup_upload_key(bid, &uid), Vec::new())
+    });
+    for pn in 1..=10u32 {
+      let ok = format!("mp/{bid}-{uid}-{pn}");
+      put_obj(obj, &ok, b"p").await;
+      items.push((mp_part_key(bid, &uid, pn), part_rec_val(pn, &ok)));
+    }
+  }
+  put_kv_batches(kv, items).await;
+  tail_mk
+}
+
+#[hio::test]
+async fn ar62_01_nonfull_part_pages_respect_round_scan_budget() {
+  let (kv, obj, store) = mem_store!();
+  let (last_up, b0) = (
+    seed_ar62_10part(&kv, &obj, 70, false).await,
+    kv.scan_call_cnt(),
+  );
+  assert!(sweep_ok!(store) < 256 && kv.scan_call_cnt() - b0 <= 33);
+  assert!(kv_get(&kv, &last_up).await.is_some());
+
+  let (bkt_mk, b1) = (
+    seed_ar62_10part(&kv, &obj, 71, true).await,
+    kv.scan_call_cnt(),
+  );
+  assert!(sweep_ok!(store) < 256 && kv.scan_call_cnt() - b1 <= 64);
+  assert!(kv_get(&kv, &bkt_mk).await.is_some());
+
+  for _ in 0..32 {
+    if sweep_ok!(store) == 0 && kv_get(&kv, &bkt_mk).await.is_none() {
+      break;
+    }
+  }
+  assert_drained(&kv, &obj, &bkt_mk, Some(cleanup_upload_all_range())).await;
 }

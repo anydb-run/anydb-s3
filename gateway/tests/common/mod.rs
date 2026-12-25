@@ -256,23 +256,22 @@ fn finish_http_resp(
   headers: Vec<(String, String)>,
   body: Vec<u8>,
 ) -> HttpResp {
+  let resp = HttpResp {
+    status,
+    headers,
+    body,
+  };
   if !is_head
     && status >= 400
-    && headers
-      .iter()
-      .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "application/xml")
-    && let Ok(text) = from_utf8(&body)
+    && resp.header("content-type") == Some("application/xml")
+    && let Ok(text) = from_utf8(&resp.body)
   {
     assert!(
       xml_tag(text, "Code").is_some(),
       "S3 XML error status {status} missing <Code>: {text}"
     );
   }
-  HttpResp {
-    status,
-    headers,
-    body,
-  }
+  resp
 }
 
 pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {

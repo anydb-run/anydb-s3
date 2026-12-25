@@ -323,29 +323,10 @@ pub fn format_etag_str(hi: u64, lo: u64, multipart_parts: u32) -> String {
 /// Converts the leading 16 bytes of a SHA-256 digest into `(etag_hi, etag_lo)`.
 #[must_use]
 pub(crate) fn etag_128_from_digest(digest: &[u8; 32]) -> (u64, u64) {
-  let [
-    b0,
-    b1,
-    b2,
-    b3,
-    b4,
-    b5,
-    b6,
-    b7,
-    b8,
-    b9,
-    b10,
-    b11,
-    b12,
-    b13,
-    b14,
-    b15,
-    ..,
-  ] = *digest;
-  (
-    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
-    u64::from_be_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
-  )
+  let (Some(hi), Some(lo)) = (digest[..8].try_into().ok(), digest[8..16].try_into().ok()) else {
+    return (0, 0);
+  };
+  (u64::from_be_bytes(hi), u64::from_be_bytes(lo))
 }
 
 /// Computes deterministic `(etag_hi, etag_lo)` from payload bytes via SHA-256.
@@ -390,6 +371,32 @@ impl<K: KvStore> EventTxnSink for GatewayTxnSink<'_, K> {
 
 /// Default streaming byte-range window per `ObjStreamStore::get_stream` call (256 MiB).
 pub(crate) const DEFAULT_STREAM_RANGE_WINDOW_BYTE: u64 = 256 * 1024 * 1024;
+
+/// Combines a bucket policy evaluation outcome with bucket RBAC (`rbac_ok`) and caller capability.
+#[must_use]
+pub(crate) const fn eval_auth_decision(
+  decision: PolicyDecision,
+  rbac_ok: bool,
+  session_has_cap: bool,
+) -> bool {
+  match decision {
+    PolicyDecision::ExplicitDeny => false,
+    PolicyDecision::ExplicitAllow => session_has_cap,
+    PolicyDecision::Default => rbac_ok,
+  }
+}
+
+pub(crate) type LoadedPolicyCtx = (
+  Rc<CompiledPolicy>,
+  Option<PublicAccessBlockConfig>,
+  Option<String>,
+);
+
+pub(crate) struct PreparedBucketAuth {
+  pub(crate) res: anydb_tenant::ResourceRecord,
+  pub(crate) rbac_ok: bool,
+  pub(crate) policy_ctx: Option<LoadedPolicyCtx>,
+}
 
 /// Core S3 metadata and object store coordinator.
 pub struct S3Store<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
@@ -477,13 +484,7 @@ impl<
     &self,
     session: &AuthSession,
     bucket_id: u64,
-  ) -> S3Result<
-    Option<(
-      Rc<CompiledPolicy>,
-      Option<PublicAccessBlockConfig>,
-      Option<String>,
-    )>,
-  > {
+  ) -> S3Result<Option<LoadedPolicyCtx>> {
     let Some(rec) = self
       .load_bucket_cfg::<BucketPolicyRecord>(bucket_id, CFG_POLICY)
       .await?
@@ -494,19 +495,13 @@ impl<
 
     let compiled = {
       let mut cache = self.policy_cache.borrow_mut();
-      if let Some((_, cached_json, cached_compiled)) =
-        cache.iter_mut().find(|(id, ..)| *id == bucket_id)
+      if let Some((_, cj, cc)) = cache.iter().find(|(id, ..)| *id == bucket_id)
+        && *cj == rec.policy_json
       {
-        if *cached_json == rec.policy_json {
-          Rc::clone(cached_compiled)
-        } else {
-          let next = Rc::new(compile_bucket_policy(&rec.policy_json)?);
-          *cached_json = rec.policy_json;
-          *cached_compiled = Rc::clone(&next);
-          next
-        }
+        Rc::clone(cc)
       } else {
         let next = Rc::new(compile_bucket_policy(&rec.policy_json)?);
+        cache.retain(|(id, ..)| *id != bucket_id);
         if cache.len() >= 64 {
           cache.remove(0);
         }
@@ -534,15 +529,36 @@ impl<
     Ok(Some((compiled, pab, principal_name)))
   }
 
-  async fn authorize_bucket_target(
-    &self,
+  pub(crate) fn evaluate_loaded_policy(
+    policy_ctx: Option<&LoadedPolicyCtx>,
     session: &AuthSession,
     bucket: &str,
     action: &str,
     key: Option<&str>,
     prefix: Option<&str>,
+  ) -> PolicyDecision {
+    let Some((compiled, pab, principal_name)) = policy_ctx else {
+      return PolicyDecision::Default;
+    };
+    let req = PolicyEvalReq {
+      tenant_id: session.tenant_id.get(),
+      principal_id: session.principal_id.get(),
+      principal_name: principal_name.as_deref(),
+      action,
+      bucket,
+      key,
+      prefix,
+    };
+    evaluate_bucket_policy(compiled, *pab, &req)
+  }
+
+  /// Resolves an active bucket, checks tenant gate/quota, and snapshots RBAC and bucket policy once.
+  pub(crate) async fn prepare_bucket_auth(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
     cap: CapMask,
-  ) -> S3Result<anydb_tenant::ResourceRecord> {
+  ) -> S3Result<PreparedBucketAuth> {
     if !is_valid_bucket_name(bucket) {
       return Err(S3Error::new(
         S3ErrCode::InvalidBucketName,
@@ -586,33 +602,63 @@ impl<
       ));
     }
     let rbac_ok = self.plane.authorize(session, rid, cap).await?;
-    let decision = match self.load_policy_ctx(session, res.resource_id).await? {
-      Some((compiled, pab, principal_name)) => {
-        let req = PolicyEvalReq {
-          tenant_id: session.tenant_id.get(),
-          principal_id: session.principal_id.get(),
-          principal_name: principal_name.as_deref(),
-          action,
-          bucket,
-          key,
-          prefix,
-        };
-        evaluate_bucket_policy(&compiled, pab, &req)
+    let policy_ctx = self.load_policy_ctx(session, res.resource_id).await?;
+    Ok(PreparedBucketAuth {
+      res,
+      rbac_ok,
+      policy_ctx,
+    })
+  }
+
+  async fn authorize_bucket_target_actions(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: Option<&str>,
+    prefix: Option<&str>,
+    actions: &[&str],
+    cap: CapMask,
+  ) -> S3Result<anydb_tenant::ResourceRecord> {
+    let auth = self.prepare_bucket_auth(session, bucket, cap).await?;
+    let session_has_cap = session.cap_mask.contains(cap);
+    for &action in actions {
+      let decision = Self::evaluate_loaded_policy(
+        auth.policy_ctx.as_ref(),
+        session,
+        bucket,
+        action,
+        key,
+        prefix,
+      );
+      if !eval_auth_decision(decision, auth.rbac_ok, session_has_cap) {
+        return Err(S3Error::new(
+          S3ErrCode::AccessDenied,
+          "principal denied by RBAC or bucket policy",
+        ));
       }
-      None => PolicyDecision::Default,
-    };
-    let allowed = match decision {
-      PolicyDecision::ExplicitDeny => false,
-      PolicyDecision::ExplicitAllow => session.cap_mask.contains(cap),
-      PolicyDecision::Default => rbac_ok,
-    };
-    if !allowed {
-      return Err(S3Error::new(
-        S3ErrCode::AccessDenied,
-        "principal denied by RBAC or bucket policy",
-      ));
     }
-    Ok(res)
+    Ok(auth.res)
+  }
+
+  /// Resolves an active bucket and authorizes a primary object `action` plus an optional secondary action.
+  pub(crate) async fn authorize_object_actions(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    action: &str,
+    extra_action: Option<&str>,
+    cap: CapMask,
+  ) -> S3Result<anydb_tenant::ResourceRecord> {
+    let pair = [action, extra_action.unwrap_or(action)];
+    let slice = if extra_action.is_some() {
+      &pair[..]
+    } else {
+      &pair[..1]
+    };
+    self
+      .authorize_bucket_target_actions(session, bucket, Some(key), None, slice, cap)
+      .await
   }
 
   /// Resolves an active bucket and authorizes a bucket-level S3 `action`.
@@ -624,7 +670,7 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     self
-      .authorize_bucket_target(session, bucket, action, None, None, cap)
+      .authorize_bucket_target_actions(session, bucket, None, None, &[action], cap)
       .await
   }
 
@@ -638,7 +684,7 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     self
-      .authorize_bucket_target(session, bucket, action, None, prefix, cap)
+      .authorize_bucket_target_actions(session, bucket, None, prefix, &[action], cap)
       .await
   }
 
@@ -652,7 +698,7 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     self
-      .authorize_bucket_target(session, bucket, action, Some(key), None, cap)
+      .authorize_bucket_target_actions(session, bucket, Some(key), None, &[action], cap)
       .await
   }
 

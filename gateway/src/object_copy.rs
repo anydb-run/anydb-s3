@@ -49,12 +49,18 @@ impl<
   ) -> S3Result<Response> {
     validate_object_key(dst_key)?;
     let (src_bucket, src_key, src_ver) = parse_copy_source(copy_source)?;
+    validate_object_key(&src_key)?;
+    let src_action = if src_ver.is_some() {
+      "s3:GetObjectVersion"
+    } else {
+      "s3:GetObject"
+    };
     let src_res = self
       .authorize_object(
         session,
         &src_bucket,
         &src_key,
-        "s3:GetObject",
+        src_action,
         CapMask::from_raw(CAP_S3_READ),
       )
       .await?;

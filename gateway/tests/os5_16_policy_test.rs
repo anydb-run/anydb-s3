@@ -7,6 +7,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{CAP_S3_READ, S3GatewayCfg, bind_s3_gateway, provision_s3_credential};
 use anydb_spi_tenant::CapMask;
+use anydb_spi_type::EngineMask;
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner, xml_tag};
 use hio::spawn_local;
@@ -16,6 +17,7 @@ async fn os5_16_explicit_deny_overrides_admin_rbac_and_batch_delete() {
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();
   let plane = TenantPlane::new(kv.clone()).expect("tenant plane");
+  plane.bootstrap_root(EngineMask::ALL).await.expect("root");
   let (_, _owner_sess, ak, sk) = setup_tenant_owner(&plane, "os5-p1", "os5p1", b"sec-os5-p1").await;
   let creds = (ak.as_str(), sk.as_slice());
 
@@ -191,6 +193,7 @@ async fn os5_16_pab_restrict_public_buckets_and_unsupported_condition_rejected()
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();
   let plane = TenantPlane::new(kv.clone()).expect("tenant plane");
+  plane.bootstrap_root(EngineMask::ALL).await.expect("root");
   let (_, owner_sess, ak, sk) = setup_tenant_owner(&plane, "os5-p2", "os5p2", b"sec-os5-p2").await;
   let creds = (ak.as_str(), sk.as_slice());
 

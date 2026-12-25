@@ -30,11 +30,47 @@ enum Effect {
   Deny,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrincipalTarget {
+  Wildcard,
+  Root(u64),
+  TenantAccount(u64),
+  UserArn {
+    tenant_id: u64,
+    user_id: Option<u64>,
+    user_name: String,
+  },
+  UserName(String),
+}
+
+impl PrincipalTarget {
+  const fn needs_name(&self) -> bool {
+    matches!(self, Self::UserArn { .. } | Self::UserName(_))
+  }
+
+  fn matches(&self, req: &PolicyEvalReq<'_>) -> bool {
+    match self {
+      Self::Wildcard => true,
+      Self::Root(tid) | Self::TenantAccount(tid) => req.tenant_id == *tid,
+      Self::UserArn {
+        tenant_id,
+        user_id,
+        user_name,
+      } => {
+        req.tenant_id == *tenant_id
+          && (user_id.is_some_and(|pid| req.principal_id == pid)
+            || req.principal_name == Some(user_name.as_str()))
+      }
+      Self::UserName(name) => req.principal_name == Some(name.as_str()),
+    }
+  }
+}
+
 #[derive(Debug, Clone)]
 enum PrincipalRule {
   Wildcard,
-  Match(Vec<String>),
-  NotMatch(Vec<String>),
+  Match(Vec<PrincipalTarget>),
+  NotMatch(Vec<PrincipalTarget>),
 }
 
 #[derive(Debug, Clone)]
@@ -46,18 +82,26 @@ enum PatternRule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CondOp {
-  StringEquals,
-  StringNotEquals,
-  StringEqualsIgnoreCase,
-  StringNotEqualsIgnoreCase,
-  StringLike,
-  StringNotLike,
+  Equals,
+  NotEquals,
+  EqualsIgnoreCase,
+  NotEqualsIgnoreCase,
+  Like,
+  NotLike,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CondKey {
+  AwsPrincipalAccount,
+  AwsUserId,
+  AwsUserName,
+  S3Prefix,
 }
 
 #[derive(Debug, Clone)]
 struct CondEntry {
   op: CondOp,
-  key: String,
+  key: CondKey,
   values: Vec<String>,
 }
 
@@ -122,22 +166,107 @@ fn parse_cond_scalars(val: &JsonVal) -> S3Result<Vec<String>> {
   }
 }
 
+fn parse_principal_target(raw: &str) -> S3Result<PrincipalTarget> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return Err(S3Error::new(
+      S3ErrCode::MalformedPolicy,
+      "bucket policy Principal entry cannot be empty",
+    ));
+  }
+  if trimmed == "*" {
+    return Ok(PrincipalTarget::Wildcard);
+  }
+  if trimmed.contains(['*', '?']) {
+    return Err(S3Error::new(
+      S3ErrCode::MalformedPolicy,
+      "bucket policy Principal cannot contain wildcards other than '*'",
+    ));
+  }
+  if let Some(rest) = trimmed.strip_prefix("arn:") {
+    let Some(iam_rest) = rest.strip_prefix("aws:iam::") else {
+      return Err(S3Error::new(
+        S3ErrCode::MalformedPolicy,
+        "unsupported Principal ARN in bucket policy",
+      ));
+    };
+    let Some((acct, res)) = iam_rest.split_once(':') else {
+      return Err(S3Error::new(
+        S3ErrCode::MalformedPolicy,
+        "malformed IAM Principal ARN in bucket policy",
+      ));
+    };
+    if acct.is_empty() || !acct.bytes().all(|b| b.is_ascii_digit()) {
+      return Err(S3Error::new(
+        S3ErrCode::MalformedPolicy,
+        "invalid account id in Principal ARN",
+      ));
+    }
+    let tenant_id = acct.parse::<u64>().map_err(|_| {
+      S3Error::new(
+        S3ErrCode::MalformedPolicy,
+        "invalid account id in Principal ARN",
+      )
+    })?;
+    if res == "root" {
+      return Ok(PrincipalTarget::Root(tenant_id));
+    }
+    if let Some(user) = res.strip_prefix("user/")
+      && !user.is_empty()
+    {
+      let user_id = user
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| user.parse::<u64>().ok())
+        .flatten();
+      return Ok(PrincipalTarget::UserArn {
+        tenant_id,
+        user_id,
+        user_name: user.to_owned(),
+      });
+    }
+    return Err(S3Error::new(
+      S3ErrCode::MalformedPolicy,
+      "unsupported IAM Principal ARN resource",
+    ));
+  }
+  if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    let tid = trimmed.parse::<u64>().map_err(|_| {
+      S3Error::new(
+        S3ErrCode::MalformedPolicy,
+        "invalid account id in bucket policy Principal",
+      )
+    })?;
+    return Ok(PrincipalTarget::TenantAccount(tid));
+  }
+  if let Some(tid_str) = trimmed.strip_prefix("tenant-")
+    && !tid_str.is_empty()
+    && tid_str.bytes().all(|b| b.is_ascii_digit())
+  {
+    let tid = tid_str.parse::<u64>().map_err(|_| {
+      S3Error::new(
+        S3ErrCode::MalformedPolicy,
+        "invalid tenant account id in bucket policy Principal",
+      )
+    })?;
+    return Ok(PrincipalTarget::TenantAccount(tid));
+  }
+  Ok(PrincipalTarget::UserName(trimmed.to_owned()))
+}
+
 fn parse_principal_rule(val: &JsonVal, negated: bool) -> S3Result<(PrincipalRule, bool, bool)> {
-  let mut aws_patterns = Vec::new();
-  let mut has_wildcard = false;
-  let mut needs_name = false;
+  let mut targets = Vec::new();
 
   match val {
-    JsonVal::Str(s) => {
-      let trimmed = s.trim();
-      if trimmed == "*" {
-        has_wildcard = true;
-      } else {
-        needs_name = true;
-      }
-      aws_patterns.push(trimmed.to_owned());
-    }
+    JsonVal::Str(s) => targets.push(parse_principal_target(s)?),
     JsonVal::Arr(items) => {
+      if items.is_empty() {
+        return Err(S3Error::new(
+          S3ErrCode::MalformedPolicy,
+          "bucket policy Principal array cannot be empty",
+        ));
+      }
+      targets.reserve(items.len());
       for item in items {
         let JsonVal::Str(s) = item else {
           return Err(S3Error::new(
@@ -145,28 +274,32 @@ fn parse_principal_rule(val: &JsonVal, negated: bool) -> S3Result<(PrincipalRule
             "bucket policy Principal array must contain strings",
           ));
         };
-        let trimmed = s.trim();
-        if trimmed == "*" {
-          has_wildcard = true;
-        } else {
-          needs_name = true;
-        }
-        aws_patterns.push(trimmed.to_owned());
+        targets.push(parse_principal_target(s)?);
       }
     }
     JsonVal::Obj(fields) => {
+      if fields.is_empty() {
+        return Err(S3Error::new(
+          S3ErrCode::MalformedPolicy,
+          "bucket policy Principal object cannot be empty",
+        ));
+      }
       for (k, v) in fields {
+        if k != "AWS" && k != "*" {
+          return Err(S3Error::new(
+            S3ErrCode::MalformedPolicy,
+            "unsupported Principal type in bucket policy",
+          ));
+        }
         let list = parse_str_list(v, "Principal")?;
-        if k == "AWS" || k == "*" {
-          for pat in list {
-            let trimmed = pat.trim();
-            if trimmed == "*" {
-              has_wildcard = true;
-            } else {
-              needs_name = true;
-            }
-            aws_patterns.push(trimmed.to_owned());
-          }
+        if list.is_empty() {
+          return Err(S3Error::new(
+            S3ErrCode::MalformedPolicy,
+            "bucket policy Principal list cannot be empty",
+          ));
+        }
+        for pat in list {
+          targets.push(parse_principal_target(&pat)?);
         }
       }
     }
@@ -178,12 +311,41 @@ fn parse_principal_rule(val: &JsonVal, negated: bool) -> S3Result<(PrincipalRule
     }
   }
 
+  if targets.is_empty() {
+    return Err(S3Error::new(
+      S3ErrCode::MalformedPolicy,
+      "bucket policy Principal cannot be empty",
+    ));
+  }
+
+  let has_wildcard = targets
+    .iter()
+    .any(|t| matches!(t, PrincipalTarget::Wildcard));
+  let needs_name = targets.iter().any(PrincipalTarget::needs_name);
+
   if negated {
-    Ok((PrincipalRule::NotMatch(aws_patterns), true, true))
+    Ok((PrincipalRule::NotMatch(targets), true, needs_name))
   } else if has_wildcard {
     Ok((PrincipalRule::Wildcard, true, false))
   } else {
-    Ok((PrincipalRule::Match(aws_patterns), false, needs_name))
+    Ok((PrincipalRule::Match(targets), false, needs_name))
+  }
+}
+
+fn parse_cond_key(raw: &str) -> S3Result<CondKey> {
+  if raw.eq_ignore_ascii_case("aws:principalaccount") {
+    Ok(CondKey::AwsPrincipalAccount)
+  } else if raw.eq_ignore_ascii_case("aws:userid") {
+    Ok(CondKey::AwsUserId)
+  } else if raw.eq_ignore_ascii_case("aws:username") {
+    Ok(CondKey::AwsUserName)
+  } else if raw.eq_ignore_ascii_case("s3:prefix") {
+    Ok(CondKey::S3Prefix)
+  } else {
+    Err(S3Error::new(
+      S3ErrCode::MalformedPolicy,
+      "unsupported bucket policy Condition key",
+    ))
   }
 }
 
@@ -197,12 +359,12 @@ fn parse_conditions(val: &JsonVal) -> S3Result<Vec<CondEntry>> {
   let mut out = Vec::new();
   for (op_name, op_val) in ops {
     let op = match op_name.as_str() {
-      "StringEquals" => CondOp::StringEquals,
-      "StringNotEquals" => CondOp::StringNotEquals,
-      "StringEqualsIgnoreCase" => CondOp::StringEqualsIgnoreCase,
-      "StringNotEqualsIgnoreCase" => CondOp::StringNotEqualsIgnoreCase,
-      "StringLike" => CondOp::StringLike,
-      "StringNotLike" => CondOp::StringNotLike,
+      "StringEquals" => CondOp::Equals,
+      "StringNotEquals" => CondOp::NotEquals,
+      "StringEqualsIgnoreCase" => CondOp::EqualsIgnoreCase,
+      "StringNotEqualsIgnoreCase" => CondOp::NotEqualsIgnoreCase,
+      "StringLike" => CondOp::Like,
+      "StringNotLike" => CondOp::NotLike,
       _ => {
         return Err(S3Error::new(
           S3ErrCode::MalformedPolicy,
@@ -217,12 +379,9 @@ fn parse_conditions(val: &JsonVal) -> S3Result<Vec<CondEntry>> {
       ));
     };
     for (cond_key, cond_val) in kvs {
+      let key = parse_cond_key(cond_key)?;
       let values = parse_cond_scalars(cond_val)?;
-      out.push(CondEntry {
-        op,
-        key: cond_key.clone(),
-        values,
-      });
+      out.push(CondEntry { op, key, values });
     }
   }
   Ok(out)
@@ -332,6 +491,7 @@ fn compile_statement(stmt: &JsonVal) -> S3Result<(CompiledStatement, bool)> {
     ));
   };
 
+  let needs_cond_name = conditions.iter().any(|c| c.key == CondKey::AwsUserName);
   Ok((
     CompiledStatement {
       effect,
@@ -341,7 +501,7 @@ fn compile_statement(stmt: &JsonVal) -> S3Result<(CompiledStatement, bool)> {
       resource: resource.unwrap_or(PatternRule::None),
       conditions,
     },
-    needs_name,
+    needs_name || needs_cond_name,
   ))
 }
 
@@ -395,10 +555,7 @@ pub(crate) fn compile_bucket_policy(text: &str) -> S3Result<CompiledPolicy> {
   })
 }
 
-/// Matches `text` against an S3 glob `pattern` (`*` matches 0+ chars, `?` matches 1 byte/ASCII char).
-pub(crate) fn wildcard_match(pattern: &str, text: &str, ignore_ascii_case: bool) -> bool {
-  let p = pattern.as_bytes();
-  let t = text.as_bytes();
+fn wildcard_match_ascii(p: &[u8], t: &[u8], ignore_ascii_case: bool) -> bool {
   let mut pi = 0usize;
   let mut ti = 0usize;
   let mut star_p: Option<usize> = None;
@@ -433,44 +590,60 @@ pub(crate) fn wildcard_match(pattern: &str, text: &str, ignore_ascii_case: bool)
   pi == p.len()
 }
 
-fn eval_principal(rule: &PrincipalRule, req: &PolicyEvalReq<'_>) -> bool {
-  let patterns = match rule {
-    PrincipalRule::Wildcard => return true,
-    PrincipalRule::Match(pats) | PrincipalRule::NotMatch(pats) => pats,
-  };
-  let tid = req.tenant_id;
-  let pid = req.principal_id;
-  let tid_s = tid.to_string();
-  let pid_s = pid.to_string();
-  let tenant_slug = format!("tenant-{tid}");
-  let root_arn = format!("arn:aws:iam::{tid}:root");
-  let id_arn = format!("arn:aws:iam::{tid}:user/{pid}");
-  let name_arn = req
-    .principal_name
-    .map(|name| format!("arn:aws:iam::{tid}:user/{name}"));
+/// Matches `text` against an S3 glob `pattern` (`*` matches 0+ chars, `?` matches 1 Unicode char).
+pub(crate) fn wildcard_match(pattern: &str, text: &str, ignore_ascii_case: bool) -> bool {
+  if pattern.is_ascii() && text.is_ascii() {
+    return wildcard_match_ascii(pattern.as_bytes(), text.as_bytes(), ignore_ascii_case);
+  }
+  let mut pi = 0usize;
+  let mut ti = 0usize;
+  let mut star_p: Option<usize> = None;
+  let mut star_t = 0usize;
 
-  let mut any_match = false;
-  for pat in patterns {
-    let matched = wildcard_match(pat, &tid_s, false)
-      || wildcard_match(pat, &pid_s, false)
-      || wildcard_match(pat, &tenant_slug, false)
-      || wildcard_match(pat, &root_arn, false)
-      || wildcard_match(pat, &id_arn, false)
-      || req
-        .principal_name
-        .is_some_and(|name| wildcard_match(pat, name, false))
-      || name_arn
-        .as_deref()
-        .is_some_and(|arn| wildcard_match(pat, arn, false));
-    if matched {
-      any_match = true;
-      break;
+  while ti < text.len() {
+    if let Some(pc) = pattern[pi..].chars().next() {
+      if pc == '*' {
+        star_p = Some(pi);
+        pi += 1;
+        star_t = ti;
+        continue;
+      }
+      if let Some(tc) = text[ti..].chars().next() {
+        let matched = pc == '?'
+          || if ignore_ascii_case {
+            pc.eq_ignore_ascii_case(&tc)
+          } else {
+            pc == tc
+          };
+        if matched {
+          pi += pc.len_utf8();
+          ti += tc.len_utf8();
+          continue;
+        }
+      }
+    }
+    if let Some(sp) = star_p {
+      pi = sp + 1;
+      let Some(sc) = text[star_t..].chars().next() else {
+        return false;
+      };
+      star_t += sc.len_utf8();
+      ti = star_t;
+    } else {
+      return false;
     }
   }
+  while pattern[pi..].starts_with('*') {
+    pi += 1;
+  }
+  pi == pattern.len()
+}
+
+fn eval_principal(rule: &PrincipalRule, req: &PolicyEvalReq<'_>) -> bool {
   match rule {
     PrincipalRule::Wildcard => true,
-    PrincipalRule::Match(_) => any_match,
-    PrincipalRule::NotMatch(_) => !any_match,
+    PrincipalRule::Match(targets) => targets.iter().any(|target| target.matches(req)),
+    PrincipalRule::NotMatch(targets) => !targets.iter().any(|target| target.matches(req)),
   }
 }
 
@@ -489,34 +662,31 @@ fn eval_pattern_rule(rule: &PatternRule, value: &str, ignore_ascii_case: bool) -
 fn eval_conditions(entries: &[CondEntry], req: &PolicyEvalReq<'_>) -> bool {
   for entry in entries {
     let ctx_owned;
-    let ctx_val: Option<&str> = match entry.key.as_str() {
-      "aws:PrincipalAccount" => {
+    let ctx_val: Option<&str> = match entry.key {
+      CondKey::AwsPrincipalAccount => {
         ctx_owned = req.tenant_id.to_string();
         Some(ctx_owned.as_str())
       }
-      "aws:userid" => {
+      CondKey::AwsUserId => {
         ctx_owned = req.principal_id.to_string();
         Some(ctx_owned.as_str())
       }
-      "aws:username" => req.principal_name,
-      "s3:prefix" => req.prefix,
-      _ => None,
+      CondKey::AwsUserName => req.principal_name,
+      CondKey::S3Prefix => req.prefix,
     };
     let Some(actual) = ctx_val else {
       return false;
     };
     let ok = match entry.op {
-      CondOp::StringEquals => entry.values.iter().any(|v| actual == v),
-      CondOp::StringNotEquals => entry.values.iter().all(|v| actual != v),
-      CondOp::StringEqualsIgnoreCase => entry.values.iter().any(|v| actual.eq_ignore_ascii_case(v)),
-      CondOp::StringNotEqualsIgnoreCase => {
-        entry.values.iter().all(|v| !actual.eq_ignore_ascii_case(v))
-      }
-      CondOp::StringLike => entry
+      CondOp::Equals => entry.values.iter().any(|v| actual == v),
+      CondOp::NotEquals => entry.values.iter().all(|v| actual != v),
+      CondOp::EqualsIgnoreCase => entry.values.iter().any(|v| actual.eq_ignore_ascii_case(v)),
+      CondOp::NotEqualsIgnoreCase => entry.values.iter().all(|v| !actual.eq_ignore_ascii_case(v)),
+      CondOp::Like => entry
         .values
         .iter()
         .any(|v| wildcard_match(v, actual, false)),
-      CondOp::StringNotLike => entry
+      CondOp::NotLike => entry
         .values
         .iter()
         .all(|v| !wildcard_match(v, actual, false)),

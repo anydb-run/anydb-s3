@@ -70,6 +70,25 @@ impl<'a> JsonParser<'a> {
     }
   }
 
+  fn parse_hex4(&mut self) -> S3Result<u16> {
+    let end = self
+      .pos
+      .checked_add(4)
+      .ok_or_else(|| self.err("invalid \\u escape in policy JSON"))?;
+    let slice = self
+      .bytes
+      .get(self.pos..end)
+      .ok_or_else(|| self.err("truncated \\u escape in policy JSON"))?;
+    if !slice.iter().all(u8::is_ascii_hexdigit) {
+      return Err(self.err("invalid \\u escape in policy JSON"));
+    }
+    let hex = from_utf8(slice).map_err(|_| self.err("invalid \\u escape in policy JSON"))?;
+    let code =
+      u16::from_str_radix(hex, 16).map_err(|_| self.err("invalid \\u escape in policy JSON"))?;
+    self.pos = end;
+    Ok(code)
+  }
+
   fn parse_string(&mut self) -> S3Result<String> {
     self.expect_byte(b'"')?;
     let mut out = String::new();
@@ -99,19 +118,26 @@ impl<'a> JsonParser<'a> {
           b'r' => out.push('\r'),
           b't' => out.push('\t'),
           b'u' => {
-            let end = self
-              .pos
-              .checked_add(4)
-              .ok_or_else(|| self.err("invalid \\u escape in policy JSON"))?;
-            let hex = self
-              .bytes
-              .get(self.pos..end)
-              .and_then(|s| from_utf8(s).ok())
-              .ok_or_else(|| self.err("truncated \\u escape in policy JSON"))?;
-            let code = u32::from_str_radix(hex, 16)
-              .map_err(|_| self.err("invalid \\u escape in policy JSON"))?;
-            self.pos += 4;
-            let ch = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+            let code = self.parse_hex4()?;
+            let ch = if (0xD800..=0xDBFF).contains(&code) {
+              if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                return Err(self.err("unpaired high surrogate in policy JSON"));
+              }
+              self.pos += 2;
+              let low = self.parse_hex4()?;
+              if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(self.err("invalid low surrogate in policy JSON"));
+              }
+              let scalar =
+                0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+              char::from_u32(scalar)
+                .ok_or_else(|| self.err("invalid Unicode scalar in policy JSON"))?
+            } else if (0xDC00..=0xDFFF).contains(&code) {
+              return Err(self.err("unpaired low surrogate in policy JSON"));
+            } else {
+              char::from_u32(u32::from(code))
+                .ok_or_else(|| self.err("invalid Unicode scalar in policy JSON"))?
+            };
             out.push(ch);
           }
           _ => return Err(self.err("invalid JSON escape sequence")),

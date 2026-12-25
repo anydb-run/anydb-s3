@@ -243,16 +243,15 @@ impl<
     is_head: bool,
   ) -> S3Result<Response> {
     validate_object_key(key)?;
-    let res = self
-      .authorize_object(
-        session,
-        bucket,
-        key,
-        "s3:GetObject",
-        CapMask::from_raw(CAP_S3_READ),
-      )
-      .await?;
     let req_vid = query.get("versionId");
+    let action = if req_vid.is_some() {
+      "s3:GetObjectVersion"
+    } else {
+      "s3:GetObject"
+    };
+    let res = self
+      .authorize_object(session, bucket, key, action, CapMask::from_raw(CAP_S3_READ))
+      .await?;
     let Some((cur, ex, is_delete_marker)) = self
       .load_object_by_version(res.resource_id, key, req_vid)
       .await?
