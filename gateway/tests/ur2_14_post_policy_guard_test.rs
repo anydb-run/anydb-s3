@@ -200,6 +200,40 @@ async fn ur2_14_post_policy_guards_and_strict_iso8601() {
   let cap_resp = send_post_form(addr, &host, "/guard-bkt", &[], &too_many_fields, b"v").await;
   assert_s3_err(&cap_resp, 400, "InvalidArgument", "post field count limit");
 
+  // 6. Strict `iam_policy::parse_json` delegation rejects duplicate keys, deep nesting, control chars, and unpaired surrogates.
+  let deep_arr = format!("{}{}", "[".repeat(16), "]".repeat(16));
+  for (label, bad_json) in [
+    (
+      "dup key",
+      r#"{"expiration":"2099-12-31T23:59:59Z","expiration":"2099-12-31T23:59:59Z","conditions":[]}"#.to_owned(),
+    ),
+    (
+      "deep nest",
+      format!(r#"{{"expiration":"2099-12-31T23:59:59Z","conditions":{deep_arr}}}"#),
+    ),
+    (
+      "control char",
+      "{\"expiration\":\"2099-12-31T23:59:59Z\",\"conditions\":[{\"key\":\"a\nb\"}]}".to_owned(),
+    ),
+    (
+      "unpaired surrogate",
+      r#"{"expiration":"2099-12-31T23:59:59Z","conditions":[{"key":"\uD800"}]}"#.to_owned(),
+    ),
+  ] {
+    let bad_b64 = base64_encode(bad_json.as_bytes());
+    let bad_sig = sign_post_policy(&sk, date, "us-east-1", "s3", &bad_b64);
+    let bad_fields = [
+      ("key", "item.txt"),
+      ("x-amz-algorithm", "AWS4-HMAC-SHA256"),
+      ("x-amz-credential", cred_scope.as_str()),
+      ("x-amz-date", amz_date),
+      ("Policy", bad_b64.as_str()),
+      ("X-Amz-Signature", bad_sig.as_str()),
+    ];
+    let bad_resp = send_post_form(addr, &host, "/guard-bkt", &[], &bad_fields, b"v").await;
+    assert_s3_err(&bad_resp, 400, "InvalidArgument", label);
+  }
+
   stop.trigger();
   ok_or_fail(srv.await, "srv");
 }
