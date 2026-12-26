@@ -28,6 +28,7 @@ use crate::{
   },
   sha256_stream::PayloadDigestAcc,
   sigv4_chunked::ReqPayloadStream,
+  ssec_mp::StreamMpWriteReq,
   usage_ops::WriteQuotaReq,
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -52,6 +53,8 @@ pub(crate) struct IngestStreamReq<'a> {
   pub bucket_id: u64,
   pub target: StreamBlobTarget<'a>,
   pub cipher: Option<(&'a [u8; 32], &'a [u8])>,
+  pub sse_alg: SseAlg,
+  pub kms_key_id: &'a str,
   pub quota: Option<StreamQuotaCtx<'a>>,
 }
 
@@ -63,7 +66,7 @@ struct SsecStreamWriteReq<'a> {
   head_buf: Vec<u8>,
 }
 
-type StreamWriteParts = (u32, u64, u64, [u8; 16], Option<ChecksumDigest>);
+pub(crate) type StreamWriteParts = (u32, u64, u64, [u8; 16], Option<ChecksumDigest>);
 
 pub(crate) enum IngestedPayload<L: S3QuotaLeaseSpi + 'static> {
   Inline {
@@ -217,6 +220,8 @@ impl<
       bucket_id,
       target,
       cipher,
+      sse_alg,
+      kms_key_id,
       quota: quota_ctx,
     } = req;
     let mut digest_acc = PayloadDigestAcc::from_ctx(ctx)?;
@@ -303,10 +308,11 @@ impl<
       });
     }
 
-    if cipher.is_some() && declared_len.is_none() {
+    if cipher.is_some() && declared_len.is_none() && matches!(target, StreamBlobTarget::Part { .. })
+    {
       return Err(S3Error::new(
         S3ErrCode::InvalidRequest,
-        "Content-Length or x-amz-decoded-content-length is required for streaming encrypted uploads",
+        "Content-Length or x-amz-decoded-content-length is required for streaming encrypted multipart parts",
       ));
     }
     if let Some(d) = declared_len
@@ -328,20 +334,43 @@ impl<
       .await?;
 
     let stream_res = if let Some((enc_key, aad)) = cipher {
-      let plain_len = declared_len.unwrap_or(0);
-      self
-        .stream_ssec_into_obj(
-          SsecStreamWriteReq {
-            ok: &ok,
-            key: enc_key,
-            aad,
-            plain_len,
-            head_buf,
-          },
-          payload,
-          digest_acc,
-        )
-        .await
+      if let Some(plain_len) = declared_len {
+        self
+          .stream_ssec_into_obj(
+            SsecStreamWriteReq {
+              ok: &ok,
+              key: enc_key,
+              aad,
+              plain_len,
+              head_buf,
+            },
+            payload,
+            digest_acc,
+          )
+          .await
+      } else {
+        let obj_key = match target {
+          StreamBlobTarget::Object { key } => key,
+          StreamBlobTarget::Part { .. } => "",
+        };
+        let stream_tag = format!("stream-{blob_id:016x}");
+        self
+          .stream_ssec_unknown_len_into_obj(
+            StreamMpWriteReq {
+              ok: &ok,
+              bucket_id,
+              obj_key,
+              key: enc_key,
+              sse_alg,
+              kms_key_id,
+              stream_tag: &stream_tag,
+              head_buf,
+            },
+            payload,
+            digest_acc,
+          )
+          .await
+      }
     } else {
       self
         .stream_plain_into_obj(&ok, declared_len, head_buf, payload, digest_acc)
@@ -577,7 +606,7 @@ fn push_ssec_chunk_step(
   }
 }
 
-fn verify_stream_meta_and_digest(
+pub(crate) fn verify_stream_meta_and_digest(
   meta: &ObjMeta,
   crc: u32,
   plain_size: u64,

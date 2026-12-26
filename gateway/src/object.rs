@@ -252,6 +252,8 @@ impl<
           bucket_id,
           target: StreamBlobTarget::Object { key },
           cipher: cipher_arg,
+          sse_alg: hdrs.sse_alg,
+          kms_key_id: &eff_kms_key_id,
           quota: Some(StreamQuotaCtx {
             session,
             res,

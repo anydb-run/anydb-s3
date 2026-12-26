@@ -392,7 +392,7 @@ impl<
     let is_encrypted = !upload.sse.sse_c_alg().is_none() || !upload.sse.sse_alg().is_none();
     let (global_hdr, trailer_bytes, expected_stored_len) = if is_encrypted {
       let uid_str = format_upload_id(upload_id);
-      let hdr = encode_mp_header(uid_str.as_bytes(), part_cnt).map_err(map_chunk_err)?;
+      let hdr = encode_mp_header(uid_str.as_bytes()).map_err(map_chunk_err)?;
       let mut data_off = hdr.len() as u64;
       let mut plain_off = 0u64;
       let mut entries = Vec::with_capacity(selected_parts.len());

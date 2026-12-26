@@ -424,6 +424,8 @@ impl<
             part_number,
           },
           cipher: cipher_arg,
+          sse_alg: up.sse.sse_alg(),
+          kms_key_id: up.sse.kms_key_id(),
           quota: None,
         },
         payload,
