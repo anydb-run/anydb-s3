@@ -1,57 +1,17 @@
-//! Regression tests for AR92_02 (Principal hardening & namespace isolation)
-//! and AR92_04 (Condition key whitelist/case-insensitivity & UTF-16 surrogate decoding).
+//! Regression tests for AR92_02 (Principal hardening & namespace isolation),
+//! AR92_04 (Condition key whitelist/case-insensitivity & UTF-16 surrogate decoding),
+//! and AR111_03 (strict UserIdArn/UserNameArn separation & empty Action/Resource rejection).
 
 mod common;
-
-use core::net::SocketAddr;
+#[path = "common/gw.rs"]
+mod gw;
 
 use anydb_mock_kv::MemKvStore;
-use anydb_mock_obj::MemObjStore;
-use anydb_net::Shutdown;
-use anydb_s3_gateway::{CAP_S3_READ, S3GatewayCfg, bind_s3_gateway, provision_s3_credential};
+use anydb_s3_gateway::{CAP_S3_READ, provision_s3_credential};
 use anydb_spi_tenant::{AuthSession, CapMask};
-use anydb_spi_type::EngineMask;
 use anydb_tenant::TenantPlane;
-use common::{HttpResp, send_signed, setup_tenant_owner, xml_tag};
-use hio::spawn_local;
-
-macro_rules! must_ok {
-  ($expr:expr, $msg:expr) => {
-    match $expr {
-      Ok(val) => val,
-      Err(err) => panic!("{}: {err:?}", $msg),
-    }
-  };
-}
-
-async fn start_gateway() -> (
-  MemKvStore,
-  TenantPlane<MemKvStore>,
-  SocketAddr,
-  String,
-  Shutdown,
-  hio::JoinHandle<()>,
-) {
-  let kv = MemKvStore::new();
-  let obj = MemObjStore::new();
-  let plane = must_ok!(TenantPlane::new(kv.clone()), "tenant plane");
-  must_ok!(
-    plane.bootstrap_root(EngineMask::ALL).await,
-    "bootstrap root"
-  );
-  let stop = Shutdown::new();
-  let addr: SocketAddr = must_ok!("127.0.0.1:0".parse(), "bind addr");
-  let bound = must_ok!(
-    bind_s3_gateway(addr, kv.clone(), obj, S3GatewayCfg::default(), stop.clone()),
-    "bind s3 gateway"
-  );
-  let local = must_ok!(bound.local_addr(), "local addr");
-  let host = local.to_string();
-  let srv = spawn_local(async move {
-    let _ = bound.serve().await;
-  });
-  (kv, plane, local, host, stop, srv)
-}
+use common::{send_signed, setup_tenant_owner};
+use gw::{assert_s3_err, init_plane, ok_or_fail, start_gateway};
 
 async fn mk_reader(
   plane: &TenantPlane<MemKvStore>,
@@ -59,40 +19,26 @@ async fn mk_reader(
   name: &str,
   secret: &[u8],
 ) -> (u64, String, Vec<u8>) {
-  let p = must_ok!(
+  let p = ok_or_fail(
     plane
       .create_principal(owner_sess, name, CapMask::from_raw(CAP_S3_READ))
       .await,
-    "create reader principal"
+    "create reader principal",
   );
-  let (ak, _) = must_ok!(
+  let (ak, _) = ok_or_fail(
     provision_s3_credential(plane, owner_sess, p.principal_id, secret).await,
-    "provision reader credential"
+    "provision reader credential",
   );
   (p.principal_id, ak, secret.to_vec())
 }
 
-fn assert_malformed_policy(resp: &HttpResp, case_name: &str) {
-  assert_eq!(
-    resp.status,
-    400,
-    "{case_name}: expected 400 MalformedPolicy, got {} body={}",
-    resp.status,
-    resp.body_str()
-  );
-  assert_eq!(
-    xml_tag(resp.body_str(), "Code").as_deref(),
-    Some("MalformedPolicy"),
-    "{case_name}: unexpected error code in {}",
-    resp.body_str()
-  );
-}
-
 #[hio::test]
-async fn ar92_02_rejects_principal_wildcards_empty_and_unknown_types() {
-  let (_kv, plane, addr, host, stop, srv) = start_gateway().await;
+async fn ar92_02_and_ar111_03_reject_invalid_principals_and_empty_exclusions() {
+  let kv = MemKvStore::new();
+  let plane = init_plane(kv.clone()).await;
   let (_, _, ak, sk) = setup_tenant_owner(&plane, "ar92-02a", "ar9202a", b"sec-ar92-02a").await;
   let creds = (ak.as_str(), sk.as_slice());
+  let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
     send_signed(addr, &host, "PUT", "/pab-bkt", creds, &[], b"")
@@ -116,7 +62,7 @@ async fn ar92_02_rejects_principal_wildcards_empty_and_unknown_types() {
     200
   );
 
-  let bad_policies: [(&str, &[u8]); 14] = [
+  let bad_policies: [(&str, &[u8]); 20] = [
     (
       "wildcard-arn-root",
       br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::*:root"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pab-bkt/*"}]}"#,
@@ -173,11 +119,35 @@ async fn ar92_02_rejects_principal_wildcards_empty_and_unknown_types() {
       "principal-empty-arr",
       br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":[],"Action":"s3:GetObject","Resource":"arn:aws:s3:::pab-bkt/*"}]}"#,
     ),
+    (
+      "principal-star-object-key",
+      br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"*":["arn:aws:iam::1:user/alice"]},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pab-bkt/*"}]}"#,
+    ),
+    (
+      "principal-bare-anonymous",
+      br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"anonymous"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pab-bkt/*"}]}"#,
+    ),
+    (
+      "action-empty-arr",
+      br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"2"},"Action":[],"Resource":"arn:aws:s3:::pab-bkt/*"}]}"#,
+    ),
+    (
+      "not-action-empty-arr",
+      br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"2"},"NotAction":[],"Resource":"arn:aws:s3:::pab-bkt/*"}]}"#,
+    ),
+    (
+      "resource-empty-arr",
+      br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"2"},"Action":"s3:GetObject","Resource":[]}]}"#,
+    ),
+    (
+      "not-resource-empty-arr",
+      br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"2"},"Action":"s3:GetObject","NotResource":[]}]}"#,
+    ),
   ];
 
   for (name, body) in bad_policies {
     let resp = send_signed(addr, &host, "PUT", "/pab-bkt?policy", creds, &[], body).await;
-    assert_malformed_policy(&resp, name);
+    assert_s3_err(&resp, 400, "MalformedPolicy", name);
   }
 
   stop.trigger();
@@ -185,14 +155,14 @@ async fn ar92_02_rejects_principal_wildcards_empty_and_unknown_types() {
 }
 
 #[hio::test]
-async fn ar92_02_principal_namespace_isolation_and_restrict_public_buckets() {
-  let (_kv, plane, addr, host, stop, srv) = start_gateway().await;
+async fn ar92_02_and_ar111_03_principal_namespace_isolation_and_restrict_public_buckets() {
+  let kv = MemKvStore::new();
+  let plane = init_plane(kv.clone()).await;
   let (tid, owner_sess, ak, sk) =
     setup_tenant_owner(&plane, "ar92-02b", "ar9202b", b"sec-ar92-02b").await;
   let creds = (ak.as_str(), sk.as_slice());
   let tid_num = tid.get();
 
-  // Create ungranted readers until one has principal_id == tid_num (if needed) plus another reader.
   let mut same_id_reader: Option<(u64, String, Vec<u8>)> = None;
   for idx in 0..8 {
     let name = format!("r-{idx}");
@@ -211,9 +181,10 @@ async fn ar92_02_principal_namespace_isolation_and_restrict_public_buckets() {
     mk_reader(&plane, &owner_sess, "r-other", b"sec-other").await;
   let other_creds = (other_ak.as_str(), other_sk.as_slice());
 
-  let tid_str = tid_num.to_string();
-  let (_, named_ak, named_sk) = mk_reader(&plane, &owner_sess, &tid_str, b"sec-named").await;
+  let same_pid_str = same_pid.to_string();
+  let (_, named_ak, named_sk) = mk_reader(&plane, &owner_sess, &same_pid_str, b"sec-named").await;
   let named_creds = (named_ak.as_str(), named_sk.as_slice());
+  let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
     send_signed(addr, &host, "PUT", "/iso-bkt", creds, &[], b"")
@@ -228,7 +199,7 @@ async fn ar92_02_principal_namespace_isolation_and_restrict_public_buckets() {
     200
   );
 
-  // 1. Explicit user ARN allows only the targeted user (by id or exact name), never other principals.
+  // 1. Canonical user-id ARN matches ONLY principal_id, never another principal named "<pid>".
   let user_arn_pol = format!(
     r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"arn:aws:iam::{tid_num}:user/{same_pid}"}},"Action":"s3:GetObject","Resource":"arn:aws:s3:::iso-bkt/*"}}]}}"#
   );
@@ -266,22 +237,84 @@ async fn ar92_02_principal_namespace_isolation_and_restrict_public_buckets() {
     .status,
     403
   );
-  if same_pid == tid_num {
-    assert_eq!(
-      send_signed(
-        addr,
-        &host,
-        "GET",
-        "/iso-bkt/obj.txt",
-        named_creds,
-        &[],
-        b""
-      )
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      "/iso-bkt/obj.txt",
+      named_creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
+    403
+  );
+
+  // Leading-zero user/00<pid> must not match numeric principal_id == <pid>.
+  let padded_arn_pol = format!(
+    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"arn:aws:iam::{tid_num}:user/00{same_pid}"}},"Action":"s3:GetObject","Resource":"arn:aws:s3:::iso-bkt/*"}}]}}"#
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/iso-bkt?policy",
+      creds,
+      &[],
+      padded_arn_pol.as_bytes()
+    )
+    .await
+    .status,
+    204
+  );
+  assert_eq!(
+    send_signed(addr, &host, "GET", "/iso-bkt/obj.txt", same_creds, &[], b"")
       .await
       .status,
-      200
-    );
-  }
+    403
+  );
+
+  // Named user ARN matches only the named principal.
+  let named_arn_pol = format!(
+    r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"arn:aws:iam::{tid_num}:user/r-other"}},"Action":"s3:GetObject","Resource":"arn:aws:s3:::iso-bkt/*"}}]}}"#
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/iso-bkt?policy",
+      creds,
+      &[],
+      named_arn_pol.as_bytes()
+    )
+    .await
+    .status,
+    204
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      "/iso-bkt/obj.txt",
+      other_creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
+    200
+  );
+  assert_eq!(
+    send_signed(addr, &host, "GET", "/iso-bkt/obj.txt", same_creds, &[], b"")
+      .await
+      .status,
+    403
+  );
 
   // 2. Bare numeric Principal {"AWS": "<other_pid>"} is scoped to account ID, not principal_id.
   let bare_pid_pol = format!(
@@ -446,12 +479,14 @@ async fn ar92_02_principal_namespace_isolation_and_restrict_public_buckets() {
 
 #[hio::test]
 async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
-  let (_kv, plane, addr, host, stop, srv) = start_gateway().await;
+  let kv = MemKvStore::new();
+  let plane = init_plane(kv.clone()).await;
   let (tid, owner_sess, ak, sk) =
     setup_tenant_owner(&plane, "ar92-04", "ar9204", b"sec-ar92-04").await;
   let creds = (ak.as_str(), sk.as_slice());
   let (reader_pid, r_ak, r_sk) = mk_reader(&plane, &owner_sess, "alice-u", b"sec-r04").await;
   let reader_creds = (r_ak.as_str(), r_sk.as_slice());
+  let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
     send_signed(addr, &host, "PUT", "/cond-bkt", creds, &[], b"")
@@ -496,7 +531,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
     br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/env":"prod"}}}]}"#.as_slice(),
   ] {
     let r = send_signed(addr, &host, "PUT", "/cond-bkt?policy", creds, &[], bad_key_pol).await;
-    assert_malformed_policy(&r, "unsupported condition key");
+    assert_s3_err(&r, 400, "MalformedPolicy", "unsupported condition key");
   }
 
   // 2. Mixed-case Condition keys normalize case-insensitively and enforce Deny accurately.
@@ -535,12 +570,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
     b"",
   )
   .await;
-  assert_eq!(denied_obj.status, 403);
-  assert_eq!(
-    xml_tag(denied_obj.body_str(), "Code").as_deref(),
-    Some("AccessDenied")
-  );
-  // Owner has a different userid/username, so the mixed-case Deny does not block owner.
+  assert_s3_err(&denied_obj, 403, "AccessDenied", "mixed-case condition");
   assert_eq!(
     send_signed(
       addr,
@@ -555,7 +585,6 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
     .status,
     200
   );
-  // S3:Prefix mixed-case Deny blocks listing prefix=secret/ while allowing prefix=public/.
   assert_eq!(
     send_signed(
       addr,
@@ -611,11 +640,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
     b"",
   )
   .await;
-  assert_eq!(locked_resp.status, 403);
-  assert_eq!(
-    xml_tag(locked_resp.body_str(), "Code").as_deref(),
-    Some("AccessDenied")
-  );
+  assert_s3_err(&locked_resp, 403, "AccessDenied", "utf16 surrogate deny");
 
   for bad_surrogate in [
     br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/secret/\uD800.txt"}]}"#.as_slice(),
@@ -624,7 +649,7 @@ async fn ar92_04_condition_whitelist_case_insensitive_and_utf16_surrogates() {
     br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bkt/secret/\uDC00.txt"}]}"#.as_slice(),
   ] {
     let r = send_signed(addr, &host, "PUT", "/cond-bkt?policy", creds, &[], bad_surrogate).await;
-    assert_malformed_policy(&r, "lone/invalid surrogate");
+    assert_s3_err(&r, 400, "MalformedPolicy", "lone/invalid surrogate");
   }
 
   // 4. Single-char '?' wildcard matches 1 Unicode char (not 4 UTF-8 bytes).

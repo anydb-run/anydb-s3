@@ -10,6 +10,7 @@ use crate::{
     BucketEncryptionConfig, BucketVersioningState, CorsConfig, CorsRule, LifecycleConfig,
     LifecycleRule, ObjectLockConfig, PublicAccessBlockConfig,
   },
+  bucket_cors::is_valid_cors_origin_pattern,
   checksum::parse_http_or_iso_secs,
   error::{S3ErrCode, S3Error, S3Result},
   meta::{RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE},
@@ -52,10 +53,10 @@ pub fn parse_cors_xml(raw: &[u8]) -> S3Result<CorsConfig> {
       ));
     }
     for o in &allowed_origins {
-      if o.bytes().filter(|&b| b == b'*').count() > 1 {
+      if !is_valid_cors_origin_pattern(o) {
         return Err(S3Error::new(
           S3ErrCode::MalformedXml,
-          "CORS AllowedOrigin supports at most one '*' wildcard",
+          "invalid CORS AllowedOrigin pattern",
         ));
       }
     }

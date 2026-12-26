@@ -35,33 +35,27 @@ enum PrincipalTarget {
   Wildcard,
   Root(u64),
   TenantAccount(u64),
-  UserArn {
-    tenant_id: u64,
-    user_id: Option<u64>,
-    user_name: String,
-  },
-  UserName(String),
+  UserIdArn { tenant_id: u64, principal_id: u64 },
+  UserNameArn { tenant_id: u64, user_name: String },
 }
 
 impl PrincipalTarget {
   const fn needs_name(&self) -> bool {
-    matches!(self, Self::UserArn { .. } | Self::UserName(_))
+    matches!(self, Self::UserNameArn { .. })
   }
 
   fn matches(&self, req: &PolicyEvalReq<'_>) -> bool {
     match self {
       Self::Wildcard => true,
       Self::Root(tid) | Self::TenantAccount(tid) => req.tenant_id == *tid,
-      Self::UserArn {
+      Self::UserIdArn {
         tenant_id,
-        user_id,
+        principal_id,
+      } => req.tenant_id == *tenant_id && req.principal_id == *principal_id,
+      Self::UserNameArn {
+        tenant_id,
         user_name,
-      } => {
-        req.tenant_id == *tenant_id
-          && (user_id.is_some_and(|pid| req.principal_id == pid)
-            || req.principal_name == Some(user_name.as_str()))
-      }
-      Self::UserName(name) => req.principal_name == Some(name.as_str()),
+      } => req.tenant_id == *tenant_id && req.principal_name == Some(user_name.as_str()),
     }
   }
 }
@@ -126,6 +120,12 @@ fn parse_str_list(val: &JsonVal, field: &'static str) -> S3Result<Vec<String>> {
   match val {
     JsonVal::Str(s) => Ok(vec![s.clone()]),
     JsonVal::Arr(items) => {
+      if items.is_empty() {
+        return Err(S3Error::new(
+          S3ErrCode::MalformedPolicy,
+          format!("{field} array cannot be empty"),
+        ));
+      }
       let mut out = Vec::with_capacity(items.len());
       for item in items {
         let JsonVal::Str(s) = item else {
@@ -214,14 +214,20 @@ fn parse_principal_target(raw: &str) -> S3Result<PrincipalTarget> {
     if let Some(user) = res.strip_prefix("user/")
       && !user.is_empty()
     {
-      let user_id = user
-        .bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| user.parse::<u64>().ok())
-        .flatten();
-      return Ok(PrincipalTarget::UserArn {
+      if !user.starts_with('0') && user.bytes().all(|b| b.is_ascii_digit()) {
+        let principal_id = user.parse::<u64>().map_err(|_| {
+          S3Error::new(
+            S3ErrCode::MalformedPolicy,
+            "invalid principal id in Principal ARN",
+          )
+        })?;
+        return Ok(PrincipalTarget::UserIdArn {
+          tenant_id,
+          principal_id,
+        });
+      }
+      return Ok(PrincipalTarget::UserNameArn {
         tenant_id,
-        user_id,
         user_name: user.to_owned(),
       });
     }
@@ -251,7 +257,10 @@ fn parse_principal_target(raw: &str) -> S3Result<PrincipalTarget> {
     })?;
     return Ok(PrincipalTarget::TenantAccount(tid));
   }
-  Ok(PrincipalTarget::UserName(trimmed.to_owned()))
+  Err(S3Error::new(
+    S3ErrCode::MalformedPolicy,
+    "invalid AWS Principal identifier",
+  ))
 }
 
 fn parse_principal_rule(val: &JsonVal, negated: bool) -> S3Result<(PrincipalRule, bool, bool)> {
@@ -285,19 +294,13 @@ fn parse_principal_rule(val: &JsonVal, negated: bool) -> S3Result<(PrincipalRule
         ));
       }
       for (k, v) in fields {
-        if k != "AWS" && k != "*" {
+        if k != "AWS" {
           return Err(S3Error::new(
             S3ErrCode::MalformedPolicy,
             "unsupported Principal type in bucket policy",
           ));
         }
         let list = parse_str_list(v, "Principal")?;
-        if list.is_empty() {
-          return Err(S3Error::new(
-            S3ErrCode::MalformedPolicy,
-            "bucket policy Principal list cannot be empty",
-          ));
-        }
         for pat in list {
           targets.push(parse_principal_target(&pat)?);
         }
@@ -498,7 +501,10 @@ fn compile_statement(stmt: &JsonVal) -> S3Result<(CompiledStatement, bool)> {
       is_public_principal,
       principal,
       action,
-      resource: resource.unwrap_or(PatternRule::None),
+      resource: match resource {
+        Some(r) => r,
+        None => PatternRule::None,
+      },
       conditions,
     },
     needs_name || needs_cond_name,

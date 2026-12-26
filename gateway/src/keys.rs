@@ -26,6 +26,8 @@ pub const OBJ_VERSION_LIST: u8 = 0x36;
 pub const OBJ_MP_UPLOAD_INDEX: u8 = 0x37;
 /// Gateway KV `b'o'` subdomain for post-commit idempotent cleanup markers (`upload` or `bucket`).
 pub const OBJ_CLEANUP_PENDING: u8 = 0x38;
+/// Gateway KV `b'o'` subdomain for bucket-to-tenant CORS preflight routing (`(bucket, tenant_id)`).
+pub const OBJ_CORS_ROUTE: u8 = 0x39;
 
 const BUCKET_LIFECYCLE_LOCK_KIND: u8 = 0xFF;
 const CLEANUP_KIND_UPLOAD: u8 = 0;
@@ -397,6 +399,41 @@ pub fn decode_cleanup_bucket_key(raw: &[u8]) -> Option<u64> {
   let bucket_id = cur.u64().ok()?;
   cur.finish().ok()?;
   Some(bucket_id)
+}
+
+/// Encodes a CORS preflight bucket-to-tenant route key (`(bucket, tenant_id)`).
+#[must_use]
+pub fn cors_route_key(bucket: &str, tenant_id: u64) -> Vec<u8> {
+  KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_CORS_ROUTE])
+    .bytes(bucket.as_bytes())
+    .u64(tenant_id)
+    .finish()
+}
+
+/// Half-open bounds covering all `OBJ_CORS_ROUTE` entries for `bucket`.
+#[must_use]
+pub fn cors_route_bucket_range(bucket: &str) -> (Vec<u8>, Vec<u8>) {
+  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_CORS_ROUTE])
+    .bytes(bucket.as_bytes())
+    .finish();
+  let end = match prefix_end(&start) {
+    Some(end) => end,
+    None => vec![OBJ_UPPER],
+  };
+  (start, end)
+}
+
+/// Decodes `tenant_id` from an `OBJ_CORS_ROUTE` key.
+#[must_use]
+pub fn decode_cors_route_tenant(raw: &[u8]) -> Option<u64> {
+  if raw.len() < 2 || raw[0] != OBJ_PREFIX || raw[1] != OBJ_CORS_ROUTE {
+    return None;
+  }
+  let mut cur = KeyCursor::new(&raw[2..]);
+  let _ = cur.bytes().ok()?;
+  let tid = cur.u64().ok()?;
+  cur.finish().ok()?;
+  Some(tid)
 }
 
 /// Builds a strictly tenant- and bucket-scoped `ObjKey`.

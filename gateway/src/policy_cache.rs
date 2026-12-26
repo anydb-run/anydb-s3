@@ -51,11 +51,14 @@ impl PolicyCache {
   ) -> S3Result<Rc<CompiledPolicy>> {
     let len = policy_json.len();
     let digest = sha256(policy_json.as_bytes());
-    if let Some(entry) = self.entries.get(&bucket_id)
-      && entry.len == len
-      && entry.digest == digest
+    if let Some(compiled) = self
+      .entries
+      .with_mut(&bucket_id, |entry| {
+        (entry.len == len && entry.digest == digest).then(|| Rc::clone(&entry.compiled))
+      })
+      .flatten()
     {
-      return Ok(entry.compiled);
+      return Ok(compiled);
     }
     match compile_bucket_policy(policy_json) {
       Ok(compiled) => {

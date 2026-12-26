@@ -6,7 +6,6 @@ use std::rc::Rc;
 use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
-use anydb_spi_type::TenantId;
 use hio::{
   signal::ShutdownFlag,
   spawn_local,
@@ -17,6 +16,7 @@ use hio_trait::IoResult;
 
 use crate::{
   auth::{QueryParams, parse_s3_route},
+  bucket_cors::CorsRespHint,
   error::{S3ErrCode, S3Error, S3Result},
   meta::{DEFAULT_STREAM_RANGE_WINDOW_BYTE, S3Store},
   multipart::PartTarget,
@@ -228,7 +228,7 @@ impl<
     let seq = self.req_seq.get().wrapping_add(1).max(1);
     self.req_seq.set(seq);
     let req_id = format!("req-{seq:016x}");
-    let mut cors_hint: Option<(TenantId, String)> = None;
+    let mut cors_hint = CorsRespHint::Unauthenticated;
     let resp = match self.dispatch_inner(ctx, seq, &mut cors_hint).await {
       Ok(resp) => resp.header("x-amz-request-id", req_id),
       Err(err) => err.into_response(ctx.method(), ctx.head().path(), &req_id),
@@ -246,7 +246,7 @@ impl<
     &self,
     ctx: &Ctx<Self>,
     trace_id: u64,
-    cors_hint: &mut Option<(TenantId, String)>,
+    cors_hint: &mut CorsRespHint,
   ) -> S3Result<Response> {
     if ctx.method() == Method::Options {
       return self
@@ -269,9 +269,21 @@ impl<
       ctx.head().path(),
       self.cfg.base_domain.as_deref(),
     )?;
-    if let Some(slug) = route.tenant_slug.as_deref()
-      && self.store.plane().resolve_tenant_name(slug).await? != Some(session.tenant_id)
+    let explicit_tid = match self
+      .store
+      .resolve_explicit_cors_tenant(ctx, route.tenant_slug.as_deref())
+      .await
     {
+      Ok(tid) => tid,
+      Err(err) => {
+        *cors_hint = CorsRespHint::Suppress;
+        return Err(err);
+      }
+    };
+    if let Some(tid) = explicit_tid
+      && tid != session.tenant_id
+    {
+      *cors_hint = CorsRespHint::Suppress;
       return Err(S3Error::new(
         S3ErrCode::AccessDenied,
         "virtual host tenant does not match credentials",
@@ -280,8 +292,10 @@ impl<
     let target = route.target;
 
     if let Some(b) = target.bucket.as_deref() {
-      *cors_hint = Some((session.tenant_id, b.to_owned()));
+      *cors_hint = CorsRespHint::Resolved(session.tenant_id, b.to_owned());
       validate_query_params(ctx.method(), target.key.is_some(), &query)?;
+    } else {
+      *cors_hint = CorsRespHint::TenantOnly(session.tenant_id);
     }
 
     let is_streaming_upload = matches!(

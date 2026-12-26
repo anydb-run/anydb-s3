@@ -10,13 +10,14 @@ use anydb_spi_kv::{CdcSource, KeyRange, KvPair, KvStore, KvTxn};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, ObjStreamStore};
 
 use crate::{
+  bucket_cfg::CFG_CORS_ROUTE,
   error::{S3Error, S3Result},
   meta::{
-    MultipartPartRecord, MultipartUploadRecord, S3Store, bucket_cfg_range,
+    MultipartPartRecord, MultipartUploadRecord, S3Store, bucket_cfg_key, bucket_cfg_range,
     cleanup_bucket_all_range, cleanup_bucket_key, cleanup_upload_all_range,
-    cleanup_upload_bucket_range, decode_cleanup_bucket_key, decode_cleanup_upload_key,
-    mp_part_range, mp_upload_bucket_range, mp_upload_index_bucket_range, mp_upload_index_key,
-    push_unique_fence,
+    cleanup_upload_bucket_range, cors_route_key, decode_cleanup_bucket_key,
+    decode_cleanup_upload_key, mp_part_range, mp_upload_bucket_range, mp_upload_index_bucket_range,
+    mp_upload_index_key, push_unique_fence,
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -210,6 +211,7 @@ impl<
         break;
       }
     }
+    self.cleanup_cors_route_for_bucket(bucket_id).await?;
     if !self
       .delete_range_in_batches_with_stop(
         mp_upload_index_bucket_range(bucket_id),
@@ -485,6 +487,17 @@ impl<
         return Ok(true);
       }
     }
+  }
+
+  async fn cleanup_cors_route_for_bucket(&self, bucket_id: u64) -> S3Result<()> {
+    let kv = self.plane.store();
+    let cfg_key = bucket_cfg_key(bucket_id, CFG_CORS_ROUTE);
+    if let Some(raw) = kv.get(&cfg_key, None, None).await?
+      && let Ok((tid, bucket_name)) = icode::decode::<(u64, String)>(&raw)
+    {
+      commit_delete_keys(kv, vec![cors_route_key(&bucket_name, tid)]).await?;
+    }
+    Ok(())
   }
 
   async fn delete_range_in_batches_with_stop<SFn: Fn() -> bool>(

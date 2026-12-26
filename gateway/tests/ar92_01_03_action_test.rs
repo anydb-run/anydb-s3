@@ -2,25 +2,22 @@
 //! AR92_03 (exact S3 Action wiring for GetObjectVersion, tagging/attributes, CopyObject, bypass).
 
 mod common;
+#[path = "common/gw.rs"]
+mod gw;
 
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anydb_mock_kv::MemKvStore;
-use anydb_mock_obj::MemObjStore;
-use anydb_net::Shutdown;
-use anydb_s3_gateway::{
-  CAP_S3_DELETE, S3GatewayCfg, bind_s3_gateway, meta::bucket_cfg_key, provision_s3_credential,
-};
+use anydb_s3_gateway::{CAP_S3_DELETE, meta::bucket_cfg_key, provision_s3_credential};
 use anydb_spi_kv::{
   CdcCursor, CdcPage, CdcSource, KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus,
   ShardFence, VersionedVal, WriteItem,
 };
 use anydb_spi_tenant::CapMask;
-use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, Epoch, HlcTs};
-use anydb_tenant::TenantPlane;
+use anydb_spi_type::{DeadlineMs, EngineId, Epoch, HlcTs};
 use common::{send_signed, setup_tenant_owner, xml_tag};
-use hio::spawn_local;
+use gw::{assert_s3_err, init_plane, ok_or_fail, start_gateway};
 
 #[derive(Clone)]
 struct PolicyCountKvStore {
@@ -88,36 +85,23 @@ impl CdcSource for PolicyCountKvStore {
 #[hio::test]
 async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() {
   let kv = PolicyCountKvStore::new();
-  let obj = MemObjStore::new();
-  let plane = TenantPlane::new(kv.inner.clone()).expect("plane");
-  plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+  let plane = init_plane(kv.inner.clone()).await;
   let (tid, owner_sess, ak, sk) =
     setup_tenant_owner(&plane, "ar92-del", "ar92del", b"sec-ar92-del").await;
   let owner = (ak.as_str(), sk.as_slice());
 
-  let bob = plane
-    .create_principal(&owner_sess, "bob-del", CapMask::from_raw(CAP_S3_DELETE))
-    .await
-    .expect("bob");
-  let (bob_ak, _) = provision_s3_credential(&plane, &owner_sess, bob.principal_id, b"sec-bob-del")
-    .await
-    .expect("bob cred");
+  let bob = ok_or_fail(
+    plane
+      .create_principal(&owner_sess, "bob-del", CapMask::from_raw(CAP_S3_DELETE))
+      .await,
+    "bob",
+  );
+  let (bob_ak, _) = ok_or_fail(
+    provision_s3_credential(&plane, &owner_sess, bob.principal_id, b"sec-bob-del").await,
+    "bob cred",
+  );
   let bob_creds = (bob_ak.as_str(), b"sec-bob-del".as_slice());
-
-  let stop = Shutdown::new();
-  let bound = bind_s3_gateway(
-    "127.0.0.1:0".parse().expect("addr"),
-    kv.clone(),
-    obj,
-    S3GatewayCfg::default(),
-    stop.clone(),
-  )
-  .expect("bind");
-  let addr = bound.local_addr().expect("addr");
-  let host = addr.to_string();
-  let srv = spawn_local(async move {
-    let _ = bound.serve().await;
-  });
+  let (addr, host, stop, srv) = start_gateway(kv.clone(), None).await;
 
   assert_eq!(
     send_signed(addr, &host, "PUT", "/prod", owner, &[], b"")
@@ -160,7 +144,11 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
   );
   let put_ver = send_signed(addr, &host, "PUT", "/prod/tmp/ver.txt", owner, &[], b"v1").await;
   assert_eq!(put_ver.status, 200);
-  let ver_id = put_ver.header("x-amz-version-id").expect("vid").to_owned();
+  let ver_id = ok_or_fail(
+    put_ver.header("x-amz-version-id").ok_or("missing vid"),
+    "vid",
+  )
+  .to_owned();
 
   // Policy allows s3:DeleteObject only on bucket + tmp/* (neither secret/* nor s3:DeleteObjectVersion).
   let pol1 = br#"{
@@ -176,11 +164,16 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
     204
   );
 
-  let bkt_res = plane
-    .resource_by_name(tid, "default", EngineId::S3.get(), "prod")
-    .await
-    .expect("lookup")
-    .expect("prod");
+  let bkt_res = ok_or_fail(
+    ok_or_fail(
+      plane
+        .resource_by_name(tid, "default", EngineId::S3.get(), "prod")
+        .await,
+      "lookup",
+    )
+    .ok_or("missing prod"),
+    "prod",
+  );
   *kv.policy_key.borrow_mut() = Some(bucket_cfg_key(bkt_res.resource_id, 3));
   kv.policy_get_cnt.set(0);
 
@@ -260,27 +253,11 @@ async fn ar92_01_delete_objects_enforces_per_key_policy_and_reads_policy_once() 
 #[hio::test]
 async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass() {
   let kv = MemKvStore::new();
-  let obj = MemObjStore::new();
-  let plane = TenantPlane::new(kv.clone()).expect("plane");
-  plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+  let plane = init_plane(kv.clone()).await;
   let (_tid, _owner_sess, ak, sk) =
     setup_tenant_owner(&plane, "ar92-act", "ar92act", b"sec-ar92-act").await;
   let creds = (ak.as_str(), sk.as_slice());
-
-  let stop = Shutdown::new();
-  let bound = bind_s3_gateway(
-    "127.0.0.1:0".parse().expect("addr"),
-    kv,
-    obj,
-    S3GatewayCfg::default(),
-    stop.clone(),
-  )
-  .expect("bind");
-  let addr = bound.local_addr().expect("addr");
-  let host = addr.to_string();
-  let srv = spawn_local(async move {
-    let _ = bound.serve().await;
-  });
+  let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
     send_signed(
@@ -297,7 +274,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     200
   );
   let p1 = send_signed(addr, &host, "PUT", "/act-bkt/k1", creds, &[], b"v1-data").await;
-  let vid1 = p1.header("x-amz-version-id").expect("vid1").to_owned();
+  let vid1 = ok_or_fail(p1.header("x-amz-version-id").ok_or("missing vid1"), "vid1").to_owned();
   let p2 = send_signed(addr, &host, "PUT", "/act-bkt/k1", creds, &[], b"v2-data").await;
   assert_eq!(p2.status, 200);
 
@@ -317,7 +294,11 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     b"gov-locked",
   )
   .await;
-  let lock_vid = p_lock.header("x-amz-version-id").expect("lvid").to_owned();
+  let lock_vid = ok_or_fail(
+    p_lock.header("x-amz-version-id").ok_or("missing lvid"),
+    "lvid",
+  )
+  .to_owned();
 
   // 1. Deny s3:GetObjectVersion blocks versioned GET/HEAD/Copy/UploadPartCopy, allows current GET/Copy.
   let pol_ver = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObjectVersion","Resource":"arn:aws:s3:::act-bkt/*"}]}"#;
@@ -338,11 +319,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     b"",
   )
   .await;
-  assert_eq!(r_get_v.status, 403);
-  assert_eq!(
-    xml_tag(r_get_v.body_str(), "Code").as_deref(),
-    Some("AccessDenied")
-  );
+  assert_s3_err(&r_get_v, 403, "AccessDenied", "GetObjectVersion");
   assert_eq!(
     send_signed(
       addr,
@@ -373,7 +350,10 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
     403
   );
   let init_mp = send_signed(addr, &host, "POST", "/act-bkt/mp?uploads", creds, &[], b"").await;
-  let uid = xml_tag(init_mp.body_str(), "UploadId").expect("uid");
+  let uid = ok_or_fail(
+    xml_tag(init_mp.body_str(), "UploadId").ok_or("missing uid"),
+    "uid",
+  );
   assert_eq!(
     send_signed(
       addr,
@@ -600,11 +580,7 @@ async fn ar92_03_exact_action_wiring_for_versions_attributes_tagging_and_bypass(
       b"",
     )
     .await;
-    assert_eq!(r.status, 400);
-    assert_eq!(
-      xml_tag(r.body_str(), "Code").as_deref(),
-      Some("InvalidArgument")
-    );
+    assert_s3_err(&r, 400, "InvalidArgument", bad_src);
   }
 
   stop.trigger();

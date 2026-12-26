@@ -1,57 +1,17 @@
 //! Regression tests for AR92_05: bounded O(1) LRU policy cache with SHA-256 + length checks.
 
 mod common;
-
-use core::net::SocketAddr;
+#[path = "common/gw.rs"]
+mod gw;
 
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
-use anydb_net::Shutdown;
-use anydb_s3_gateway::{
-  CAP_S3_READ, S3ErrCode, S3Error, S3GatewayCfg, S3Store, bind_s3_gateway, provision_s3_credential,
-};
+use anydb_s3_gateway::{CAP_S3_READ, S3ErrCode, S3Error, S3Store};
 use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
-use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
+use anydb_spi_type::{EngineId, PrincipalId, TenantId};
 use anydb_tenant::TenantPlane;
-use common::{HttpResp, send_signed, setup_tenant_owner, xml_tag};
-use hio::spawn_local;
-
-macro_rules! must_ok {
-  ($expr:expr, $msg:expr) => {
-    match $expr {
-      Ok(val) => val,
-      Err(err) => panic!("{}: {err:?}", $msg),
-    }
-  };
-}
-
-async fn start_gateway() -> (
-  TenantPlane<MemKvStore>,
-  SocketAddr,
-  String,
-  Shutdown,
-  hio::JoinHandle<()>,
-) {
-  let kv = MemKvStore::new();
-  let obj = MemObjStore::new();
-  let plane = must_ok!(TenantPlane::new(kv.clone()), "tenant plane");
-  must_ok!(
-    plane.bootstrap_root(EngineMask::ALL).await,
-    "bootstrap root"
-  );
-  let stop = Shutdown::new();
-  let addr: SocketAddr = must_ok!("127.0.0.1:0".parse(), "bind addr");
-  let bound = must_ok!(
-    bind_s3_gateway(addr, kv, obj, S3GatewayCfg::default(), stop.clone()),
-    "bind s3 gateway"
-  );
-  let local = must_ok!(bound.local_addr(), "local addr");
-  let host = local.to_string();
-  let srv = spawn_local(async move {
-    let _ = bound.serve().await;
-  });
-  (plane, local, host, stop, srv)
-}
+use common::{send_signed, setup_tenant_owner};
+use gw::{assert_s3_err, init_plane, ok_or_fail, start_gateway};
 
 async fn init_store() -> (
   TenantPlane<MemKvStore>,
@@ -62,28 +22,28 @@ async fn init_store() -> (
 ) {
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();
-  let plane = must_ok!(TenantPlane::new(kv.clone()), "tenant plane");
-  must_ok!(
-    plane.bootstrap_root(EngineMask::ALL).await,
-    "bootstrap root"
-  );
+  let plane = init_plane(kv.clone()).await;
   let (tid, owner_sess, ..) =
     setup_tenant_owner(&plane, "ar92-05-mem", "ar9205mem", b"sec-ar92-05-mem").await;
-  let reader = must_ok!(
+  let reader = ok_or_fail(
     plane
       .create_principal(&owner_sess, "reader-mem", CapMask::from_raw(CAP_S3_READ))
       .await,
-    "create reader principal"
+    "create reader principal",
+  );
+  let pid = ok_or_fail(
+    PrincipalId::new(reader.principal_id).ok_or("zero reader pid"),
+    "reader pid",
   );
   let reader_sess = AuthSession {
     tenant_id: tid,
-    principal_id: PrincipalId::new(reader.principal_id).expect("reader pid"),
+    principal_id: pid,
     engine_id: EngineId::S3,
     cap_mask: CapMask::from_raw(CAP_S3_READ),
     trigger_ctx: TriggerCtx::new(0),
     is_system: false,
   };
-  let store = must_ok!(S3Store::new(kv, obj), "create s3 store");
+  let store = ok_or_fail(S3Store::new(kv, obj), "create s3 store");
   (plane, store, tid, owner_sess, reader_sess)
 }
 
@@ -105,26 +65,10 @@ fn build_padded_policy(
 fn assert_head_outcome<T>(res: Result<T, S3Error>, expect_allow: bool, ctx: &str) {
   match (expect_allow, res) {
     (true, Ok(_)) => {}
-    (true, Err(err)) => panic!("{ctx}: expected Ok, got {err:?}"),
-    (false, Ok(_)) => panic!("{ctx}: expected AccessDenied, got Ok"),
+    (true, Err(err)) => ok_or_fail(Err::<(), _>(err), ctx),
+    (false, Ok(_)) => ok_or_fail(Err::<(), _>("unexpected Ok"), ctx),
     (false, Err(err)) => assert_eq!(err.code(), S3ErrCode::AccessDenied, "{ctx}: {err:?}"),
   }
-}
-
-fn assert_access_denied(resp: &HttpResp, ctx: &str) {
-  assert_eq!(
-    resp.status,
-    403,
-    "{ctx}: expected 403 AccessDenied, got {} body={}",
-    resp.status,
-    resp.body_str()
-  );
-  assert_eq!(
-    xml_tag(resp.body_str(), "Code").as_deref(),
-    Some("AccessDenied"),
-    "{ctx}: unexpected error XML {}",
-    resp.body_str()
-  );
 }
 
 #[hio::test]
@@ -150,15 +94,15 @@ async fn ar92_05_128_active_buckets_round_robin_enforced_without_thrashing() {
       &format!("arn:aws:s3:::{bucket}"),
     );
 
-    must_ok!(
+    ok_or_fail(
       store.create_bucket(&owner_sess, &bucket, false).await,
-      "create bucket"
+      "create bucket",
     );
-    must_ok!(
+    ok_or_fail(
       store
         .put_bucket_policy(&owner_sess, &bucket, pol.as_bytes())
         .await,
-      "put bucket policy"
+      "put bucket policy",
     );
   }
 
@@ -199,15 +143,15 @@ async fn ar92_05_lru_hotset_survives_cold_bucket_scan_above_capacity() {
       "s3:ListBucket",
       &format!("arn:aws:s3:::{bucket}"),
     );
-    must_ok!(
+    ok_or_fail(
       store.create_bucket(&owner_sess, &bucket, false).await,
-      "create hot bucket"
+      "create hot bucket",
     );
-    must_ok!(
+    ok_or_fail(
       store
         .put_bucket_policy(&owner_sess, &bucket, pol.as_bytes())
         .await,
-      "put hot bucket policy"
+      "put hot bucket policy",
     );
   }
 
@@ -227,15 +171,15 @@ async fn ar92_05_lru_hotset_survives_cold_bucket_scan_above_capacity() {
       "s3:ListBucket",
       &format!("arn:aws:s3:::{bucket}"),
     );
-    must_ok!(
+    ok_or_fail(
       store.create_bucket(&owner_sess, &bucket, false).await,
-      "create cold bucket"
+      "create cold bucket",
     );
-    must_ok!(
+    ok_or_fail(
       store
         .put_bucket_policy(&owner_sess, &bucket, pol.as_bytes())
         .await,
-      "put cold bucket policy"
+      "put cold bucket policy",
     );
   }
 
@@ -271,23 +215,13 @@ async fn ar92_05_lru_hotset_survives_cold_bucket_scan_above_capacity() {
 
 #[hio::test]
 async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_diff() {
-  let (plane, addr, host, stop, srv) = start_gateway().await;
+  let kv = MemKvStore::new();
+  let plane = init_plane(kv.clone()).await;
   let (tid, owner_sess, owner_ak, owner_sk) =
     setup_tenant_owner(&plane, "ar92-05c", "ar9205c", b"sec-ar92-05c").await;
   let owner_creds = (owner_ak.as_str(), owner_sk.as_slice());
   let owner_pid = owner_sess.principal_id.get();
-
-  // Keep a credential-provision smoke check matching gateway HTTP auth tests.
-  let reader = must_ok!(
-    plane
-      .create_principal(&owner_sess, "reader-http", CapMask::from_raw(CAP_S3_READ))
-      .await,
-    "create reader"
-  );
-  let _ = must_ok!(
-    provision_s3_credential(&plane, &owner_sess, reader.principal_id, b"sec-r-http").await,
-    "provision cred"
-  );
+  let (addr, host, stop, srv) = start_gateway(kv, None).await;
 
   assert_eq!(
     send_signed(addr, &host, "PUT", "/mut-bkt", owner_creds, &[], b"")
@@ -351,8 +285,10 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
     .status,
     204
   );
-  assert_access_denied(
+  assert_s3_err(
     &send_signed(addr, &host, "GET", "/mut-bkt/obj", owner_creds, &[], b"").await,
+    403,
+    "AccessDenied",
     "initial equal-len deny",
   );
 
@@ -388,8 +324,10 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
     .status,
     204
   );
-  assert_access_denied(
+  assert_s3_err(
     &send_signed(addr, &host, "GET", "/mut-bkt/obj", owner_creds, &[], b"").await,
+    403,
+    "AccessDenied",
     "re-applied equal-len deny",
   );
 
@@ -427,8 +365,10 @@ async fn ar92_05_policy_update_and_delete_zero_stale_window_and_equal_len_19kib_
     .status,
     204
   );
-  assert_access_denied(
+  assert_s3_err(
     &send_signed(addr, &host, "GET", "/mut-bkt/obj", owner_creds, &[], b"").await,
+    403,
+    "AccessDenied",
     "deny before bucket delete",
   );
   assert_eq!(

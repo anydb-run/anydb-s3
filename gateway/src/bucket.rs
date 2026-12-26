@@ -18,9 +18,10 @@ use crate::{
   auth::{
     CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, refresh_tenant_state,
   },
+  bucket_cleanup::commit_delete_keys,
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    DEFAULT_BUCKET_NS, S3Store, bucket_lifecycle_lock_key, cleanup_bucket_key,
+    DEFAULT_BUCKET_NS, S3Store, bucket_lifecycle_lock_key, cleanup_bucket_key, cors_route_key,
     extra_meta_bucket_range, is_valid_bucket_name, push_unique_fence, s3_hub,
     version_list_bucket_range, version_meta_bucket_range,
   },
@@ -270,6 +271,16 @@ impl<
         return Err(err);
       }
     };
+
+    if let Err(err) =
+      commit_delete_keys(kv, vec![cors_route_key(bucket, session.tenant_id.get())]).await
+    {
+      log::warn!(
+        "immediate CORS route cleanup deferred for bucket {}: {}",
+        res.resource_id,
+        err.message()
+      );
+    }
 
     if let Err(err) = self
       .cleanup_retired_bucket_with_stop(res.resource_id, &|| false, &Cell::new(None))

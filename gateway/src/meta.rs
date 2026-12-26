@@ -322,10 +322,29 @@ pub fn format_etag_str(hi: u64, lo: u64, multipart_parts: u32) -> String {
 /// Converts the leading 16 bytes of a SHA-256 digest into `(etag_hi, etag_lo)`.
 #[must_use]
 pub(crate) fn etag_128_from_digest(digest: &[u8; 32]) -> (u64, u64) {
-  let (Some(hi), Some(lo)) = (digest[..8].try_into().ok(), digest[8..16].try_into().ok()) else {
-    return (0, 0);
-  };
-  (u64::from_be_bytes(hi), u64::from_be_bytes(lo))
+  let [
+    b0,
+    b1,
+    b2,
+    b3,
+    b4,
+    b5,
+    b6,
+    b7,
+    b8,
+    b9,
+    b10,
+    b11,
+    b12,
+    b13,
+    b14,
+    b15,
+    ..,
+  ] = *digest;
+  (
+    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+    u64::from_be_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+  )
 }
 
 /// Computes deterministic `(etag_hi, etag_lo)` from payload bytes via SHA-256.
