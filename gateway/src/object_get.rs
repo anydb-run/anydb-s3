@@ -81,6 +81,7 @@ impl<
     range_bounds: Option<(u64, u64)>,
     status: StatusCode,
     slice_len: u64,
+    expected_crc: u32,
   ) -> S3Result<Option<Response>> {
     let probe_range = match range_bounds {
       Some((start, _end)) => match u32::try_from(slice_len) {
@@ -97,11 +98,27 @@ impl<
       file,
       file_offset,
       len,
-      ..
+      checksum,
+      bitrot,
     } = probe
     else {
       return Ok(None);
     };
+    if expected_crc != 0 {
+      if checksum.alg == ChecksumAlg::Crc32c {
+        if checksum.value != expected_crc {
+          return Err(S3Error::new(
+            S3ErrCode::InternalError,
+            "direct transfer payload failed CRC32C integrity check",
+          ));
+        }
+      } else if range_bounds.is_none() {
+        return Ok(None);
+      }
+    }
+    if bitrot.is_some() {
+      return Ok(None);
+    }
     if len != slice_len {
       return Ok(None);
     }
@@ -547,7 +564,7 @@ impl<
     })?;
     let obj_key = coord.to_obj_key()?;
     if let Some(mut resp) = self
-      .try_direct_file_response(&obj_key, range_bounds, status, slice_len)
+      .try_direct_file_response(&obj_key, range_bounds, status, slice_len, extra.crc32c)
       .await?
     {
       if let Some((start, end)) = range_bounds {

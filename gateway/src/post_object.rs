@@ -7,7 +7,10 @@ use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
 use anydb_spi_type::{EngineId, PrincipalId, TenantId};
 use aws_sigv4::{parse_amz_date, uri_encode, verify_post_policy};
-use hio::srv::{Ctx, Response, StatusCode};
+use hio::{
+  buf::LocalBuf,
+  srv::{Ctx, Response, StatusCode},
+};
 use ihash::{HashSet, HashSetExt};
 use mime_stream::{
   FormEvent, FormFileMeta, MultipartFormCfg, MultipartFormParser, parse_multipart_form_boundary,
@@ -66,7 +69,7 @@ struct ParsedFormHead {
   file_meta: FormFileMeta,
   parser: MultipartFormParser,
   raw: RawBodySrc,
-  cur_buf: Vec<u8>,
+  cur_buf: LocalBuf,
   pos: usize,
 }
 
@@ -75,7 +78,7 @@ async fn read_post_form_head<G>(ctx: &Ctx<G>, content_type: &str) -> S3Result<Pa
     MultipartFormParser::from_content_type(content_type, MultipartFormCfg::default())
       .map_err(|err| S3Error::new(S3ErrCode::InvalidArgument, err.to_string()))?;
   let mut raw = RawBodySrc::from_ctx(ctx);
-  let mut cur_buf = Vec::new();
+  let mut cur_buf = LocalBuf::new();
   let mut pos = 0usize;
   let mut fields: Vec<(String, String)> = Vec::new();
   let mut seen_fields: HashSet<String> = HashSet::new();
@@ -83,7 +86,7 @@ async fn read_post_form_head<G>(ctx: &Ctx<G>, content_type: &str) -> S3Result<Pa
   loop {
     if pos < cur_buf.len() {
       let ev = parser
-        .next_event(&cur_buf, &mut pos)
+        .next_event(cur_buf.as_slice(), &mut pos)
         .map_err(|err| S3Error::new(S3ErrCode::InvalidArgument, err.to_string()))?;
       match ev {
         FormEvent::TextField { name, value } => {
@@ -144,7 +147,7 @@ async fn read_post_form_head<G>(ctx: &Ctx<G>, content_type: &str) -> S3Result<Pa
       }
     }
 
-    match raw.pull_chunk().await? {
+    match raw.pull_local().await? {
       Some(next) => {
         cur_buf = next;
         pos = 0;

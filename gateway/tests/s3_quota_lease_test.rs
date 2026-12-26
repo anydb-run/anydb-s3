@@ -516,6 +516,12 @@ async fn hard_quota_concurrent_race_zero_oversell_and_cold_seed_fence() {
       .status,
     403
   );
+  assert_eq!(
+    send_signed(addr, &host, "GET", "/", creds, &[], b"")
+      .await
+      .status,
+    403
+  );
   plane
     .mutate_tenant(TenantId::ROOT, tid, |m| {
       m.quota_exceeded = false;

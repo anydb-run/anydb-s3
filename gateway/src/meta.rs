@@ -445,6 +445,27 @@ impl<
     evaluate_bucket_policy(compiled, *pab, &req)
   }
 
+  pub(crate) async fn has_bucket_grant(
+    &self,
+    session: &AuthSession,
+    rid: ResourceId,
+    cap: CapMask,
+  ) -> S3Result<bool> {
+    if session.is_system {
+      return Ok(true);
+    }
+    if !session.cap_mask.contains(cap) {
+      return Ok(false);
+    }
+    Ok(
+      self
+        .plane
+        .get_grant(session.tenant_id, rid.get(), session.principal_id.get())
+        .await?
+        .is_some_and(|grant| CapMask::from_raw(grant.cap_mask).contains(cap)),
+    )
+  }
+
   /// Resolves an active bucket, checks tenant gate/quota, and snapshots RBAC and bucket policy once.
   pub(crate) async fn prepare_bucket_auth(
     &self,
@@ -480,7 +501,9 @@ impl<
         "zero bucket resource id",
       ));
     };
-    self.plane.sync_gate_cdc().await?;
+    if self.plane.gate_is_stale() {
+      self.plane.sync_gate_cdc().await?;
+    }
     let gate = self.plane.check_gate_fresh(session.tenant_id)?;
     if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
       return Err(S3Error::new(
@@ -488,29 +511,19 @@ impl<
         "S3 engine disabled or tenant suspended",
       ));
     }
-    if (cap.raw() & CAP_S3_WRITE) != 0 && gate.quota_exceeded {
-      return Err(S3Error::new(
-        S3ErrCode::QuotaExceeded,
-        "tenant storage quota exceeded",
-      ));
-    }
-    if gate.blocks_engine(EngineId::S3) {
+    if gate.quota_exceeded {
+      if (cap.raw() & CAP_S3_WRITE) != 0 {
+        return Err(S3Error::new(
+          S3ErrCode::QuotaExceeded,
+          "tenant storage quota exceeded",
+        ));
+      }
       return Err(S3Error::new(
         S3ErrCode::AccessDenied,
         "tenant quota exceeded",
       ));
     }
-    let rbac_ok = if session.is_system {
-      true
-    } else if !session.cap_mask.contains(cap) {
-      false
-    } else {
-      self
-        .plane
-        .get_grant(session.tenant_id, rid.get(), session.principal_id.get())
-        .await?
-        .is_some_and(|grant| CapMask::from_raw(grant.cap_mask).contains(cap))
-    };
+    let rbac_ok = self.has_bucket_grant(session, rid, cap).await?;
     let policy_ctx = self.load_policy_ctx(session, res.resource_id).await?;
     Ok(PreparedBucketAuth {
       res,

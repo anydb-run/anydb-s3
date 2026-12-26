@@ -5,8 +5,8 @@ use core::{cell::RefCell, mem};
 use anydb_obj_s3::{ObjectCurrentRecord, Placement};
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore,
-  PutCond, StreamPutInit,
+  ChecksumAlg, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore,
+  StreamPutInit,
 };
 use chunk_aead::{ChunkCfg, ChunkCoalescer, ChunkHeader, PartSpan};
 use crc32c_simd::{Crc32cHasher, crc32c};
@@ -15,6 +15,7 @@ use crate::{
   checksum::{ChunkedOpenReq, map_chunk_err, open_chunked_stored_checked, sse_part_aad},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ObjectExtraMeta, S3Store, SseAlg, etag_128_from_digest},
+  object_stream::put_cond_for_payload,
   sha256_stream::Sha256Hasher,
   ssec_mp::{SsecChunkSpanReq, SsecObjLayout, read_range_checked_with, read_ssec_chunk_span},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -472,13 +473,7 @@ impl<
     dst_cipher: Option<(&[u8; 32], &[u8])>,
     expected_plain_len: u64,
   ) -> S3Result<((u64, u64), u32, u64)> {
-    let cond = if dst_cipher.is_some() {
-      PutCond::if_absent()
-        .with_codec(CodecKind::Raw)
-        .with_high_entropy_hint(true)
-    } else {
-      PutCond::if_absent().with_codec(CodecKind::Lz4Fast)
-    };
+    let cond = put_cond_for_payload(dst_cipher.is_some(), "");
     let init = StreamPutInit::new(dst_obj_key.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
     let coalescer = RefCell::new(
       ChunkCoalescer::new(ChunkCfg::default(), dst_cipher, expected_plain_len)

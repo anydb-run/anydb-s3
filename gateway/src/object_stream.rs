@@ -664,18 +664,7 @@ fn push_ssec_chunk_step(
       if let Some(acc) = digest_cell.borrow_mut().as_mut() {
         acc.update(chunk.as_slice());
       }
-      match chunk {
-        PayloadChunk::Owned(v) => co.push_owned_chunk(v).map_err(map_chunk_err),
-        PayloadChunk::Local(mut buf) => {
-          let consumed = co.push_plain_step(buf.as_slice()).map_err(map_chunk_err)?;
-          if consumed < buf.len() {
-            let tail = buf.split_off(consumed);
-            co.push_owned_chunk(tail.as_slice().to_vec())
-              .map_err(map_chunk_err)?;
-          }
-          Ok(())
-        }
-      }
+      co.push_owned_chunk(chunk.into_vec()).map_err(map_chunk_err)
     }
     None => coalescer.borrow_mut().finish().map_err(map_chunk_err),
   }

@@ -129,16 +129,12 @@ impl RawBodySrc {
       },
     }
   }
-
-  pub(crate) async fn pull_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
-    Ok(self.pull_local().await?.map(|buf| buf.as_slice().to_vec()))
-  }
 }
 
 pub(crate) struct MultipartFileReader {
   pub(crate) parser: MultipartFormParser,
   pub(crate) raw: RawBodySrc,
-  pub(crate) cur_buf: Vec<u8>,
+  pub(crate) cur_buf: LocalBuf,
   pub(crate) pos: usize,
   pub(crate) file_bytes: u64,
   pub(crate) len_range: Option<(u64, u64)>,
@@ -155,7 +151,7 @@ impl MultipartFileReader {
       if self.pos < self.cur_buf.len() {
         let ev = self
           .parser
-          .next_event(&self.cur_buf, &mut self.pos)
+          .next_event(self.cur_buf.as_slice(), &mut self.pos)
           .map_err(|err| S3Error::new(S3ErrCode::InvalidArgument, err.to_string()))?;
         match ev {
           FormEvent::FileData(slice) => {
@@ -227,7 +223,7 @@ impl MultipartFileReader {
         }
       }
 
-      match self.raw.pull_chunk().await? {
+      match self.raw.pull_local().await? {
         Some(next) => {
           self.cur_buf = next;
           self.pos = 0;

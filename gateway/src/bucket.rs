@@ -37,8 +37,7 @@ impl<
   L: S3QuotaLeaseSpi + 'static,
 > S3Store<B, O, S, L>
 {
-  async fn ensure_s3_gate(&self, tenant_id: anydb_spi_type::TenantId) -> S3Result<()> {
-    refresh_tenant_state(&self.plane, tenant_id).await?;
+  fn check_s3_gate_fresh(&self, tenant_id: anydb_spi_type::TenantId) -> S3Result<()> {
     if self
       .plane
       .check_gate_fresh(tenant_id)?
@@ -50,6 +49,11 @@ impl<
       ));
     }
     Ok(())
+  }
+
+  async fn ensure_s3_gate(&self, tenant_id: anydb_spi_type::TenantId) -> S3Result<()> {
+    refresh_tenant_state(&self.plane, tenant_id).await?;
+    self.check_s3_gate_fresh(tenant_id)
   }
 
   /// `GET /` — lists all active S3 buckets owned by `session.tenant_id`.
@@ -71,21 +75,17 @@ impl<
       {
         continue;
       }
+      if self.plane.gate_is_stale() {
+        self.plane.sync_gate_cdc().await?;
+        self.check_s3_gate_fresh(session.tenant_id)?;
+      }
       if !is_admin {
         let Some(rid) = ResourceId::new(res.resource_id) else {
           continue;
         };
-        if self.plane.gate_is_stale() {
-          self.plane.sync_gate_cdc().await?;
-        }
-        if !session.is_system
-          && !self
-            .plane
-            .get_grant(session.tenant_id, rid.get(), session.principal_id.get())
-            .await?
-            .is_some_and(|grant| {
-              CapMask::from_raw(grant.cap_mask).contains(CapMask::from_raw(CAP_S3_READ))
-            })
+        if !self
+          .has_bucket_grant(session, rid, CapMask::from_raw(CAP_S3_READ))
+          .await?
         {
           continue;
         }
