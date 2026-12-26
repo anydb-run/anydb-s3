@@ -3,9 +3,7 @@
 use core::str::from_utf8;
 
 use anydb_spi_kv::{CdcSource, KvStore};
-use anydb_spi_obj::{
-  DEFAULT_CHUNK_BYTE, MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore, RangeSpec,
-};
+use anydb_spi_obj::{DEFAULT_CHUNK_BYTE, ObjKey, ObjStore, ObjStreamStore, RangeSpec};
 use chunk_aead::{
   CHUNK_HDR_LEN, CHUNK_MAGIC, ChunkHeader, MP_MAGIC, MP_MIN_HDR_LEN, MP_TRAILER_LEN, PartSpan,
   decode_mp_header, decode_mp_index, decode_mp_trailer, mp_header_len, open_chunked_all,
@@ -185,7 +183,9 @@ pub(crate) async fn read_range_vec<O: ObjStore>(
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "copy read chunk overflow"))?;
     let chunk = read_range_checked_with(obj, obj_key, cur, len, err_msg).await?;
     out.extend_from_slice(&chunk);
-    cur = cur.saturating_add(len as u64);
+    cur = cur
+      .checked_add(u64::from(len))
+      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "copy read offset overflow"))?;
   }
   Ok(out)
 }
@@ -213,75 +213,82 @@ async fn emit_ssec_chunk_span<O: ObjStore>(
   if req.hdr.plain_len == 0 || req.p_start > req.p_end {
     return Ok(true);
   }
-  let c = u64::from(req.hdr.chunk_plain_len);
-  if let SsecChunkSink::Buf(out_buf) = &mut sink
-    && req.p_end - req.p_start < MAX_SMALL_OBJ_BYTE as u64
-  {
-    let (slice_req, span) = req
-      .hdr
-      .slice_req(req.p_start, req.p_end)
-      .map_err(map_chunk_err)?;
-    if let Ok(need) = u32::try_from(span.sealed_len) {
-      let sealed_slice = read_range_checked_with(
-        obj,
-        req.obj_key,
-        req.data_off.saturating_add(span.sealed_off),
-        need,
-        "short read for chunked AEAD slice",
-      )
-      .await?;
-      if out_buf.is_empty() {
-        let mut dec = Vec::new();
-        open_chunked_slice(req.ssec_key, req.aad, slice_req, &sealed_slice, &mut dec)
-          .map_err(map_chunk_err)?;
-        **out_buf = dec;
-      } else {
-        open_chunked_slice(req.ssec_key, req.aad, slice_req, &sealed_slice, out_buf)
-          .map_err(map_chunk_err)?;
-      }
-      return Ok(true);
-    }
+  if req.hdr.chunk_plain_len == 0 {
+    return Err(S3Error::new(
+      S3ErrCode::InternalError,
+      "invalid zero chunk_plain_len in CHKAEAD1 header",
+    ));
+  }
+  if req.p_end >= req.hdr.plain_len {
+    return Err(S3Error::new(
+      S3ErrCode::InvalidRange,
+      "chunked AEAD range exceeds plaintext length",
+    ));
   }
 
+  let c = u64::from(req.hdr.chunk_plain_len);
   let first_chunk = req.p_start / c;
   let last_chunk = req.p_end / c;
-  for idx in first_chunk..=last_chunk {
-    let chunk_base = idx.saturating_mul(c);
-    let expect_plain = req.hdr.plain_len.saturating_sub(chunk_base).min(c);
-    let c_start = req.p_start.max(chunk_base);
-    let c_end = req
+  let win_chunks = (DEFAULT_CHUNK_BYTE as u64 / c).max(1);
+  if let SsecChunkSink::Buf(out_buf) = &mut sink
+    && let Some(span_len) = req
       .p_end
-      .min(chunk_base.saturating_add(expect_plain).saturating_sub(1));
-    if c_start > c_end {
-      continue;
+      .checked_sub(req.p_start)
+      .and_then(|d| d.checked_add(1))
+    && let Ok(cap) = usize::try_from(span_len)
+  {
+    out_buf.reserve(cap);
+  }
+
+  let mut chunk_idx = first_chunk;
+  while chunk_idx <= last_chunk {
+    let end_chunk = chunk_idx
+      .checked_add(win_chunks - 1)
+      .map_or(last_chunk, |v| v.min(last_chunk));
+    let win_plain_start = chunk_idx
+      .checked_mul(c)
+      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "chunked AEAD offset overflow"))?;
+    let c_start = req.p_start.max(win_plain_start);
+    let c_end = end_chunk
+      .checked_add(1)
+      .and_then(|next| next.checked_mul(c))
+      .map_or(req.p_end, |limit| req.p_end.min(limit - 1));
+    if c_start <= c_end {
+      let (slice_req, span) = req.hdr.slice_req(c_start, c_end).map_err(map_chunk_err)?;
+      let need = u32::try_from(span.sealed_len)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "chunked AEAD span overflow"))?;
+      let read_off = req.data_off.checked_add(span.sealed_off).ok_or_else(|| {
+        S3Error::new(
+          S3ErrCode::InternalError,
+          "chunked AEAD read offset overflow",
+        )
+      })?;
+      let sealed = read_range_checked_with(
+        obj,
+        req.obj_key,
+        read_off,
+        need,
+        "short read for chunked AEAD window",
+      )
+      .await?;
+      match &mut sink {
+        SsecChunkSink::Stream(tx) => {
+          let mut plain = Vec::new();
+          open_chunked_slice(req.ssec_key, req.aad, slice_req, &sealed, &mut plain)
+            .map_err(map_chunk_err)?;
+          if tx.send(LocalBuf::from_vec(plain)).await.is_err() {
+            return Ok(false);
+          }
+        }
+        SsecChunkSink::Buf(out_buf) => {
+          open_chunked_slice(req.ssec_key, req.aad, slice_req, &sealed, out_buf)
+            .map_err(map_chunk_err)?;
+        }
+      }
     }
-    let (slice_req, span) = req.hdr.slice_req(c_start, c_end).map_err(map_chunk_err)?;
-    let need = u32::try_from(span.sealed_len)
-      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "chunked AEAD span overflow"))?;
-    let sealed = read_range_checked_with(
-      obj,
-      req.obj_key,
-      req.data_off.saturating_add(span.sealed_off),
-      need,
-      "short read for chunked AEAD block",
-    )
-    .await?;
-    let mut slice = Vec::new();
-    open_chunked_slice(req.ssec_key, req.aad, slice_req, &sealed, &mut slice)
-      .map_err(map_chunk_err)?;
-    match &mut sink {
-      SsecChunkSink::Stream(tx) => {
-        if tx.send(LocalBuf::from_vec(slice)).await.is_err() {
-          return Ok(false);
-        }
-      }
-      SsecChunkSink::Buf(out_buf) => {
-        if first_chunk == last_chunk && out_buf.is_empty() {
-          **out_buf = slice;
-        } else {
-          out_buf.extend_from_slice(&slice);
-        }
-      }
+    match end_chunk.checked_add(1) {
+      Some(next) if next <= last_chunk => chunk_idx = next,
+      _ => break,
     }
   }
   Ok(true)

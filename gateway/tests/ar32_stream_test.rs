@@ -223,7 +223,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
   assert_eq!(got_1m.status, 200);
   assert_eq!(got_1m.body, plain_1m);
 
-  // 2. 5 MiB SSECCK01 GET streams through the shared stream_ssec_chunk_span helper.
+  // 2. 5 MiB SSECCK01 GET streams through the shared batched stream_ssec_chunk_span helper (<= 24 reads).
   let plain_5m: Vec<u8> = (0..5_242_880_usize)
     .map(|i| ((i.wrapping_mul(29) ^ (i >> 6)) & 0xFF) as u8)
     .collect();
@@ -241,6 +241,7 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
     .status,
     200
   );
+  obj.state.range_read_calls.set(0);
   let got_5m = send_signed(
     addr,
     &host,
@@ -253,6 +254,11 @@ async fn ar32_03_ssec_put_coalescing_stream_get_and_mp_disconnect_cancel() {
   .await;
   assert_eq!(got_5m.status, 200);
   assert_eq!(got_5m.body, plain_5m);
+  let calls_5m = obj.state.range_read_calls.get();
+  assert!(
+    (1..=24).contains(&calls_5m),
+    "expected <= 24 batched range_read calls for 5 MiB SSECCK01 GET, got {calls_5m}"
+  );
 
   // 3. 8-part SSECMP01 (> 4 MiB total, 12 chunks per part) stops range_read after dropping on chunk #1.
   let init = send_signed(

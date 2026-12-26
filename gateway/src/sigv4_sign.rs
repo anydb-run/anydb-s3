@@ -4,6 +4,7 @@ use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use anydb_base::crypto::{hmac_sha256, sha256};
+use pg_bytea::encode_hex;
 
 use crate::{
   auth::{QueryParams, now_secs, percent_decode, uri_encode},
@@ -18,17 +19,7 @@ pub(crate) const EMPTY_SHA256_HEX: &str =
 /// Computes the lower-case hex SHA-256 digest of `bytes`.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-  hex_lower(&sha256(bytes))
-}
-
-pub(crate) fn hex_lower(bytes: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(bytes.len() * 2);
-  for &b in bytes {
-    out.push(HEX[(b >> 4) as usize] as char);
-    out.push(HEX[(b & 0x0f) as usize] as char);
-  }
-  out
+  encode_hex(&sha256(bytes))
 }
 
 pub(crate) fn derive_signing_key(secret: &[u8], date: &str, region: &str) -> [u8; 32] {
@@ -53,7 +44,7 @@ pub(crate) fn compute_sigv4_signature(
   let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
   let k_signing = derive_signing_key(secret, date, region);
   let sig = hmac_sha256(&k_signing, string_to_sign.as_bytes());
-  hex_lower(&sig)
+  encode_hex(&sig)
 }
 
 pub(crate) fn canonical_query_string(
