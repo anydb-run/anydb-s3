@@ -10,7 +10,7 @@ use icode::{Decode, Encode};
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{RETENTION_NONE, S3Store, bucket_cfg_key, push_unique_fence},
+  meta::{RETENTION_NONE, S3Store, SseAlg, bucket_cfg_key, push_unique_fence},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_config::{
     parse_encryption_xml, parse_lifecycle_xml, parse_object_lock_xml, parse_tagging_xml,
@@ -58,6 +58,7 @@ pub struct CorsRule {
   /// Headers exposed to browser clients.
   pub expose_headers: Vec<String>,
   /// Preflight cache max-age in seconds.
+  #[icode(default)]
   pub max_age_seconds: Option<u32>,
 }
 
@@ -65,6 +66,7 @@ pub struct CorsRule {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct CorsConfig {
   /// Ordered CORS rules.
+  #[icode(default)]
   pub rules: Vec<CorsRule>,
 }
 
@@ -78,6 +80,7 @@ pub struct PublicAccessBlockConfig {
   /// Reject bucket policies granting public access.
   pub block_public_policy: bool,
   /// Restrict public bucket access via bucket policy.
+  #[icode(default)]
   pub restrict_public_buckets: bool,
 }
 
@@ -87,6 +90,7 @@ pub struct BucketPolicyRecord {
   /// Raw JSON policy text.
   pub policy_json: String,
   /// Whether the policy allows public (`"*"`) principal access.
+  #[icode(default)]
   pub is_public: bool,
 }
 
@@ -108,6 +112,7 @@ pub struct LifecycleRule {
   /// Noncurrent-version expiration days.
   pub noncurrent_days: Option<u32>,
   /// Abort incomplete multipart upload days after initiation.
+  #[icode(default)]
   pub abort_multipart_days: Option<u32>,
 }
 
@@ -118,17 +123,19 @@ pub struct LifecycleRule {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct LifecycleConfig {
   /// Ordered lifecycle rules.
+  #[icode(default)]
   pub rules: Vec<LifecycleRule>,
 }
 
 /// Persisted bucket default server-side encryption configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct BucketEncryptionConfig {
-  /// `"AES256"` or `"aws:kms"`.
-  pub sse_algorithm: String,
+  /// `SseAlg::Aes256` or `SseAlg::AwsKms`.
+  pub sse_algorithm: SseAlg,
   /// Optional KMS key identifier.
   pub kms_key_id: String,
   /// Whether bucket key optimization is enabled.
+  #[icode(default)]
   pub bucket_key_enabled: bool,
 }
 
@@ -142,6 +149,7 @@ pub struct ObjectLockConfig {
   /// Optional default retention days.
   pub default_days: Option<u32>,
   /// Optional default retention years.
+  #[icode(default)]
   pub default_years: Option<u32>,
 }
 
@@ -149,6 +157,7 @@ pub struct ObjectLockConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct TagSetRecord {
   /// Ordered `(key, value)` pairs.
+  #[icode(default)]
   pub tags: Vec<(String, String)>,
 }
 
@@ -588,6 +597,10 @@ impl<
       )
       .await?;
     let cfg = parse_encryption_xml(body)?;
+    self
+      .sse_provider
+      .borrow()
+      .ensure_supported(cfg.sse_algorithm, &cfg.kms_key_id)?;
     self
       .save_bucket_cfg(res.resource_id, CFG_ENCRYPTION, &cfg)
       .await?;

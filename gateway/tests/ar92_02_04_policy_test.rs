@@ -124,8 +124,8 @@ async fn ar92_02_and_ar111_03_reject_invalid_principals_and_empty_exclusions() {
       br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"*":["arn:aws:iam::1:user/alice"]},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pab-bkt/*"}]}"#,
     ),
     (
-      "principal-bare-anonymous",
-      br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"anonymous"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pab-bkt/*"}]}"#,
+      "not-principal-wildcard",
+      br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotPrincipal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::pab-bkt/*"}]}"#,
     ),
     (
       "action-empty-arr",

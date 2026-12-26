@@ -2,10 +2,11 @@
 
 use std::rc::Rc;
 
-use anydb_base::{BoundedLru, crypto::sha256};
+use anydb_base::BoundedLru;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::AuthSession;
+use sha2::{Digest, Sha256};
 
 use crate::{
   bucket_cfg::{BucketPolicyRecord, CFG_PAB, CFG_POLICY, PublicAccessBlockConfig},
@@ -50,7 +51,9 @@ impl PolicyCache {
     policy_json: &str,
   ) -> S3Result<Rc<CompiledPolicy>> {
     let len = policy_json.len();
-    let digest = sha256(policy_json.as_bytes());
+    let digest_out = Sha256::digest(policy_json.as_bytes());
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&digest_out);
     if let Some(compiled) = self
       .entries
       .with_mut(&bucket_id, |entry| {

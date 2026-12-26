@@ -1,12 +1,8 @@
 //! Shared S3 gateway store, `EngineAdapterSpi`, KV `b'o'` keys, and authorization helpers.
 
-use core::{
-  cell::{Cell, RefCell},
-  fmt::Write as _,
-};
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use anydb_base::crypto::sha256;
 pub use anydb_obj_s3::is_valid_bucket_name;
 use anydb_obj_s3::{
   BlobRef, BucketNotificationConfig, BucketRegisterCtx, ObjectCurrentRecord,
@@ -26,10 +22,10 @@ use anydb_spi_type::{DatabaseId, EngineId, ResourceId, SchemaId};
 use anydb_tenant::TenantPlane;
 use icode::{Decode, Encode};
 
-pub use crate::keys::*;
 use crate::{
   auth::{CAP_S3_WRITE, now_ms, refresh_tenant_state},
   bucket_cfg::PublicAccessBlockConfig,
+  checksum::SseKeyProvider,
   error::{S3ErrCode, S3Error, S3Result},
   policy_cache::PolicyCache,
   policy_eval::{CompiledPolicy, PolicyDecision, PolicyEvalReq, evaluate_bucket_policy},
@@ -37,6 +33,7 @@ use crate::{
     NoopQuotaLease, NoopUsageSink, S3QuotaLeaseSpi, S3QuotaLedger, S3UsageAccumulator, S3UsageSink,
   },
 };
+pub use crate::{keys::*, meta_bin::*};
 
 /// Default bucket resource namespace inside a tenant.
 pub const DEFAULT_BUCKET_NS: &str = "default";
@@ -96,120 +93,121 @@ pub fn s3_hub() -> S3Hub {
   EngineHub::new(S3BucketAdapter)
 }
 
-/// Extended per-object metadata stored alongside `ObjectCurrentRecord`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-pub struct ObjectExtraMeta {
-  /// High 64 bits of deterministic 128-bit ETag.
-  pub etag_hi: u64,
-  /// Low 64 bits of deterministic 128-bit ETag.
-  pub etag_lo: u64,
-  /// Non-zero part count suffix for multipart upload ETags (`"{32hex}-{parts}"`).
-  pub multipart_parts: u32,
-  /// Castagnoli CRC32C checksum over the full payload.
-  pub crc32c: u32,
-  /// Relative `ObjStore` key when stored out-of-line.
-  pub obj_key: String,
-  /// MIME content type.
-  pub content_type: String,
-  /// Custom `x-amz-meta-*` user headers.
-  pub user_meta: Vec<(String, String)>,
-  /// Standard `Cache-Control` response header.
-  pub cache_control: String,
-  /// Standard `Content-Disposition` response header.
-  pub content_disposition: String,
-  /// Standard `Content-Encoding` response header.
-  pub content_encoding: String,
-  /// Standard `Content-Language` response header.
-  pub content_language: String,
-  /// Standard `Expires` response header.
-  pub expires: String,
-  /// Optional S3 checksum algorithm (`0` = none, `1..=4` = `S3ChecksumAlg`).
-  pub checksum_alg: u8,
-  /// Base64-encoded checksum digest when `checksum_alg != 0`.
-  pub checksum_b64: String,
-  /// Server-side encryption algorithm (`""`, `"AES256"`, `"aws:kms"`).
-  pub sse_alg: String,
-  /// KMS key identifier for `aws:kms`.
-  pub sse_kms_key_id: String,
-  /// SSE-C customer algorithm (`"AES256"` when encrypted with customer key).
-  pub sse_c_alg: String,
-  /// Canonical base64 MD5 of customer SSE-C key.
-  pub sse_c_key_md5: String,
-  /// Object lock retention mode (`0` = none, `1` = GOVERNANCE, `2` = COMPLIANCE).
-  pub retention_mode: u8,
-  /// Object lock retain-until timestamp in epoch ms.
-  pub retain_until_ms: u64,
-  /// Object lock legal hold (`true` = ON).
-  pub legal_hold: bool,
-  /// Per-object key/value tags.
-  pub tags: Vec<(String, String)>,
-  /// Assigned S3 version id (empty when unversioned).
-  pub version_id: String,
-  /// Plaintext logical size in bytes (co-located for zero-point-get listing).
-  pub size_byte: u64,
-  /// Last modification timestamp in epoch ms (co-located for zero-point-get listing).
-  pub updated_ms: u64,
-}
-
-impl ObjectExtraMeta {
-  /// Formats the unquoted S3 ETag string.
-  #[must_use]
-  pub fn etag_str(&self) -> String {
-    format_etag_str(self.etag_hi, self.etag_lo, self.multipart_parts)
-  }
-}
-
-/// Per-version metadata row enabling `versionId` reads, delete markers, and version promotion.
+/// Per-version metadata pointer row enabling `versionId` reads, delete markers, and version promotion.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct ObjectVersionMeta {
-  /// Version identifier (`"null"` when suspended, `"v..."` when enabled).
-  pub version_id: String,
-  /// HLC physical ms used in `object_version_key`.
+  /// HLC physical ms used in `object_version_key` (also serves as `updated_ms`).
   pub hlc_ms: u64,
   /// HLC logical counter used in `object_version_key`.
   pub hlc_logical: u32,
   /// Monotonic sequence used in `object_version_key`.
   pub seq: u64,
-  /// Whether this version represents a delete marker.
-  pub is_delete_marker: bool,
-  /// Creation/modification timestamp in epoch ms.
-  pub updated_ms: u64,
-  /// Plaintext logical size in bytes (`0` for delete markers).
-  pub size_byte: u64,
-  /// Extended object metadata (unused for delete markers).
-  pub extra: ObjectExtraMeta,
+  /// Bitflags (`VM_FLAG_DELETE_MARKER`, `VM_FLAG_NULL_VERSION`) + forward-compatible flags.
+  #[icode(default)]
+  pub flags: u8,
+  /// Extended object metadata (`None` for delete markers).
+  #[icode(default)]
+  pub extra: Option<ObjectExtraMeta>,
 }
 
-/// Compact latest-first version summary stored under `OBJ_VERSION_LIST` for zero-point-get listing.
+impl ObjectVersionMeta {
+  /// Packs delete-marker and null-version booleans into `flags`.
+  #[must_use]
+  pub const fn pack_flags(is_delete_marker: bool, is_null_version: bool) -> u8 {
+    (if is_delete_marker {
+      VM_FLAG_DELETE_MARKER
+    } else {
+      0
+    }) | (if is_null_version {
+      VM_FLAG_NULL_VERSION
+    } else {
+      0
+    })
+  }
+
+  /// Whether this version represents a delete marker.
+  #[must_use]
+  pub const fn is_delete_marker(&self) -> bool {
+    (self.flags & VM_FLAG_DELETE_MARKER) != 0
+  }
+
+  /// Whether this version uses `"null"` version id instead of `"v{hlc_ms}{seq}"`.
+  #[must_use]
+  pub const fn is_null_version(&self) -> bool {
+    (self.flags & VM_FLAG_NULL_VERSION) != 0
+  }
+
+  /// Canonical [`StoredVersionId`] derived from `flags`, `hlc_ms`, and `seq`.
+  #[must_use]
+  pub const fn stored_version(&self) -> StoredVersionId {
+    if self.is_null_version() {
+      StoredVersionId::Null
+    } else {
+      StoredVersionId::Assigned {
+        hlc_ms: self.hlc_ms,
+        seq: self.seq,
+      }
+    }
+  }
+
+  /// Takes `extra` and rehydrates version-kind flags from this row's version identity.
+  #[must_use]
+  pub fn take_hydrated_extra(&mut self) -> ObjectExtraMeta {
+    let mut ex = self.extra.take().unwrap_or_default();
+    ex.set_version_kind(self.stored_version());
+    ex
+  }
+
+  /// Clears redundant version-kind bits before persistence since `hlc_ms`/`seq`/`flags` already encode it.
+  pub fn set_stripped_extra(&mut self, mut ex: ObjectExtraMeta) {
+    ex.ext_flags &= !EX_VER_MASK;
+    self.extra = Some(ex);
+  }
+}
+
+/// Compact latest-first version summary stored under `OBJ_VERSION_LIST` (`hlc_ms`/`seq`/`key` live in KV key).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct VersionListEntry {
-  /// Version identifier (`"null"` or `"v..."`).
-  pub version_id: String,
-  /// HLC physical ms.
-  pub hlc_ms: u64,
-  /// HLC logical counter.
-  pub hlc_logical: u32,
-  /// Monotonic sequence.
-  pub seq: u64,
-  /// Whether this entry is a delete marker.
-  pub is_delete_marker: bool,
-  /// Creation/modification timestamp in epoch ms.
-  pub updated_ms: u64,
   /// Plaintext logical size in bytes (`0` for delete markers).
   pub size_byte: u64,
-  /// High 64 bits of ETag.
-  pub etag_hi: u64,
-  /// Low 64 bits of ETag.
-  pub etag_lo: u64,
+  /// Full 128-bit ETag digest bytes.
+  pub etag: [u8; 16],
   /// Multipart part count (`0` for non-multipart).
   pub multipart_parts: u32,
+  /// Bitflags (`VM_FLAG_DELETE_MARKER`, `VM_FLAG_NULL_VERSION`) + forward-compatible flags.
+  #[icode(default)]
+  pub flags: u8,
 }
 
 impl VersionListEntry {
+  /// Packs delete-marker and null-version booleans into `flags`.
+  #[must_use]
+  pub const fn pack_flags(is_delete_marker: bool, is_null_version: bool) -> u8 {
+    ObjectVersionMeta::pack_flags(is_delete_marker, is_null_version)
+  }
+
+  /// Whether this entry is a delete marker.
+  #[must_use]
+  pub const fn is_delete_marker(&self) -> bool {
+    (self.flags & VM_FLAG_DELETE_MARKER) != 0
+  }
+
+  /// Whether this entry uses `"null"` instead of `format_version_id(hlc_ms, seq)`.
+  #[must_use]
+  pub const fn is_null_version(&self) -> bool {
+    (self.flags & VM_FLAG_NULL_VERSION) != 0
+  }
+
   /// Formats the unquoted S3 ETag string.
   #[must_use]
   pub fn etag_str(&self) -> String {
-    format_etag_str(self.etag_hi, self.etag_lo, self.multipart_parts)
+    format_etag_bytes(&self.etag, self.multipart_parts)
+  }
+
+  /// Formats the S3 version identifier using `(hlc_ms, seq)` decoded from the KV key.
+  #[must_use]
+  pub fn version_id_str(&self, hlc_ms: u64, seq: u64) -> String {
+    format_version_id_for(self.is_null_version(), hlc_ms, seq)
   }
 }
 
@@ -238,14 +236,14 @@ pub struct MultipartUploadRecord {
   pub expires: String,
   /// Requested checksum algorithm (`0` = none).
   pub checksum_alg: u8,
-  /// Server-side encryption algorithm.
-  pub sse_alg: String,
+  /// Server-side encryption algorithm discriminator.
+  pub sse_alg: SseAlg,
   /// KMS key identifier.
   pub sse_kms_key_id: String,
-  /// SSE-C customer algorithm.
-  pub sse_c_alg: String,
-  /// SSE-C customer key MD5 base64.
-  pub sse_c_key_md5: String,
+  /// SSE-C customer algorithm discriminator.
+  pub sse_c_alg: SseCAlg,
+  /// Raw 128-bit MD5 of SSE-C customer key.
+  pub sse_c_key_md5: Option<[u8; 16]>,
   /// Initial object lock retention mode.
   pub retention_mode: u8,
   /// Initial object lock retain-until epoch ms.
@@ -255,7 +253,11 @@ pub struct MultipartUploadRecord {
   /// Tags supplied at initiation via `x-amz-tagging`.
   pub tags: Vec<(String, String)>,
   /// Creation timestamp in epoch ms.
+  #[icode(default)]
   pub created_ms: u64,
+  /// Serialized `chunk_aead::EnvelopeHeader` for multipart SSE-S3/SSE-KMS uploads.
+  #[icode(default)]
+  pub sse_env: Vec<u8>,
 }
 
 /// Uploaded multipart part metadata row.
@@ -265,31 +267,28 @@ pub struct MultipartPartRecord {
   pub part_number: u32,
   /// Payload length in bytes.
   pub size_byte: u64,
-  /// High 64 bits of part ETag.
-  pub etag_hi: u64,
-  /// Low 64 bits of part ETag.
-  pub etag_lo: u64,
+  /// Full 128-bit part ETag bytes.
+  pub etag: [u8; 16],
   /// Castagnoli CRC32C checksum of the part.
   pub crc32c: u32,
-  /// Optional S3 checksum algorithm (`0` = none).
-  pub checksum_alg: u8,
-  /// Base64-encoded checksum digest when `checksum_alg != 0`.
-  pub checksum_b64: String,
-  /// `ObjStore` key for parts `> INLINE_MAX_BYTE`.
-  pub obj_key: String,
-  /// Inline payload for parts `<= INLINE_MAX_BYTE`.
-  pub inline_data: Vec<u8>,
+  /// Optional binary S3 checksum digest (`None` when unset).
+  pub checksum: Option<ChecksumDigest>,
+  /// Compact `ObjStore` coordinate for parts `> INLINE_MAX_BYTE` (`None` when inline).
+  pub blob_coord: Option<ScopedBlobCoord>,
   /// Stored payload length in bytes (after optional SSE-C sealing).
   pub stored_byte: u64,
   /// Upload timestamp in epoch ms.
   pub updated_ms: u64,
+  /// Inline payload for parts `<= INLINE_MAX_BYTE`.
+  #[icode(default)]
+  pub inline_data: Vec<u8>,
 }
 
 impl MultipartPartRecord {
   /// Formats the unquoted part ETag.
   #[must_use]
   pub fn etag_str(&self) -> String {
-    format_etag_str(self.etag_hi, self.etag_lo, 0)
+    format_etag_bytes(&self.etag, 0)
   }
 }
 
@@ -298,59 +297,15 @@ impl MultipartPartRecord {
 pub struct BlobEntry {
   /// Allocated blob identifier.
   pub blob_id: u64,
-  /// Underlying `ObjStore` key.
-  pub obj_key: String,
+  /// Compact `ObjStore` blob coordinate.
+  pub blob_coord: ScopedBlobCoord,
   /// Live reference count across `ObjectCurrentRecord`s.
   pub ref_cnt: u32,
   /// Castagnoli CRC32C checksum of the blob bytes.
   pub crc32c: u32,
   /// Payload byte length.
+  #[icode(default)]
   pub size_byte: u64,
-}
-
-/// Formats an unquoted S3 ETag string from 128-bit digest halves and optional part count.
-#[must_use]
-pub fn format_etag_str(hi: u64, lo: u64, multipart_parts: u32) -> String {
-  let mut out = String::with_capacity(44);
-  let _ = write!(out, "{hi:016x}{lo:016x}");
-  if multipart_parts > 0 {
-    let _ = write!(out, "-{multipart_parts}");
-  }
-  out
-}
-
-/// Converts the leading 16 bytes of a SHA-256 digest into `(etag_hi, etag_lo)`.
-#[must_use]
-pub(crate) fn etag_128_from_digest(digest: &[u8; 32]) -> (u64, u64) {
-  let [
-    b0,
-    b1,
-    b2,
-    b3,
-    b4,
-    b5,
-    b6,
-    b7,
-    b8,
-    b9,
-    b10,
-    b11,
-    b12,
-    b13,
-    b14,
-    b15,
-    ..,
-  ] = *digest;
-  (
-    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
-    u64::from_be_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
-  )
-}
-
-/// Computes deterministic `(etag_hi, etag_lo)` from payload bytes via SHA-256.
-#[must_use]
-pub fn compute_etag_128(data: &[u8]) -> (u64, u64) {
-  etag_128_from_digest(&sha256(data))
 }
 
 /// Transactional outbox sink forwarding `EventEmitSpi` writes into `KvStore::Txn` with shard fencing.
@@ -425,6 +380,7 @@ pub struct S3Store<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
   pub(crate) stream_range_window_bytes: Cell<u64>,
   pub(crate) sweep_cursors: RefCell<[Option<Vec<u8>>; 2]>,
   pub(crate) policy_cache: PolicyCache,
+  pub(crate) sse_provider: RefCell<SseKeyProvider>,
 }
 
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + ObjStreamStore + Clone + 'static>
@@ -464,7 +420,13 @@ impl<
       stream_range_window_bytes: Cell::new(DEFAULT_STREAM_RANGE_WINDOW_BYTE),
       sweep_cursors: RefCell::new([None, None]),
       policy_cache: PolicyCache::new(),
+      sse_provider: RefCell::new(SseKeyProvider::default()),
     })
+  }
+
+  /// Replaces the SSE-S3 / SSE-KMS key wrapper configuration for this per-core store.
+  pub fn set_sse_provider(&self, provider: SseKeyProvider) {
+    *self.sse_provider.borrow_mut() = provider;
   }
 
   pub(crate) fn set_stream_range_window_bytes(&self, window_bytes: u64) {
@@ -686,9 +648,7 @@ impl<
       if bref.packed {
         return Ok(None);
       }
-      return ObjKey::parse(&entry.obj_key)
-        .map(Some)
-        .map_err(S3Error::from);
+      return entry.blob_coord.to_obj_key().map(Some);
     }
     entry.ref_cnt = entry.ref_cnt.saturating_sub(1);
     txn.put(bkey, icode::encode(&entry))?;

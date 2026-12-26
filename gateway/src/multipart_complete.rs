@@ -15,30 +15,26 @@ use anydb_spi_obj::{
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::EngineId;
+use chunk_aead::{CHUNK_HDR_LEN, CHUNK_MAGIC, PartSpan, encode_mp_header, encode_mp_index_trailer};
 use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::srv::{Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_WRITE, now_ms},
   bucket_cfg::BucketVersioningState,
-  checksum::{
-    SSEC_CHUNK_BYTE, SSEC_CHUNK_HDR_LEN, SSEC_CHUNK_MAGIC, decode_ssec_chunk_header,
-    ssec_chunked_total_len,
-  },
+  checksum::{decode_and_check_chunk_header, map_chunk_err},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BlobEntry, DEFAULT_BUCKET_NS, MultipartPartRecord, ObjectExtraMeta, S3Store,
-    bucket_lifecycle_lock_key, cleanup_upload_key, etag_128_from_digest, format_etag_str,
-    mp_part_key, mp_part_range, mp_upload_index_key, mp_upload_key, push_unique_fence,
-    scoped_obj_key,
+    BLOB_KIND_OBJECT, BlobEntry, DEFAULT_BUCKET_NS, HttpStdHeaders, MultipartPartRecord,
+    ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, S3Store, ScopedBlobCoord, SseMeta,
+    bucket_lifecycle_lock_key, cleanup_upload_key, etag_128_from_digest, etag_bytes_from_halves,
+    format_etag_bytes, mp_part_key, mp_part_range, mp_upload_index_key, mp_upload_key,
+    push_unique_fence,
   },
   multipart::{MAX_PART_NUMBER, apply_sse_headers},
   object::validate_object_key,
   object_version::{WriteObjectOutcome, WriteObjectSpec},
-  ssec_mp::{
-    SsecMpPartSpan, encode_ssec_mp_header, encode_ssec_mp_index_and_trailer,
-    read_range_checked_with,
-  },
+  ssec_mp::read_range_checked_with,
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{CompletePartReq, parse_complete_multipart_xml, render_complete_multipart},
@@ -67,64 +63,48 @@ impl<
     if p.stored_byte > 0 {
       return Ok(p.stored_byte);
     }
-    if p.obj_key.is_empty() {
+    let Some(coord) = p.blob_coord else {
       return Ok(p.inline_data.len() as u64);
-    }
-    let ok = ObjKey::parse(&p.obj_key)?;
+    };
+    let ok = coord.to_obj_key()?;
     Ok(self.obj.head(&ok).await?.size_byte)
   }
 
-  async fn resolve_part_chunk_len(
+  async fn verify_encrypted_part_header(
     &self,
     p: &MultipartPartRecord,
     stored_len: u64,
-  ) -> S3Result<u32> {
-    if stored_len == ssec_chunked_total_len(p.size_byte, SSEC_CHUNK_BYTE) {
-      return Ok(SSEC_CHUNK_BYTE as u32);
-    }
-    if p.obj_key.is_empty() {
-      return if p.inline_data.starts_with(SSEC_CHUNK_MAGIC) {
-        let (cpl, plain_len) = decode_ssec_chunk_header(&p.inline_data)?;
-        if plain_len != p.size_byte
-          || stored_len != ssec_chunked_total_len(p.size_byte, cpl as usize)
-        {
-          return Err(S3Error::new(
-            S3ErrCode::InternalError,
-            "inline part SSECCK01 header length mismatch against MultipartPartRecord",
-          ));
-        }
-        Ok(cpl)
-      } else {
-        Ok(0)
-      };
-    }
-    let peek_len = u32::try_from(stored_len.min(SSEC_CHUNK_HDR_LEN as u64))
-      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "peek len overflow"))?;
-    if peek_len < SSEC_CHUNK_HDR_LEN as u32 {
-      return Ok(0);
-    }
-    let ok = ObjKey::parse(&p.obj_key)?;
-    let hdr = read_range_checked_with(
-      &self.obj,
-      &ok,
-      0,
-      peek_len,
-      "short read probing multipart part SSE-C header",
-    )
-    .await?;
-    if hdr.starts_with(SSEC_CHUNK_MAGIC) {
-      let (cpl, plain_len) = decode_ssec_chunk_header(&hdr)?;
-      if plain_len != p.size_byte || stored_len != ssec_chunked_total_len(p.size_byte, cpl as usize)
-      {
+  ) -> S3Result<()> {
+    let hdr_raw = if let Some(coord) = p.blob_coord {
+      let peek_len = u32::try_from(stored_len.min(CHUNK_HDR_LEN as u64))
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "peek len overflow"))?;
+      let ok = coord.to_obj_key()?;
+      read_range_checked_with(
+        &self.obj,
+        &ok,
+        0,
+        peek_len,
+        "short read probing multipart part CHKAEAD1 header",
+      )
+      .await?
+    } else {
+      if !p.inline_data.starts_with(CHUNK_MAGIC) {
         return Err(S3Error::new(
           S3ErrCode::InternalError,
-          "part SSECCK01 header length mismatch against MultipartPartRecord",
+          "inline encrypted multipart part missing CHKAEAD1 header",
         ));
       }
-      Ok(cpl)
-    } else {
-      Ok(0)
+      p.inline_data.clone()
+    };
+    let hdr = decode_and_check_chunk_header(&hdr_raw, p.size_byte)?;
+    let exp_stored = hdr.total_sealed_len().map_err(map_chunk_err)?;
+    if stored_len != exp_stored {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "multipart part CHKAEAD1 stored length mismatch against MultipartPartRecord",
+      ));
     }
+    Ok(())
   }
 
   async fn scan_and_verify_parts(
@@ -217,11 +197,11 @@ impl<
     stored_len: u64,
     out: &mut Vec<u8>,
   ) -> S3Result<()> {
-    if p.obj_key.is_empty() {
+    let Some(coord) = p.blob_coord else {
       out.extend_from_slice(&p.inline_data);
       return Ok(());
-    }
-    let ok = ObjKey::parse(&p.obj_key)?;
+    };
+    let ok = coord.to_obj_key()?;
     let mut off = 0u64;
     while off < stored_len {
       let rem = (stored_len - off).min(DEFAULT_CHUNK_BYTE as u64);
@@ -286,27 +266,28 @@ impl<
               return Ok(None);
             }
             let (p, stored_len) = &parts[st.part_idx];
-            if p.obj_key.is_empty() {
-              if st.inline_off < p.inline_data.len() {
-                let end = (st.inline_off + DEFAULT_CHUNK_BYTE).min(p.inline_data.len());
-                let slice = p.inline_data[st.inline_off..end].to_vec();
-                st.inline_off = end;
-                hasher.borrow_mut().update(&slice);
-                return Ok(Some(slice));
+            if let Some(coord) = p.blob_coord {
+              if st.part_off < *stored_len {
+                let rem = (*stored_len - st.part_off).min(DEFAULT_CHUNK_BYTE as u64);
+                let len = u32::try_from(rem)
+                  .map_err(|_| ObjErr::InvalidArg("multipart chunk len overflow".into()))?;
+                Some((coord, st.part_off, len))
+              } else {
+                None
               }
-              None
-            } else if st.part_off < *stored_len {
-              let rem = (*stored_len - st.part_off).min(DEFAULT_CHUNK_BYTE as u64);
-              let len = u32::try_from(rem)
-                .map_err(|_| ObjErr::InvalidArg("multipart chunk len overflow".into()))?;
-              Some((p.obj_key.clone(), st.part_off, len))
+            } else if st.inline_off < p.inline_data.len() {
+              let end = (st.inline_off + DEFAULT_CHUNK_BYTE).min(p.inline_data.len());
+              let slice = p.inline_data[st.inline_off..end].to_vec();
+              st.inline_off = end;
+              hasher.borrow_mut().update(&slice);
+              return Ok(Some(slice));
             } else {
               None
             }
           };
 
-          if let Some((obj_key, off, len)) = action {
-            let ok = ObjKey::parse(&obj_key).map_err(|_| ObjErr::InvalidKey)?;
+          if let Some((coord, off, len)) = action {
+            let ok = coord.to_obj_key().map_err(|_| ObjErr::InvalidKey)?;
             let chunk = read_range_checked_with(
               &self.obj,
               &ok,
@@ -375,20 +356,20 @@ impl<
     let mut total_size = 0u64;
     let mut etag_input = Vec::with_capacity(selected_parts.len() * 16);
     for (rec, _) in &selected_parts {
-      etag_input.extend_from_slice(&rec.etag_hi.to_be_bytes());
-      etag_input.extend_from_slice(&rec.etag_lo.to_be_bytes());
+      etag_input.extend_from_slice(&rec.etag);
       total_size = total_size.saturating_add(rec.size_byte);
     }
 
     let final_hash = sha256(&etag_input);
     let (etag_hi, etag_lo) = etag_128_from_digest(&final_hash);
+    let etag = etag_bytes_from_halves(etag_hi, etag_lo);
     let part_cnt = u32::try_from(selected_parts.len()).map_err(|_| {
       S3Error::new(
         S3ErrCode::InvalidRequest,
         "multipart part count exceeds u32",
       )
     })?;
-    let etag_str = format_etag_str(etag_hi, etag_lo, part_cnt);
+    let etag_str = format_etag_bytes(&etag, part_cnt);
 
     let now = now_ms();
     let versioning = self.load_versioning_state(bucket_id).await?;
@@ -408,17 +389,16 @@ impl<
       })
       .await?;
 
-    let is_ssec = !upload.sse_c_alg.is_empty();
-    let (global_hdr, trailer_bytes, expected_stored_len) = if is_ssec {
-      let hdr = encode_ssec_mp_header(upload_id, part_cnt)?;
+    let is_encrypted = !upload.sse_c_alg.is_none() || !upload.sse_alg.is_none();
+    let (global_hdr, trailer_bytes, expected_stored_len) = if is_encrypted {
+      let hdr = encode_mp_header(upload_id.as_bytes(), part_cnt).map_err(map_chunk_err)?;
       let mut data_off = hdr.len() as u64;
       let mut plain_off = 0u64;
       let mut entries = Vec::with_capacity(selected_parts.len());
       for (p, stored_len) in &selected_parts {
-        let chunk_plain_len = self.resolve_part_chunk_len(p, *stored_len).await?;
-        entries.push(SsecMpPartSpan {
+        self.verify_encrypted_part_header(p, *stored_len).await?;
+        entries.push(PartSpan {
           part_num: p.part_number,
-          chunk_plain_len,
           data_off,
           stored_len: *stored_len,
           plain_off,
@@ -427,7 +407,7 @@ impl<
         data_off = data_off.saturating_add(*stored_len);
         plain_off = plain_off.saturating_add(p.size_byte);
       }
-      let trailer = encode_ssec_mp_index_and_trailer(&entries, data_off)?;
+      let trailer = encode_mp_index_trailer(&hdr, &entries, data_off).map_err(map_chunk_err)?;
       let total_stored = data_off.saturating_add(trailer.len() as u64);
       (hdr, trailer, total_stored)
     } else {
@@ -457,7 +437,9 @@ impl<
         (Placement::Inline, assembled, None, c)
       } else {
         let blob_id = self.plane.alloc_global(b"s3_blob").await?;
-        let final_ok = scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?;
+        let coord =
+          ScopedBlobCoord::new(session.tenant_id, bucket_id, BLOB_KIND_OBJECT, key, blob_id);
+        let final_ok = coord.to_obj_key()?;
         new_obj_key = Some(final_ok.clone());
         let vcrc = self
           .assemble_multipart_stream(
@@ -470,7 +452,7 @@ impl<
           .await?;
         let entry = BlobEntry {
           blob_id,
-          obj_key: final_ok.as_str().to_owned(),
+          blob_coord: coord,
           ref_cnt: 1,
           crc32c: vcrc,
           size_byte: expected_stored_len,
@@ -491,33 +473,36 @@ impl<
         packed: false,
       });
       let extra_rec = ObjectExtraMeta {
-        etag_hi,
-        etag_lo,
-        multipart_parts: part_cnt,
         crc32c: crc,
-        obj_key: blob_entry
-          .as_ref()
-          .map_or_else(String::new, |e| e.obj_key.clone()),
+        blob_coord: blob_entry.as_ref().map(|e| e.blob_coord),
         content_type: upload.content_type.clone(),
-        user_meta: upload.user_meta.clone(),
-        cache_control: upload.cache_control.clone(),
-        content_disposition: upload.content_disposition.clone(),
-        content_encoding: upload.content_encoding.clone(),
-        content_language: upload.content_language.clone(),
-        expires: upload.expires.clone(),
-        checksum_alg: upload.checksum_alg,
-        checksum_b64: String::new(),
-        sse_alg: upload.sse_alg.clone(),
-        sse_kms_key_id: upload.sse_kms_key_id.clone(),
-        sse_c_alg: upload.sse_c_alg.clone(),
-        sse_c_key_md5: upload.sse_c_key_md5.clone(),
-        retention_mode: upload.retention_mode,
-        retain_until_ms: upload.retain_until_ms,
-        legal_hold: upload.legal_hold,
-        tags: upload.tags.clone(),
-        version_id: String::new(),
-        size_byte: total_size,
-        updated_ms: now,
+        opt: ObjectExtraMeta::build_opt(
+          ObjectUserAttrs {
+            user_meta: upload.user_meta.clone(),
+            tags: upload.tags.clone(),
+          },
+          HttpStdHeaders {
+            cache_control: upload.cache_control.clone(),
+            content_disposition: upload.content_disposition.clone(),
+            content_encoding: upload.content_encoding.clone(),
+            content_language: upload.content_language.clone(),
+            expires: upload.expires.clone(),
+          },
+          ObjectLockMeta {
+            retention_mode: upload.retention_mode,
+            retain_until_ms: upload.retain_until_ms,
+            legal_hold: upload.legal_hold,
+          },
+        ),
+        checksum: None,
+        sse: SseMeta::from_parts_with_env(
+          upload.sse_alg,
+          upload.sse_kms_key_id.clone(),
+          upload.sse_env.clone(),
+          upload.sse_c_alg,
+          upload.sse_c_key_md5,
+        ),
+        ext_flags: 0,
       };
 
       for attempt in 0..32_usize {
@@ -586,7 +571,8 @@ impl<
               key,
               now,
               size_byte: total_size,
-              etag_hi,
+              etag,
+              multipart_parts: part_cnt,
               placement,
               inline_data: inline_data.clone(),
               blob_ref: blob_ref.clone(),
@@ -668,15 +654,15 @@ impl<
           .header("content-type", "application/xml")
           .header("etag", format!("\"{etag_str}\""))
           .body(xml.into_bytes());
-        if !outcome.version_id.is_empty() {
-          resp = resp.header("x-amz-version-id", outcome.version_id);
+        if let Some(vid) = outcome.version_id {
+          resp = resp.header("x-amz-version-id", vid);
         }
         Ok(apply_sse_headers(
           resp,
-          &upload.sse_alg,
+          upload.sse_alg,
           &upload.sse_kms_key_id,
-          &upload.sse_c_alg,
-          &upload.sse_c_key_md5,
+          upload.sse_c_alg,
+          upload.sse_c_key_md5,
         ))
       }
       Err(err) => {

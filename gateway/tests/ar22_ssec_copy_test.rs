@@ -20,6 +20,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{EngineMask, Epoch};
 use anydb_tenant::TenantPlane;
+use chunk_aead::{MP_ENTRY_LEN, MP_TRAILER_LEN};
 use common::{send_signed, setup_tenant_owner, xml_tag};
 use hio::spawn_local;
 
@@ -96,7 +97,7 @@ impl ObjStore for CopyProbeObjStore {
         )
         .await?;
       let index_off = u64::from_be_bytes(trailer[..8].try_into().expect("index_off"));
-      meta.size_byte = index_off + 10_001 * 40 + 24;
+      meta.size_byte = index_off + 10_001 * (MP_ENTRY_LEN as u64) + (MP_TRAILER_LEN as u64);
     }
     Ok(meta)
   }

@@ -14,15 +14,17 @@ use crate::{
   auth::{CAP_S3_READ, CAP_S3_WRITE, QueryParams, now_ms, percent_decode},
   bucket_cfg::BucketVersioningState,
   checksum::{
-    SSEC_CHUNK_BYTE, parse_sse_c_headers, seal_sse_c_chunked, ssec_chunked_total_len,
-    ssec_object_aad, verify_ssec_object_headers,
+    SSEC_CHUNK_BYTE, chunked_sealed_total_len, parse_sse_c_headers, seal_sse_c_chunked,
+    verify_ssec_object_headers,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BlobEntry, DEFAULT_BUCKET_NS, ObjectExtraMeta, S3Store, blob_entry_key,
-    bucket_lifecycle_lock_key, compute_etag_128, extra_meta_key, format_etag_str,
-    push_unique_fence, scoped_obj_key,
+    BLOB_KIND_OBJECT, BlobEntry, DEFAULT_BUCKET_NS, HttpStdHeaders, ObjectExtraMeta,
+    ObjectLockMeta, ObjectUserAttrs, S3Store, ScopedBlobCoord, SseCAlg, SseMeta, blob_entry_key,
+    bucket_lifecycle_lock_key, compute_etag_bytes, etag_bytes_from_halves, extra_meta_key,
+    format_etag_bytes, push_unique_fence,
   },
+  multipart::apply_sse_headers,
   object::{check_read_preconditions, check_write_preconditions, validate_object_key},
   object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
@@ -93,15 +95,14 @@ impl<
     let src_ssec = parse_sse_c_headers(ctx, true)?;
     verify_ssec_object_headers(
       src_ssec.as_ref(),
-      src_ex_opt.as_ref().map_or("", |e| e.sse_c_alg.as_str()),
-      src_ex_opt.as_ref().map_or("", |e| e.sse_c_key_md5.as_str()),
+      src_ex_opt
+        .as_ref()
+        .map_or(SseCAlg::None, |e| e.sse.sse_c_alg()),
+      src_ex_opt.as_ref().and_then(|e| e.sse.sse_c_key_md5()),
       true,
     )?;
 
-    let src_etag = src_ex_opt.as_ref().map_or_else(
-      || format!("{:016x}", src_cur.etag),
-      ObjectExtraMeta::etag_str,
-    );
+    let src_etag = format_etag_bytes(&src_cur.etag, src_cur.multipart_parts);
     if let Some(resp) = check_read_preconditions(ctx, &src_etag, src_cur.updated_ms, true)? {
       return Ok(resp);
     }
@@ -142,10 +143,27 @@ impl<
       })
       .await?;
 
-    let needs_reencrypt = src_ssec.is_some() || dst_hdrs.sse_c.is_some();
+    let src_cipher = self.resolve_read_cipher(
+      src_res.resource_id,
+      &src_key,
+      src_ex_opt.as_ref(),
+      src_ssec.as_ref(),
+    )?;
+    let (dst_cipher, eff_dst_kms_id, dst_sse_env) = self.prepare_write_sse(
+      dst_res.resource_id,
+      dst_key,
+      dst_hdrs.sse_c.as_ref(),
+      dst_hdrs.sse_alg,
+      &dst_hdrs.sse_kms_key_id,
+    )?;
+
+    let needs_reencrypt = src_cipher.is_some() || dst_cipher.is_some();
+    let (dst_sse_c_alg, dst_sse_c_md5) = match &dst_hdrs.sse_c {
+      Some(dk) => (SseCAlg::Aes256, Some(dk.key_md5_raw)),
+      None => (SseCAlg::None, None),
+    };
     let mut new_ok_cleanup: Option<ObjKey> = None;
-    let mut final_etag_hi = src_ex_opt.as_ref().map_or(src_cur.etag, |e| e.etag_hi);
-    let mut final_etag_lo = src_ex_opt.as_ref().map_or(0, |e| e.etag_lo);
+    let mut final_etag = src_cur.etag;
 
     let kv = self.plane.store();
     let dst_cur_key = object_current_key(dst_res.resource_id, dst_key);
@@ -162,67 +180,60 @@ impl<
         let mut source = self
           .prepare_reencrypt_source(
             src_res.resource_id,
-            &src_key,
             &src_cur,
             src_ex_opt.as_ref(),
-            src_ssec.as_ref(),
+            src_cipher,
           )
           .await?;
         let p_size = src_cur.size_byte;
-        let dst_stored_len = if dst_hdrs.sse_c.is_some() {
-          ssec_chunked_total_len(p_size, SSEC_CHUNK_BYTE)
+        let dst_stored_len = if dst_cipher.is_some() {
+          chunked_sealed_total_len(p_size, SSEC_CHUNK_BYTE as u32)?
         } else {
           p_size
         };
         let plc = placement_for(dst_stored_len, false);
-        let (alg, md5) = if let Some(dk) = &dst_hdrs.sse_c {
-          (String::from("AES256"), dk.key_md5_b64.clone())
+        let (alg, md5_raw) = if let Some(dk) = &dst_hdrs.sse_c {
+          (SseCAlg::Aes256, Some(dk.key_md5_raw))
         } else {
-          (String::new(), String::new())
+          (SseCAlg::None, None)
         };
         if plc == Placement::Inline {
           let mut plain = Vec::with_capacity(usize::try_from(p_size).unwrap_or(0));
-          while let Some(chunk) = source.next_plain_chunk(&self.obj).await? {
+          while let Some(chunk) = source.next_plain_chunk(self).await? {
             plain.extend_from_slice(&chunk);
           }
-          let (ehi, elo) = compute_etag_128(&plain);
-          final_etag_hi = ehi;
-          final_etag_lo = elo;
-          let stored = if let Some(dk) = &dst_hdrs.sse_c {
-            seal_sse_c_chunked(
-              &dk.key,
-              &ssec_object_aad(dst_res.resource_id, dst_key),
-              &plain,
-            )?
+          final_etag = compute_etag_bytes(&plain);
+          let stored = if let Some((enc_key, aad)) = &dst_cipher {
+            seal_sse_c_chunked(enc_key, aad, &plain)?
           } else {
             plain
           };
           let scrc = crc32c(&stored);
-          (stored, None, p_size, scrc, plc, alg, md5)
+          (stored, None, p_size, scrc, plc, alg, md5_raw)
         } else {
           let bid = self.plane.alloc_global(b"s3_blob").await?;
-          let ok = scoped_obj_key(session.tenant_id, dst_res.resource_id, "o", dst_key, bid)?;
+          let coord = ScopedBlobCoord::new(
+            session.tenant_id,
+            dst_res.resource_id,
+            BLOB_KIND_OBJECT,
+            dst_key,
+            bid,
+          );
+          let ok = coord.to_obj_key()?;
           new_ok_cleanup = Some(ok.clone());
+          let dst_cipher_ref = dst_cipher.as_ref().map(|(k, a)| (k, a.as_slice()));
           let ((ehi, elo), vcrc, stored_len) = self
-            .stream_reencrypt_to_obj(
-              source,
-              &ok,
-              dst_hdrs.sse_c.as_ref(),
-              dst_res.resource_id,
-              dst_key,
-              p_size,
-            )
+            .stream_reencrypt_to_obj(source, &ok, dst_cipher_ref, p_size)
             .await?;
-          final_etag_hi = ehi;
-          final_etag_lo = elo;
+          final_etag = etag_bytes_from_halves(ehi, elo);
           let entry = BlobEntry {
             blob_id: bid,
-            obj_key: ok.as_str().to_owned(),
+            blob_coord: coord,
             ref_cnt: 1,
             crc32c: vcrc,
             size_byte: stored_len,
           };
-          (Vec::new(), Some(entry), p_size, vcrc, plc, alg, md5)
+          (Vec::new(), Some(entry), p_size, vcrc, plc, alg, md5_raw)
         }
       } else {
         (
@@ -231,8 +242,8 @@ impl<
           src_cur.size_byte,
           src_ex_opt.as_ref().map_or(0, |e| e.crc32c),
           src_cur.placement,
-          String::new(),
-          String::new(),
+          SseCAlg::None,
+          None,
         )
       };
 
@@ -304,12 +315,20 @@ impl<
         let mut dst_extra = if replace_meta {
           ObjectExtraMeta {
             content_type: dst_hdrs.content_type.clone(),
-            user_meta: dst_hdrs.user_meta.clone(),
-            cache_control: dst_hdrs.cache_control.clone(),
-            content_disposition: dst_hdrs.content_disposition.clone(),
-            content_encoding: dst_hdrs.content_encoding.clone(),
-            content_language: dst_hdrs.content_language.clone(),
-            expires: dst_hdrs.expires.clone(),
+            opt: ObjectExtraMeta::build_opt(
+              ObjectUserAttrs {
+                user_meta: dst_hdrs.user_meta.clone(),
+                tags: Vec::new(),
+              },
+              HttpStdHeaders {
+                cache_control: dst_hdrs.cache_control.clone(),
+                content_disposition: dst_hdrs.content_disposition.clone(),
+                content_encoding: dst_hdrs.content_encoding.clone(),
+                content_language: dst_hdrs.content_language.clone(),
+                expires: dst_hdrs.expires.clone(),
+              },
+              ObjectLockMeta::default(),
+            ),
             ..ObjectExtraMeta::default()
           }
         } else if let Some(ex) = &src_ex_opt {
@@ -320,44 +339,38 @@ impl<
             ..ObjectExtraMeta::default()
           }
         };
-        dst_extra.etag_hi = final_etag_hi;
-        dst_extra.etag_lo = final_etag_lo;
-        dst_extra.multipart_parts = if needs_reencrypt {
+        let final_parts = if needs_reencrypt {
           0
         } else {
-          src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts)
+          src_cur.multipart_parts
         };
         dst_extra.crc32c = final_crc;
-        dst_extra.obj_key = if needs_reencrypt {
-          new_blob_entry
-            .as_ref()
-            .map_or_else(String::new, |e| e.obj_key.clone())
+        dst_extra.blob_coord = if needs_reencrypt {
+          new_blob_entry.as_ref().map(|e| e.blob_coord)
         } else {
-          src_ex_opt
-            .as_ref()
-            .map_or_else(String::new, |e| e.obj_key.clone())
+          src_ex_opt.as_ref().and_then(|e| e.blob_coord)
         };
-        dst_extra.sse_alg = dst_hdrs.sse_alg.clone();
-        dst_extra.sse_kms_key_id = dst_hdrs.sse_kms_key_id.clone();
-        dst_extra.sse_c_alg = sse_c_alg.clone();
-        dst_extra.sse_c_key_md5 = sse_c_key_md5.clone();
-        dst_extra.retention_mode = dst_hdrs.retention_mode;
-        dst_extra.retain_until_ms = dst_hdrs.retain_until_ms;
-        dst_extra.legal_hold = dst_hdrs.legal_hold;
-        dst_extra.size_byte = final_size;
-        dst_extra.updated_ms = now;
+        dst_extra.sse = SseMeta::from_parts_with_env(
+          dst_hdrs.sse_alg,
+          eff_dst_kms_id.clone(),
+          dst_sse_env.clone(),
+          sse_c_alg,
+          sse_c_key_md5,
+        );
+        dst_extra.set_lock(ObjectLockMeta {
+          retention_mode: dst_hdrs.retention_mode,
+          retain_until_ms: dst_hdrs.retain_until_ms,
+          legal_hold: dst_hdrs.legal_hold,
+        });
         if replace_tags {
-          dst_extra.tags = match ctx.header("x-amz-tagging") {
+          let new_tags = match ctx.header("x-amz-tagging") {
             Some(raw) => parse_tagging_header(raw)?,
             None => Vec::new(),
           };
+          dst_extra.set_tags(new_tags);
         }
 
-        let final_etag_str = format_etag_str(
-          dst_extra.etag_hi,
-          dst_extra.etag_lo,
-          dst_extra.multipart_parts,
-        );
+        let final_etag_str = format_etag_bytes(&final_etag, final_parts);
         let (blob_ref, new_blob_for_write) = if needs_reencrypt {
           let br = new_blob_entry.as_ref().map(|entry| anydb_obj_s3::BlobRef {
             blob_id: entry.blob_id,
@@ -381,7 +394,8 @@ impl<
               key: dst_key,
               now,
               size_byte: final_size,
-              etag_hi: final_etag_hi,
+              etag: final_etag,
+              multipart_parts: final_parts,
               placement: final_placement,
               inline_data: new_inline.clone(),
               blob_ref,
@@ -435,13 +449,12 @@ impl<
         if !outcome.orphan_blobs.is_empty() {
           self.delete_orphan_blobs(outcome.orphan_blobs).await;
         }
-        let etag_out = format_etag_str(
-          final_etag_hi,
-          final_etag_lo,
+        let etag_out = format_etag_bytes(
+          &final_etag,
           if needs_reencrypt {
             0
           } else {
-            src_ex_opt.as_ref().map_or(0, |e| e.multipart_parts)
+            src_cur.multipart_parts
           },
         );
         let xml = render_copy_object(now, &etag_out);
@@ -449,12 +462,22 @@ impl<
           .header("content-type", "application/xml")
           .header("etag", format!("\"{etag_out}\""))
           .body(xml.into_bytes());
-        if !outcome.version_id.is_empty() {
-          resp = resp.header("x-amz-version-id", outcome.version_id);
+        if let Some(vid) = outcome.version_id {
+          resp = resp.header("x-amz-version-id", vid);
         }
-        if let Some(sv) = src_ex_opt.as_ref().filter(|e| !e.version_id.is_empty()) {
-          resp = resp.header("x-amz-copy-source-version-id", sv.version_id.clone());
+        if let Some(sv) = src_ex_opt.as_ref().and_then(|e| {
+          e.stored_version(src_cur.updated_ms, src_cur.version_seq)
+            .format_http()
+        }) {
+          resp = resp.header("x-amz-copy-source-version-id", sv);
         }
+        let resp = apply_sse_headers(
+          resp,
+          dst_hdrs.sse_alg,
+          &eff_dst_kms_id,
+          dst_sse_c_alg,
+          dst_sse_c_md5,
+        );
         Ok(resp)
       }
       Err(err) => {

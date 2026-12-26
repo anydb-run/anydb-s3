@@ -382,11 +382,7 @@ async fn os5_14_and_ar111_01_browser_multipart_wildcard_headers_error_cors_and_s
     "GET",
     target_path,
     creds,
-    &[
-      ("Origin", "https://evil.com"),
-      ("Cookie", "sid=secret"),
-      ("x-amz-security-token", "tok"),
-    ],
+    &[("Origin", "https://evil.com"), ("Cookie", "sid=secret")],
     b"",
   )
   .await;
@@ -679,7 +675,7 @@ async fn os5_14_and_ar111_02_vhost_consistency_conflict_and_route_lifecycle() {
   // 5. AR111_02: forged bogus signature with Origin and no tenant routing triggers zero OBJ_CORS_ROUTE scans.
   let scans_before = kv.cors_route_scans.get();
   let forged_req = format!(
-    "GET /vh-bkt/obj.txt HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: AWS4-HMAC-SHA256 Credential=BOGUSAK/20261225/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00\r\nx-amz-date: 20261225T000000Z\r\nx-amz-content-sha256: UNSIGNED-PAYLOAD\r\nConnection: close\r\n\r\n"
+    "GET /vh-bkt/obj.txt HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: AWS4-HMAC-SHA256 Credential=BOGUSAK/20261225/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=00\r\nx-amz-date: 20261225T000000Z\r\nx-amz-content-sha256: UNSIGNED-PAYLOAD\r\nConnection: close\r\n\r\n"
   );
   let forged_resp = send_raw_http(addr, forged_req.as_bytes(), false).await;
   assert_eq!(forged_resp.status, 403);

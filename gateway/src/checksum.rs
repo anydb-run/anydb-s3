@@ -1,104 +1,38 @@
-//! Base64, CRC32/CRC32C/MD5/SHA1/SHA256 checksums, HTTP date parsing, and SSE-C cipher.
+//! Base64, CRC32/CRC32C/MD5/SHA1/SHA256 checksums, SSE-C/SSE-S3/SSE-KMS envelopes, and chunked AEAD adapters.
 
-use anydb_base::crypto::{ct_eq, hmac_sha256, md5, random_fill, sha1, sha256};
+use std::env;
+
+use anydb_base::crypto::{ct_eq, md5, sha1, sha256};
 use anydb_spi_obj::Checksum;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chunk_aead::{
+  AeadAlg, ChunkHeader, DEFAULT_CHUNK_PLAIN_LEN, Dek, EnvelopeHeader, Error as ChunkAeadError,
+  KeyWrapper, LocalKeyWrapper, seal_chunked_into,
+};
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response};
 
+pub(crate) use crate::ssec_mp::{decode_and_check_chunk_header, open_chunked_stored_checked};
+pub use crate::xml::parse_http_or_iso_secs;
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
-  ssec_mp::{SSEC_MP_MAGIC, open_ssec_mp_inline},
+  meta::{ChecksumDigest, SseAlg, SseCAlg},
 };
-pub use crate::{ssec_mp::SsecChunkCoalescer, xml::parse_http_or_iso_secs};
-
-const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Encodes `bytes` as standard padded RFC 4648 Base64.
 #[must_use]
 pub fn base64_encode(bytes: &[u8]) -> String {
-  let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-  let mut i = 0usize;
-  while i < bytes.len() {
-    let b0 = u32::from(bytes[i]);
-    let b1 = if i + 1 < bytes.len() {
-      u32::from(bytes[i + 1])
-    } else {
-      0
-    };
-    let b2 = if i + 2 < bytes.len() {
-      u32::from(bytes[i + 2])
-    } else {
-      0
-    };
-    let triple = (b0 << 16) | (b1 << 8) | b2;
-    out.push(B64_ALPHA[((triple >> 18) & 0x3f) as usize] as char);
-    out.push(B64_ALPHA[((triple >> 12) & 0x3f) as usize] as char);
-    if i + 1 < bytes.len() {
-      out.push(B64_ALPHA[((triple >> 6) & 0x3f) as usize] as char);
-    } else {
-      out.push('=');
-    }
-    if i + 2 < bytes.len() {
-      out.push(B64_ALPHA[(triple & 0x3f) as usize] as char);
-    } else {
-      out.push('=');
-    }
-    i += 3;
-  }
-  out
+  STANDARD.encode(bytes)
 }
 
 /// Decodes strict RFC 4648 Base64 text.
+#[must_use]
 pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
-  let trimmed = raw.trim().as_bytes();
-  if trimmed.is_empty() || !trimmed.len().is_multiple_of(4) {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
     return None;
   }
-  let val = |b: u8| -> Option<u32> {
-    match b {
-      b'A'..=b'Z' => Some(u32::from(b - b'A')),
-      b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
-      b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
-      b'+' => Some(62),
-      b'/' => Some(63),
-      _ => None,
-    }
-  };
-  let mut out = Vec::with_capacity((trimmed.len() / 4) * 3);
-  let (chunks, rem) = trimmed.as_chunks::<4>();
-  if !rem.is_empty() {
-    return None;
-  }
-  for (chunk_idx, chunk) in chunks.iter().enumerate() {
-    let is_last = (chunk_idx + 1) * 4 == trimmed.len();
-    let c0 = val(chunk[0])?;
-    let c1 = val(chunk[1])?;
-    if chunk[2] == b'=' {
-      if !is_last || chunk[3] != b'=' || (c1 & 0x0f) != 0 {
-        return None;
-      }
-      out.push(((c0 << 2) | (c1 >> 4)) as u8);
-    } else if chunk[3] == b'=' {
-      if !is_last {
-        return None;
-      }
-      let c2 = val(chunk[2])?;
-      if (c2 & 0x03) != 0 {
-        return None;
-      }
-      let n = (c0 << 18) | (c1 << 12) | (c2 << 6);
-      out.push((n >> 16) as u8);
-      out.push((n >> 8) as u8);
-    } else {
-      let c2 = val(chunk[2])?;
-      let c3 = val(chunk[3])?;
-      let n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
-      out.push((n >> 16) as u8);
-      out.push((n >> 8) as u8);
-      out.push(n as u8);
-    }
-  }
-  Some(out)
+  STANDARD.decode(trimmed).ok()
 }
 
 /// Supported S3 trailing/object checksum algorithms.
@@ -166,11 +100,17 @@ impl S3ChecksumAlg {
   /// Computes base64-encoded checksum of `data`.
   #[must_use]
   pub fn compute_b64(self, data: &[u8]) -> String {
+    self.compute_digest(data).to_base64()
+  }
+
+  /// Computes compact binary checksum digest of `data`.
+  #[must_use]
+  pub fn compute_digest(self, data: &[u8]) -> ChecksumDigest {
     match self {
-      Self::Crc32 => base64_encode(&Checksum::crc32(data).value.to_be_bytes()),
-      Self::Crc32c => base64_encode(&crc32c(data).to_be_bytes()),
-      Self::Sha1 => base64_encode(&sha1(data)),
-      Self::Sha256 => base64_encode(&sha256(data)),
+      Self::Crc32 => ChecksumDigest::Crc32(Checksum::crc32(data).value.to_be_bytes()),
+      Self::Crc32c => ChecksumDigest::Crc32c(crc32c(data).to_be_bytes()),
+      Self::Sha1 => ChecksumDigest::Sha1(sha1(data)),
+      Self::Sha256 => ChecksumDigest::Sha256(sha256(data)),
     }
   }
 }
@@ -193,8 +133,8 @@ pub fn verify_content_md5(header_val: Option<&str>, body: &[u8]) -> S3Result<()>
   Ok(())
 }
 
-/// Verifies `Content-MD5` and `x-amz-checksum-*` headers, returning `(alg_u8, b64)` when active.
-pub fn verify_payload_checksums<G>(ctx: &Ctx<G>, body: &[u8]) -> S3Result<(u8, String)> {
+/// Verifies `Content-MD5` and `x-amz-checksum-*` headers, returning the binary digest when active.
+pub fn verify_payload_checksums<G>(ctx: &Ctx<G>, body: &[u8]) -> S3Result<Option<ChecksumDigest>> {
   verify_content_md5(ctx.header("content-md5"), body)?;
 
   let mut selected: Option<(S3ChecksumAlg, Option<&str>)> = None;
@@ -222,9 +162,9 @@ pub fn verify_payload_checksums<G>(ctx: &Ctx<G>, body: &[u8]) -> S3Result<(u8, S
   }
 
   let Some((alg, maybe_hdr)) = selected else {
-    return Ok((0, String::new()));
+    return Ok(None);
   };
-  let computed_b64 = alg.compute_b64(body);
+  let computed = alg.compute_digest(body);
   if let Some(expected_b64) = maybe_hdr {
     let expected_raw = base64_decode(expected_b64)
       .filter(|b| b.len() == alg.digest_len())
@@ -234,36 +174,35 @@ pub fn verify_payload_checksums<G>(ctx: &Ctx<G>, body: &[u8]) -> S3Result<(u8, S
           format!("invalid base64 value for {}", alg.header_name()),
         )
       })?;
-    let actual_raw = base64_decode(&computed_b64).unwrap_or_default();
-    if !ct_eq(&expected_raw, &actual_raw) {
+    if !ct_eq(&expected_raw, computed.raw_bytes()) {
       return Err(S3Error::new(
         S3ErrCode::BadDigest,
         format!("{} checksum mismatch", alg.header_name()),
       ));
     }
   }
-  Ok((alg as u8, computed_b64))
+  Ok(Some(computed))
 }
 
-/// Attaches `x-amz-checksum-*` header to an HTTP response when `alg != 0`.
+/// Attaches `x-amz-checksum-*` header to an HTTP response when `digest` is `Some`.
 #[must_use]
-pub fn apply_checksum_header(resp: Response, alg: u8, b64: &str) -> Response {
-  if let Some(kind) = S3ChecksumAlg::from_u8(alg)
-    && !b64.is_empty()
-  {
-    resp.header(kind.header_name(), b64.to_owned())
+pub fn apply_checksum_header(resp: Response, digest: Option<ChecksumDigest>) -> Response {
+  if let Some(d) = digest {
+    resp.header(d.header_name(), d.to_base64())
   } else {
     resp
   }
 }
 
-/// Validated SSE-C customer key material (`AES256`, raw 32-byte key + base64 MD5).
+/// Validated SSE-C customer key material (`AES256`, raw 32-byte key + MD5).
 #[derive(Debug, Clone)]
 pub struct SseCustomerKey {
   /// Raw 256-bit customer key.
   pub key: [u8; 32],
   /// Canonical base64 MD5 of `key`.
   pub key_md5_b64: String,
+  /// Raw 128-bit MD5 of `key`.
+  pub key_md5_raw: [u8; 16],
 }
 
 /// Parses and validates SSE-C request headers (supporting copy-source SSE-C prefix).
@@ -329,17 +268,18 @@ pub fn parse_sse_c_headers<G>(ctx: &Ctx<G>, copy_source: bool) -> S3Result<Optio
   Ok(Some(SseCustomerKey {
     key,
     key_md5_b64: base64_encode(&expected_md5),
+    key_md5_raw: expected_md5,
   }))
 }
 
-/// Validates request SSE-C headers against stored object encryption metadata.
+/// Validates request SSE-C headers against stored binary object encryption metadata.
 pub(crate) fn verify_ssec_object_headers(
   req_ssec: Option<&SseCustomerKey>,
-  stored_alg: &str,
-  stored_key_md5: &str,
+  stored_alg: SseCAlg,
+  stored_key_md5: Option<[u8; 16]>,
   copy_source: bool,
 ) -> S3Result<()> {
-  if !stored_alg.is_empty() || !stored_key_md5.is_empty() {
+  if !stored_alg.is_none() || stored_key_md5.is_some() {
     let Some(ssec) = req_ssec else {
       let msg = if copy_source {
         "copy source is SSE-C encrypted; copy-source customer key required"
@@ -348,7 +288,8 @@ pub(crate) fn verify_ssec_object_headers(
       };
       return Err(S3Error::new(S3ErrCode::InvalidRequest, msg));
     };
-    if ssec.key_md5_b64 != stored_key_md5 {
+    let matches = stored_key_md5.is_some_and(|exp| ct_eq(&ssec.key_md5_raw, &exp));
+    if !matches {
       let msg = if copy_source {
         "copy source SSE-C key MD5 mismatch"
       } else {
@@ -367,72 +308,22 @@ pub(crate) fn verify_ssec_object_headers(
   Ok(())
 }
 
-/// Encrypts `plain` with customer key via HMAC-SHA256-CTR + MAC (`nonce(16) || tag(32) || ct`).
-pub fn seal_sse_c(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> S3Result<Vec<u8>> {
-  let mut nonce = [0u8; 16];
-  random_fill(&mut nonce).map_err(|_| S3Error::new(S3ErrCode::InternalError, "CSPRNG failure"))?;
-  let mut out = Vec::with_capacity(48 + plain.len());
-  out.extend_from_slice(&nonce);
-  out.extend_from_slice(&[0u8; 32]);
-  out.extend_from_slice(plain);
-  xor_keystream(key, &nonce, 0, &mut out[48..]);
-  let tag = compute_ssec_tag(key, &nonce, aad, &out[48..]);
-  out[16..48].copy_from_slice(&tag);
-  Ok(out)
-}
-
-/// Verifies MAC and decrypts an SSE-C sealed blob (`nonce(16) || tag(32) || ct`).
-pub fn open_sse_c(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> S3Result<Vec<u8>> {
-  if sealed.len() < 48 {
-    return Err(S3Error::new(
-      S3ErrCode::InternalError,
-      "corrupt SSE-C sealed payload",
-    ));
-  }
-  let nonce: [u8; 16] = sealed[..16]
-    .try_into()
-    .map_err(|_| S3Error::new(S3ErrCode::InternalError, "invalid SSE-C nonce"))?;
-  let tag = &sealed[16..48];
-  let ct = &sealed[48..];
-  let expected = compute_ssec_tag(key, &nonce, aad, ct);
-  if !ct_eq(tag, &expected) {
-    return Err(S3Error::new(
+/// Maps `chunk_aead::Error` into an S3 protocol error, failing closed on auth/integrity mismatches.
+pub(crate) fn map_chunk_err(err: ChunkAeadError) -> S3Error {
+  match err {
+    ChunkAeadError::AuthFailed => S3Error::new(
       S3ErrCode::AccessDenied,
-      "SSE-C key or payload integrity check failed",
-    ));
+      "encrypted payload authentication or DEK unwrap failed",
+    ),
+    ChunkAeadError::UnknownKeyVersion(v) => S3Error::new(
+      S3ErrCode::AccessDenied,
+      format!("unknown encryption master key version: {v}"),
+    ),
+    other => S3Error::new(
+      S3ErrCode::InternalError,
+      format!("encrypted container failure: {other}"),
+    ),
   }
-  let mut plain = ct.to_vec();
-  xor_keystream(key, &nonce, 0, &mut plain);
-  Ok(plain)
-}
-
-fn xor_keystream(key: &[u8; 32], nonce: &[u8; 16], start_off: usize, buf: &mut [u8]) {
-  let mut block_idx = (start_off / 32) as u64;
-  let mut skip = start_off % 32;
-  let mut pos = 0usize;
-  let mut input = [0u8; 24];
-  input[..16].copy_from_slice(nonce);
-  while pos < buf.len() {
-    input[16..24].copy_from_slice(&block_idx.to_be_bytes());
-    let ks = hmac_sha256(key, &input);
-    let take = (32 - skip).min(buf.len() - pos);
-    for i in 0..take {
-      buf[pos + i] ^= ks[skip + i];
-    }
-    pos += take;
-    skip = 0;
-    block_idx = block_idx.wrapping_add(1);
-  }
-}
-
-fn compute_ssec_tag(key: &[u8; 32], nonce: &[u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 32] {
-  let mut msg = Vec::with_capacity(8 + 16 + 4 + aad.len() + ct.len());
-  msg.extend_from_slice(b"ssec-v1:");
-  msg.extend_from_slice(nonce);
-  msg.extend_from_slice(&(aad.len() as u32).to_be_bytes());
-  msg.extend_from_slice(aad);
-  msg.extend_from_slice(ct);
-  hmac_sha256(key, &msg)
 }
 
 /// Checks whether a comma-separated `If-Match` / `If-None-Match` header matches `etag`.
@@ -536,249 +427,303 @@ pub fn ssec_part_aad(bucket_id: u64, upload_id: &str, part_number: u32) -> Vec<u
   aad
 }
 
-/// Plaintext chunk granularity for chunked SSE-C AEAD (`SSECCK01`).
-pub(crate) const SSEC_CHUNK_BYTE: usize = 64 * 1024;
-/// Fixed header size of `SSECCK01` (`magic(8) || chunk_plain_len(4) || plain_len(8)`).
-pub(crate) const SSEC_CHUNK_HDR_LEN: usize = 20;
-/// Per-chunk AEAD overhead (`nonce(16) || tag(32)`).
-pub(crate) const SSEC_SEALED_OVERHEAD: usize = 48;
-pub(crate) const SSEC_CHUNK_MAGIC: &[u8; 8] = b"SSECCK01";
-
+/// Builds authenticated AAD for server-side (`SSE-S3` / `SSE-KMS`) DEK envelopes and single-object payloads.
 #[must_use]
-pub(crate) fn ssec_chunk_aad(base_aad: &[u8], chunk_idx: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(base_aad.len() + 8);
-  out.extend_from_slice(base_aad);
-  out.extend_from_slice(&chunk_idx.to_be_bytes());
-  out
-}
-
-#[must_use]
-pub(crate) fn encode_ssec_chunk_header(chunk_plain_len: u32, plain_len: u64) -> [u8; 20] {
-  let mut hdr = [0u8; 20];
-  hdr[0..8].copy_from_slice(SSEC_CHUNK_MAGIC);
-  hdr[8..12].copy_from_slice(&chunk_plain_len.to_be_bytes());
-  hdr[12..20].copy_from_slice(&plain_len.to_be_bytes());
-  hdr
-}
-
-pub(crate) fn decode_ssec_chunk_header(raw: &[u8]) -> S3Result<(u32, u64)> {
-  if raw.len() < SSEC_CHUNK_HDR_LEN || &raw[..8] != SSEC_CHUNK_MAGIC {
-    return Err(S3Error::new(
-      S3ErrCode::InternalError,
-      "corrupt SSECCK01 header",
-    ));
-  }
-  let chunk_plain_len = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
-  let plain_len = u64::from_be_bytes([
-    raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19],
-  ]);
-  if chunk_plain_len == 0 {
-    return Err(S3Error::new(
-      S3ErrCode::InternalError,
-      "zero SSECCK01 chunk size",
-    ));
-  }
-  Ok((chunk_plain_len, plain_len))
-}
-
-#[must_use]
-pub(crate) fn ssec_chunked_total_len(plain_len: u64, chunk_plain_len: usize) -> u64 {
-  let chunk_cnt = if plain_len == 0 {
-    0
-  } else {
-    plain_len.div_ceil(chunk_plain_len as u64)
-  };
-  (SSEC_CHUNK_HDR_LEN as u64)
-    .saturating_add(plain_len)
-    .saturating_add(chunk_cnt.saturating_mul(SSEC_SEALED_OVERHEAD as u64))
-}
-
-#[must_use]
-pub(crate) fn ssec_chunk_range_span(
-  plain_len: u64,
-  chunk_plain_len: u32,
-  start: u64,
-  end: u64,
-) -> (u64, u64, u64, u64) {
-  let c = u64::from(chunk_plain_len);
-  let stride = (SSEC_SEALED_OVERHEAD as u64).saturating_add(c);
-  let first_chunk = start / c;
-  let last_chunk = end / c;
-  let sealed_off = (SSEC_CHUNK_HDR_LEN as u64).saturating_add(first_chunk.saturating_mul(stride));
-  let last_plain_len = plain_len
-    .saturating_sub(last_chunk.saturating_mul(c))
-    .min(c);
-  let sealed_end = (SSEC_CHUNK_HDR_LEN as u64)
-    .saturating_add(last_chunk.saturating_mul(stride))
-    .saturating_add(SSEC_SEALED_OVERHEAD as u64)
-    .saturating_add(last_plain_len);
-  (
-    first_chunk,
-    last_chunk,
-    sealed_off,
-    sealed_end.saturating_sub(sealed_off),
-  )
-}
-
-pub(crate) fn seal_sse_c_chunk(
-  key: &[u8; 32],
-  base_aad: &[u8],
-  chunk_idx: u64,
-  plain: &[u8],
-) -> S3Result<Vec<u8>> {
-  seal_sse_c(key, &ssec_chunk_aad(base_aad, chunk_idx), plain)
-}
-
-pub(crate) fn open_sse_c_chunk(
-  key: &[u8; 32],
-  base_aad: &[u8],
-  chunk_idx: u64,
-  sealed: &[u8],
-) -> S3Result<Vec<u8>> {
-  open_sse_c(key, &ssec_chunk_aad(base_aad, chunk_idx), sealed)
-}
-
-/// Encrypts `plain` as chunked SSE-C AEAD (`SSECCK01`) enabling O(Range) chunk decryption.
-pub fn seal_sse_c_chunked(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> S3Result<Vec<u8>> {
-  let hdr = encode_ssec_chunk_header(SSEC_CHUNK_BYTE as u32, plain.len() as u64);
-  let total = usize::try_from(ssec_chunked_total_len(plain.len() as u64, SSEC_CHUNK_BYTE))
-    .unwrap_or(SSEC_CHUNK_HDR_LEN);
-  let mut out = Vec::with_capacity(total);
-  out.extend_from_slice(&hdr);
-  for (idx, chunk) in plain.chunks(SSEC_CHUNK_BYTE).enumerate() {
-    let sealed = seal_sse_c_chunk(key, aad, idx as u64, chunk)?;
-    out.extend_from_slice(&sealed);
-  }
-  Ok(out)
-}
-
-pub(crate) struct SsecChunkSliceReq {
-  pub chunk_plain_len: u32,
-  pub plain_len: u64,
-  pub first_chunk: u64,
-  pub start: u64,
-  pub end: u64,
-}
-
-pub(crate) fn open_sse_c_chunked_slice(
-  key: &[u8; 32],
-  base_aad: &[u8],
-  req: &SsecChunkSliceReq,
-  sealed_slice: &[u8],
-) -> S3Result<Vec<u8>> {
-  if req.plain_len == 0 || req.start > req.end {
-    return Ok(Vec::new());
-  }
-  let c = u64::from(req.chunk_plain_len);
-  let cap = usize::try_from(req.end - req.start + 1)
-    .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "SSECCK01 slice too large"))?;
-  let mut off = 0usize;
-  let mut idx = req.first_chunk;
-  let mut out = Vec::with_capacity(cap);
-  let last_chunk = req.end / c;
-  while idx <= last_chunk {
-    let expect_plain = req.plain_len.saturating_sub(idx.saturating_mul(c)).min(c) as usize;
-    let need = SSEC_SEALED_OVERHEAD
-      .checked_add(expect_plain)
-      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECCK01 chunk size overflow"))?;
-    let end_off = off
-      .checked_add(need)
-      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "SSECCK01 slice offset overflow"))?;
-    let sealed_chunk = sealed_slice
-      .get(off..end_off)
-      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "truncated SSECCK01 chunk slice"))?;
-    let plain_chunk = open_sse_c_chunk(key, base_aad, idx, sealed_chunk)?;
-    let chunk_base = idx.saturating_mul(c);
-    let lo = req.start.saturating_sub(chunk_base) as usize;
-    let hi = (req.end + 1)
-      .saturating_sub(chunk_base)
-      .min(plain_chunk.len() as u64) as usize;
-    if lo < hi {
-      out.extend_from_slice(&plain_chunk[lo..hi]);
-    }
-    off = end_off;
-    idx += 1;
-  }
-  Ok(out)
-}
-
-fn open_sse_c_stored_inner(
-  key: &[u8; 32],
+pub(crate) fn sse_object_aad(
   bucket_id: u64,
-  obj_key: &str,
-  multipart_parts: u32,
-  expected_plain_len: Option<u64>,
-  raw: &[u8],
-) -> S3Result<Vec<u8>> {
-  let plain = if raw.starts_with(SSEC_CHUNK_MAGIC) {
-    let (chunk_plain_len, plain_len) = decode_ssec_chunk_header(raw)?;
-    if let Some(exp) = expected_plain_len
-      && plain_len != exp
+  key: &str,
+  sse_alg: SseAlg,
+  kms_key_id: &str,
+) -> Vec<u8> {
+  let mut aad = Vec::with_capacity(14 + key.len() + kms_key_id.len());
+  aad.extend_from_slice(&bucket_id.to_be_bytes());
+  aad.push(2);
+  aad.push(sse_alg.tag());
+  aad.extend_from_slice(&(key.len() as u32).to_be_bytes());
+  aad.extend_from_slice(key.as_bytes());
+  aad.extend_from_slice(kms_key_id.as_bytes());
+  aad
+}
+
+/// Plaintext chunk granularity for chunked AEAD containers (`64 KiB`).
+pub(crate) const SSEC_CHUNK_BYTE: usize = DEFAULT_CHUNK_PLAIN_LEN as usize;
+
+/// Static-dispatched key-wrapping provider for `SSE-S3` (`AES256`) and `SSE-KMS` (`aws:kms`).
+///
+/// Unconfigured instances fail closed with `501 NotImplemented` on `AES256`/`aws:kms` writes.
+#[derive(Debug, Clone, Default)]
+pub struct SseKeyProvider {
+  sse_s3: Option<LocalKeyWrapper>,
+  kms_keys: Vec<(String, LocalKeyWrapper)>,
+  default_kms_key_id: Option<String>,
+}
+
+fn parse_master_key_32(raw: &str) -> S3Result<[u8; 32]> {
+  let trimmed = raw.trim();
+  if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let mut out = [0u8; 32];
+    for (idx, dst) in out.iter_mut().enumerate() {
+      let byte_str = trimmed
+        .get(idx * 2..idx * 2 + 2)
+        .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "invalid hex master key length"))?;
+      *dst = u8::from_str_radix(byte_str, 16)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "invalid hex master key byte"))?;
+    }
+    return Ok(out);
+  }
+  let decoded = base64_decode(trimmed)
+    .filter(|b| b.len() == 32)
+    .ok_or_else(|| {
+      S3Error::new(
+        S3ErrCode::InternalError,
+        "ANYDB_SSE_S3_MASTER_KEY must decode to 32 bytes (64 hex chars or base64)",
+      )
+    })?;
+  let mut out = [0u8; 32];
+  out.copy_from_slice(&decoded);
+  Ok(out)
+}
+
+impl SseKeyProvider {
+  /// Builds a key provider from `ANYDB_SSE_S3_MASTER_KEY` (and optional `ANYDB_SSE_KMS_KEY_ID` +
+  /// `ANYDB_SSE_KMS_MASTER_KEY`), returning an empty fail-closed provider when unset.
+  pub fn from_env() -> S3Result<Self> {
+    let mut provider = Self::default();
+    if let Ok(raw) = env::var("ANYDB_SSE_S3_MASTER_KEY")
+      && !raw.trim().is_empty()
     {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "inline SSECCK01 header plain_len mismatch against ObjectCurrentRecord.size_byte",
-      ));
+      let key = parse_master_key_32(&raw)?;
+      provider.register_sse_s3_key(1, key, true)?;
     }
-    let expected_stored = ssec_chunked_total_len(plain_len, chunk_plain_len as usize);
-    if raw.len() as u64 != expected_stored {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "SSECCK01 stored payload length mismatch against header plain_len",
-      ));
+    if let (Ok(id), Ok(raw)) = (
+      env::var("ANYDB_SSE_KMS_KEY_ID"),
+      env::var("ANYDB_SSE_KMS_MASTER_KEY"),
+    ) && !id.trim().is_empty()
+      && !raw.trim().is_empty()
+    {
+      let key = parse_master_key_32(&raw)?;
+      provider.register_kms_key(id.trim(), 1, key, true)?;
     }
-    if plain_len == 0 {
-      Vec::new()
-    } else {
-      let aad = ssec_object_aad(bucket_id, obj_key);
-      open_sse_c_chunked_slice(
-        key,
-        &aad,
-        &SsecChunkSliceReq {
-          chunk_plain_len,
-          plain_len,
-          first_chunk: 0,
-          start: 0,
-          end: plain_len - 1,
-        },
-        &raw[SSEC_CHUNK_HDR_LEN..],
-      )?
-    }
-  } else if multipart_parts > 0 && raw.starts_with(SSEC_MP_MAGIC) {
-    open_ssec_mp_inline(key, bucket_id, raw)?
-  } else {
-    open_sse_c(key, &ssec_object_aad(bucket_id, obj_key), raw)?
-  };
-  if let Some(exp) = expected_plain_len
-    && plain.len() as u64 != exp
-  {
-    return Err(S3Error::new(
-      S3ErrCode::InternalError,
-      "SSE-C plaintext length mismatch against ObjectCurrentRecord.size_byte",
-    ));
+    Ok(provider)
   }
-  Ok(plain)
+
+  /// Creates a provider initialized with an active `SSE-S3` master key version.
+  pub fn with_local_master_key(key_ver: u32, key: [u8; 32]) -> S3Result<Self> {
+    let mut p = Self::default();
+    p.register_sse_s3_key(key_ver, key, true)?;
+    Ok(p)
+  }
+
+  /// Registers an `SSE-S3` master key version (`make_active = true` switches writes to `key_ver`).
+  pub fn register_sse_s3_key(
+    &mut self,
+    key_ver: u32,
+    key: [u8; 32],
+    make_active: bool,
+  ) -> S3Result<()> {
+    match &mut self.sse_s3 {
+      None => {
+        self.sse_s3 =
+          Some(LocalKeyWrapper::new(AeadAlg::Aes256Gcm, key_ver, key).map_err(map_chunk_err)?);
+      }
+      Some(w) => {
+        if make_active {
+          w.set_active_key(key_ver, key).map_err(map_chunk_err)?;
+        } else {
+          w.add_legacy_key(key_ver, key).map_err(map_chunk_err)?;
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Registers a KMS key wrapper bound to `kms_key_id`.
+  pub fn register_kms_key(
+    &mut self,
+    kms_key_id: impl Into<String>,
+    key_ver: u32,
+    key: [u8; 32],
+    set_default: bool,
+  ) -> S3Result<()> {
+    let id = kms_key_id.into();
+    if id.is_empty() {
+      return Err(S3Error::new(
+        S3ErrCode::InvalidArgument,
+        "KMS key id must not be empty",
+      ));
+    }
+    if let Some((_, wrapper)) = self.kms_keys.iter_mut().find(|(k, _)| k == &id) {
+      wrapper
+        .set_active_key(key_ver, key)
+        .map_err(map_chunk_err)?;
+    } else {
+      let wrapper =
+        LocalKeyWrapper::new(AeadAlg::Aes256Gcm, key_ver, key).map_err(map_chunk_err)?;
+      self.kms_keys.push((id.clone(), wrapper));
+    }
+    if set_default || self.default_kms_key_id.is_none() {
+      self.default_kms_key_id = Some(id);
+    }
+    Ok(())
+  }
+
+  /// Whether an `SSE-S3` master key is configured.
+  #[must_use]
+  pub const fn has_sse_s3(&self) -> bool {
+    self.sse_s3.is_some()
+  }
+
+  /// Whether at least one `SSE-KMS` key is configured.
+  #[must_use]
+  pub fn has_any_kms(&self) -> bool {
+    !self.kms_keys.is_empty()
+  }
+
+  /// Fail-closed check invoked before accepting `AES256` / `aws:kms` configuration or uploads.
+  pub fn ensure_supported(&self, alg: SseAlg, requested_kms_id: &str) -> S3Result<()> {
+    match alg {
+      SseAlg::None => Ok(()),
+      SseAlg::Aes256 => {
+        if self.sse_s3.is_some() {
+          Ok(())
+        } else {
+          Err(S3Error::new(
+            S3ErrCode::NotImplemented,
+            "SSE-S3 AES256 rejected: no master key provider configured",
+          ))
+        }
+      }
+      SseAlg::AwsKms => {
+        let _ = self.resolve_kms_entry(requested_kms_id)?;
+        Ok(())
+      }
+    }
+  }
+
+  fn resolve_kms_entry<'a>(
+    &'a self,
+    requested_kms_id: &str,
+  ) -> S3Result<(&'a str, &'a LocalKeyWrapper)> {
+    if self.kms_keys.is_empty() {
+      return Err(S3Error::new(
+        S3ErrCode::NotImplemented,
+        "SSE-KMS rejected: no KMS provider configured",
+      ));
+    }
+    let target_id = if requested_kms_id.is_empty() {
+      self.default_kms_key_id.as_deref().ok_or_else(|| {
+        S3Error::new(
+          S3ErrCode::InvalidArgument,
+          "x-amz-server-side-encryption-aws-kms-key-id is required",
+        )
+      })?
+    } else {
+      requested_kms_id
+    };
+    self
+      .kms_keys
+      .iter()
+      .find(|(id, _)| id == target_id)
+      .map(|(id, w)| (id.as_str(), w))
+      .ok_or_else(|| {
+        S3Error::new(
+          S3ErrCode::AccessDenied,
+          format!("unknown KMS key id: {target_id}"),
+        )
+      })
+  }
+
+  /// Generates a fresh 256-bit DEK and envelope-wraps it bound to `(bucket_id, key, alg, kms_key_id)`.
+  pub fn generate_and_wrap_dek(
+    &self,
+    bucket_id: u64,
+    key: &str,
+    alg: SseAlg,
+    requested_kms_id: &str,
+  ) -> S3Result<(Dek, String, Vec<u8>)> {
+    let (eff_kms_id, wrapper) = match alg {
+      SseAlg::None => {
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "cannot wrap DEK for unencrypted SSE mode",
+        ));
+      }
+      SseAlg::Aes256 => {
+        let w = self.sse_s3.as_ref().ok_or_else(|| {
+          S3Error::new(
+            S3ErrCode::NotImplemented,
+            "SSE-S3 AES256 rejected: no master key provider configured",
+          )
+        })?;
+        (String::new(), w)
+      }
+      SseAlg::AwsKms => {
+        let (id, w) = self.resolve_kms_entry(requested_kms_id)?;
+        (id.to_owned(), w)
+      }
+    };
+    let dek = Dek::generate().map_err(map_chunk_err)?;
+    let aad = sse_object_aad(bucket_id, key, alg, &eff_kms_id);
+    let env = wrapper
+      .wrap_dek(&aad, dek.as_bytes())
+      .map_err(map_chunk_err)?;
+    let encoded = env.encode().map_err(map_chunk_err)?;
+    Ok((dek, eff_kms_id, encoded))
+  }
+
+  /// Unwraps a persisted `EnvelopeHeader` validating AAD `(bucket_id, key, alg, kms_key_id)`.
+  pub fn unwrap_dek(
+    &self,
+    bucket_id: u64,
+    key: &str,
+    alg: SseAlg,
+    kms_key_id: &str,
+    env_bytes: &[u8],
+  ) -> S3Result<Dek> {
+    let env = EnvelopeHeader::decode(env_bytes).map_err(map_chunk_err)?;
+    let wrapper = match alg {
+      SseAlg::None => {
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "missing SSE algorithm for wrapped DEK",
+        ));
+      }
+      SseAlg::Aes256 => self.sse_s3.as_ref().ok_or_else(|| {
+        S3Error::new(
+          S3ErrCode::NotImplemented,
+          "SSE-S3 master key provider unavailable to decrypt object",
+        )
+      })?,
+      SseAlg::AwsKms => self.resolve_kms_entry(kms_key_id)?.1,
+    };
+    let aad = sse_object_aad(bucket_id, key, alg, kms_key_id);
+    wrapper.unwrap_dek(&aad, &env).map_err(map_chunk_err)
+  }
 }
 
-pub(crate) fn open_sse_c_stored_checked(
-  key: &[u8; 32],
-  bucket_id: u64,
-  obj_key: &str,
-  multipart_parts: u32,
-  expected_plain_len: u64,
-  raw: &[u8],
-) -> S3Result<Vec<u8>> {
-  open_sse_c_stored_inner(
+/// Computes exact stored byte length for a `chunk_aead` chunked container of `plain_len` bytes.
+pub(crate) fn chunked_sealed_total_len(plain_len: u64, chunk_plain_len: u32) -> S3Result<u64> {
+  ChunkHeader::with_nonce_prefix(AeadAlg::Aes256Gcm, chunk_plain_len, plain_len, [0u8; 12])
+    .and_then(|h| h.total_sealed_len())
+    .map_err(map_chunk_err)
+}
+
+/// Encrypts `plain` as a `CHKAEAD1` chunked AEAD container enabling O(Range) chunk decryption.
+pub fn seal_sse_c_chunked(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> S3Result<Vec<u8>> {
+  let mut out = Vec::new();
+  seal_chunked_into(
+    AeadAlg::Aes256Gcm,
+    DEFAULT_CHUNK_PLAIN_LEN,
     key,
-    bucket_id,
-    obj_key,
-    multipart_parts,
-    Some(expected_plain_len),
-    raw,
+    aad,
+    plain,
+    &mut out,
   )
+  .map_err(map_chunk_err)?;
+  Ok(out)
 }
 
-/// Decrypts either a chunked `SSECCK01` blob, a packed `SSECMP01` container, or a legacy SSE-C blob.
+/// Decrypts either a `CHKAEAD1` container or a packed `CHKMP001` multipart container.
 pub fn open_sse_c_stored(
   key: &[u8; 32],
   bucket_id: u64,
@@ -786,5 +731,6 @@ pub fn open_sse_c_stored(
   multipart_parts: u32,
   raw: &[u8],
 ) -> S3Result<Vec<u8>> {
-  open_sse_c_stored_inner(key, bucket_id, obj_key, multipart_parts, None, raw)
+  let aad = ssec_object_aad(bucket_id, obj_key);
+  open_chunked_stored_checked(key, bucket_id, &aad, multipart_parts, None, raw)
 }

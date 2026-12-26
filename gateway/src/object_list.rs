@@ -1,5 +1,12 @@
 //! S3 object listing (`ListObjects`, `ListObjectsV2`, `ListObjectVersions`) with `O(K log N)` delimiter skip-scan.
 
+use anydb_obj_s3::{
+  ObjectCurrentRecord,
+  key::{
+    ObjKey as S3ObjKey, bucket_object_range, decode_obj_key, object_current_key,
+    object_prefix_bounds,
+  },
+};
 use anydb_spi_kv::{CdcSource, KeyRange, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
@@ -10,9 +17,9 @@ use crate::{
   auth::{CAP_S3_READ, QueryParams, percent_decode},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    ObjectExtraMeta, S3Store, VersionListEntry, decode_extra_meta_key, decode_version_list_key,
-    extra_meta_bucket_range, extra_meta_key, extra_meta_prefix_bounds, version_list_bucket_range,
-    version_list_object_range, version_list_prefix_bounds,
+    S3Store, VersionListEntry, decode_version_list_key, decode_version_list_parts,
+    format_etag_bytes, version_list_bucket_range, version_list_object_range,
+    version_list_prefix_bounds,
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{ListObjectsXml, ObjectXmlEntry, render_list_objects},
@@ -101,22 +108,22 @@ impl<
 
     if max_keys > 0 {
       let kv = self.plane.store();
-      let (bucket_start, bucket_end) = extra_meta_bucket_range(bucket_id);
+      let (bucket_start, bucket_end) = bucket_object_range(bucket_id);
       let mut lower = match cursor_decoded.as_deref() {
         Some(cur) => {
           if let Some(delim) = delimiter
             && cur.ends_with(delim)
-            && let Some((_, end)) = extra_meta_prefix_bounds(bucket_id, cur)
+            && let Some((_, end)) = object_prefix_bounds(bucket_id, cur)
           {
             end
           } else {
-            let mut next = extra_meta_key(bucket_id, cur);
+            let mut next = object_current_key(bucket_id, cur);
             next.push(0);
             next
           }
         }
-        None if !prefix.is_empty() => extra_meta_prefix_bounds(bucket_id, prefix)
-          .map_or_else(|| extra_meta_key(bucket_id, prefix), |(s, _)| s),
+        None if !prefix.is_empty() => object_prefix_bounds(bucket_id, prefix)
+          .map_or_else(|| object_current_key(bucket_id, prefix), |(s, _)| s),
         None => bucket_start.clone(),
       };
       if lower < bucket_start {
@@ -146,10 +153,14 @@ impl<
         let mut last_raw_key = Vec::new();
         for pair in batch {
           last_raw_key = pair.key.clone();
-          let Some((row_bid, key)) = decode_extra_meta_key(&pair.key) else {
+          let Ok(S3ObjKey::ObjectCurrent {
+            bucket_id: row_bid,
+            key,
+          }) = decode_obj_key(&pair.key)
+          else {
             return Err(S3Error::new(
               S3ErrCode::InternalError,
-              "corrupt ObjectExtraMeta key",
+              "corrupt ObjectCurrent key",
             ));
           };
           if row_bid != bucket_id || !key.starts_with(prefix) {
@@ -172,7 +183,7 @@ impl<
                 last_cursor = Some(common.clone());
               }
               let skip =
-                extra_meta_prefix_bounds(bucket_id, &common).map_or_else(Vec::new, |(_, end)| end);
+                object_prefix_bounds(bucket_id, &common).map_or_else(Vec::new, |(_, end)| end);
               if skip.is_empty() || skip >= bucket_end {
                 break 'outer;
               }
@@ -182,8 +193,8 @@ impl<
                   .await?;
                 is_truncated = probe.into_iter().any(|p| {
                   matches!(
-                    decode_extra_meta_key(&p.key),
-                    Some((b, k)) if b == bucket_id && k.starts_with(prefix)
+                    decode_obj_key(&p.key),
+                    Ok(S3ObjKey::ObjectCurrent { bucket_id: b, key: k }) if b == bucket_id && k.starts_with(prefix)
                   )
                 });
                 break 'outer;
@@ -197,15 +208,15 @@ impl<
             is_truncated = true;
             break 'outer;
           }
-          let ex: ObjectExtraMeta = icode::decode(&pair.val)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
-          let etag = ex.etag_str();
+          let cur: ObjectCurrentRecord = icode::decode(&pair.val)
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
+          let etag = format_etag_bytes(&cur.etag, cur.multipart_parts);
           last_cursor = Some(key.clone());
           item_li.push(ObjectXmlEntry {
             key,
-            updated_ms: ex.updated_ms,
+            updated_ms: cur.updated_ms,
             etag,
-            size_byte: ex.size_byte,
+            size_byte: cur.size_byte,
           });
         }
         if !advanced_by_skip {
@@ -322,7 +333,9 @@ impl<
         let mut last_raw_key = Vec::new();
         for pair in batch {
           last_raw_key = pair.key.clone();
-          let Some((row_bid, key)) = decode_version_list_key(&pair.key) else {
+          let Some((row_bid, key, hlc_ms, _hlc_logical, seq)) =
+            decode_version_list_parts(&pair.key)
+          else {
             return Err(S3Error::new(
               S3ErrCode::InternalError,
               "corrupt VersionList key",
@@ -351,12 +364,13 @@ impl<
 
           let entry: VersionListEntry = icode::decode(&pair.val)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
+          let vid_str = entry.version_id_str(hlc_ms, seq);
 
           if !passed_vim
             && let Some(km) = key_marker
             && key.as_str() == km
           {
-            if version_id_marker == Some(entry.version_id.as_str()) {
+            if version_id_marker == Some(vid_str.as_str()) {
               passed_vim = true;
             }
             continue;
@@ -406,21 +420,21 @@ impl<
             is_truncated = true;
             break 'outer;
           }
-          let etag = if entry.is_delete_marker {
+          let etag = if entry.is_delete_marker() {
             String::new()
           } else {
             entry.etag_str()
           };
           next_key_marker = Some(key.clone());
-          next_vid_marker = Some(entry.version_id.clone());
+          next_vid_marker = Some(vid_str.clone());
           item_li.push(VersionXmlEntry {
             key,
-            version_id: entry.version_id,
+            version_id: vid_str,
             is_latest,
-            updated_ms: entry.updated_ms,
+            updated_ms: hlc_ms,
             etag,
             size_byte: entry.size_byte,
-            is_delete_marker: entry.is_delete_marker,
+            is_delete_marker: entry.is_delete_marker(),
           });
         }
         if !advanced_by_skip {

@@ -14,24 +14,25 @@ use anydb_spi_obj::{
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::EngineId;
+use chunk_aead::{ChunkCfg, ChunkCoalescer};
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_WRITE, QueryParams, now_ms, refresh_tenant_state},
   checksum::{
-    SSEC_CHUNK_BYTE, apply_checksum_header, parse_http_or_iso_secs, ssec_chunked_total_len,
-    ssec_object_aad,
+    SSEC_CHUNK_BYTE, apply_checksum_header, base64_encode, chunked_sealed_total_len, map_chunk_err,
+    parse_http_or_iso_secs,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BlobEntry, DEFAULT_BUCKET_NS, ObjectExtraMeta, RETENTION_COMPLIANCE, RETENTION_NONE, S3Store,
-    bucket_lifecycle_lock_key, etag_header_matches, extra_meta_key, format_etag_str,
+    BlobEntry, DEFAULT_BUCKET_NS, HttpStdHeaders, ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs,
+    RETENTION_COMPLIANCE, RETENTION_NONE, S3Store, SseCAlg, SseMeta, bucket_lifecycle_lock_key,
+    etag_header_matches, extra_meta_key, format_etag_bytes,
   },
   object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget, StreamQuotaCtx},
   object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
   sigv4_chunked::ReqPayloadStream,
-  ssec_mp::SsecChunkCoalescer,
   usage_ops::WriteUsageCommit,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::{format_http_date_ms, format_iso8601_ms},
@@ -129,7 +130,7 @@ impl<
     Ok(crc)
   }
 
-  /// Encrypts `plain` as chunked `SSECCK01` directly into `ObjStreamStore::put_stream` with O(chunk) memory.
+  /// Encrypts `plain` as chunked `CHKAEAD1` directly into `ObjStreamStore::put_stream` with O(chunk) memory.
   pub(crate) async fn store_sse_c_stream(
     &self,
     obj_key: &ObjKey,
@@ -137,13 +138,17 @@ impl<
     aad: &[u8],
     plain: &[u8],
   ) -> S3Result<(u32, u64)> {
-    let total_len = ssec_chunked_total_len(plain.len() as u64, SSEC_CHUNK_BYTE);
+    let total_len = chunked_sealed_total_len(plain.len() as u64, SSEC_CHUNK_BYTE as u32)?;
     let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
     let init = StreamPutInit::new(obj_key.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
-    let coalescer = RefCell::new(SsecChunkCoalescer::new(
-      Some((*ssec_key, aad.to_vec())),
-      plain.len() as u64,
-    ));
+    let coalescer = RefCell::new(
+      ChunkCoalescer::new(
+        ChunkCfg::default(),
+        Some((ssec_key, aad)),
+        plain.len() as u64,
+      )
+      .map_err(map_chunk_err)?,
+    );
     let plain_off = RefCell::new(0usize);
 
     let meta = self
@@ -161,32 +166,32 @@ impl<
             coalescer
               .borrow_mut()
               .finish()
-              .map_err(|e| ObjErr::Backend(e.message().into()))?;
+              .map_err(|e| ObjErr::Backend(map_chunk_err(e).message().into()))?;
           } else {
             let n = coalescer
               .borrow_mut()
               .push_plain_step(&plain[pos..])
-              .map_err(|e| ObjErr::Backend(e.message().into()))?;
+              .map_err(|e| ObjErr::Backend(map_chunk_err(e).message().into()))?;
             *plain_off.borrow_mut() = pos + n;
           }
         }
       })
       .await?;
 
-    let (crc, _plain_total, _stored_total) = coalescer.into_inner().into_stats();
+    let stats = coalescer.into_inner().into_stats();
     if meta.size_byte != total_len {
       return Err(S3Error::new(
         S3ErrCode::InternalError,
-        "SSE-C streamed object size mismatch after write",
+        "encrypted streamed object size mismatch after write",
       ));
     }
-    if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != crc {
+    if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != stats.crc32c {
       return Err(S3Error::new(
         S3ErrCode::InternalError,
-        "SSE-C streamed object CRC32C mismatch after write",
+        "encrypted streamed object CRC32C mismatch after write",
       ));
     }
-    Ok((crc, total_len))
+    Ok((stats.crc32c, total_len))
   }
 
   /// `PUT /{bucket}/{key}` — writes inline (`<= 16 KiB`) or via `ObjStore` (`> 16 KiB`).
@@ -244,12 +249,22 @@ impl<
     let now = now_ms();
     let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
 
-    let (sse_c_alg, sse_c_key_md5) = match &hdrs.sse_c {
-      Some(ssec) => (String::from("AES256"), ssec.key_md5_b64.clone()),
-      None => (String::new(), String::new()),
+    let (sse_c_alg, sse_c_key_md5, sse_c_key_md5_b64) = match &hdrs.sse_c {
+      Some(ssec) => (
+        SseCAlg::Aes256,
+        Some(ssec.key_md5_raw),
+        Some(ssec.key_md5_b64.clone()),
+      ),
+      None => (SseCAlg::None, None, None),
     };
-    let ssec_aad = hdrs.sse_c.as_ref().map(|_| ssec_object_aad(bucket_id, key));
-    let ssec_arg = hdrs.sse_c.as_ref().zip(ssec_aad.as_deref());
+    let (write_cipher, eff_kms_key_id, sse_env) = self.prepare_write_sse(
+      bucket_id,
+      key,
+      hdrs.sse_c.as_ref(),
+      hdrs.sse_alg,
+      &hdrs.sse_kms_key_id,
+    )?;
+    let cipher_arg = write_cipher.as_ref().map(|(k, a)| (k, a.as_slice()));
     let known_prev = existing.as_ref().map(|opt| opt.as_ref().map(|(c, _)| c));
     let ingested = self
       .ingest_payload_stream(
@@ -258,7 +273,7 @@ impl<
           session,
           bucket_id,
           target: StreamBlobTarget::Object { key },
-          ssec: ssec_arg,
+          cipher: cipher_arg,
           quota: Some(StreamQuotaCtx {
             session,
             res: &res,
@@ -275,10 +290,8 @@ impl<
       placement,
       crc,
       size_byte,
-      etag_hi,
-      etag_lo,
-      checksum_alg,
-      checksum_b64,
+      etag,
+      checksum,
       quota_guard,
       inline_data,
       blob_entry,
@@ -288,20 +301,16 @@ impl<
         data,
         crc32c: vcrc,
         plain_size,
-        etag_hi,
-        etag_lo,
-        checksum_alg,
-        checksum_b64,
+        etag,
+        checksum,
         quota_guard,
         ..
       } => (
         Placement::Inline,
         vcrc,
         plain_size,
-        etag_hi,
-        etag_lo,
-        checksum_alg,
-        checksum_b64,
+        etag,
+        checksum,
         quota_guard,
         data,
         None,
@@ -309,19 +318,18 @@ impl<
       ),
       IngestedPayload::OutOfLine {
         blob_id,
+        coord,
         obj_key,
         crc32c: vcrc,
         plain_size,
         stored_size,
-        etag_hi,
-        etag_lo,
-        checksum_alg,
-        checksum_b64,
+        etag,
+        checksum,
         quota_guard,
       } => {
         let entry = BlobEntry {
           blob_id,
-          obj_key: obj_key.as_str().to_owned(),
+          blob_coord: coord,
           ref_cnt: 1,
           crc32c: vcrc,
           size_byte: stored_size,
@@ -330,10 +338,8 @@ impl<
           placement_for(stored_size, false),
           vcrc,
           plain_size,
-          etag_hi,
-          etag_lo,
-          checksum_alg,
-          checksum_b64,
+          etag,
+          checksum,
           quota_guard,
           Vec::new(),
           Some(entry),
@@ -341,7 +347,7 @@ impl<
         )
       }
     };
-    let etag_str = format_etag_str(etag_hi, etag_lo, 0);
+    let etag_str = format_etag_bytes(&etag, 0);
 
     // Streaming >50ms payloads can outlive the 50ms CDC freshness window; refresh before event staging.
     if let Err(err) = refresh_tenant_state(&self.plane, session.tenant_id).await {
@@ -406,33 +412,36 @@ impl<
         }
 
         let extra_rec = ObjectExtraMeta {
-          etag_hi,
-          etag_lo,
-          multipart_parts: 0,
           crc32c: crc,
-          obj_key: blob_entry
-            .as_ref()
-            .map_or_else(String::new, |e| e.obj_key.clone()),
+          blob_coord: blob_entry.as_ref().map(|e| e.blob_coord),
           content_type: hdrs.content_type.clone(),
-          user_meta: hdrs.user_meta.clone(),
-          cache_control: hdrs.cache_control.clone(),
-          content_disposition: hdrs.content_disposition.clone(),
-          content_encoding: hdrs.content_encoding.clone(),
-          content_language: hdrs.content_language.clone(),
-          expires: hdrs.expires.clone(),
-          checksum_alg,
-          checksum_b64: checksum_b64.clone(),
-          sse_alg: hdrs.sse_alg.clone(),
-          sse_kms_key_id: hdrs.sse_kms_key_id.clone(),
-          sse_c_alg: sse_c_alg.clone(),
-          sse_c_key_md5: sse_c_key_md5.clone(),
-          retention_mode: hdrs.retention_mode,
-          retain_until_ms: hdrs.retain_until_ms,
-          legal_hold: hdrs.legal_hold,
-          tags: hdrs.tags.clone(),
-          version_id: String::new(),
-          size_byte,
-          updated_ms: now,
+          opt: ObjectExtraMeta::build_opt(
+            ObjectUserAttrs {
+              user_meta: hdrs.user_meta.clone(),
+              tags: hdrs.tags.clone(),
+            },
+            HttpStdHeaders {
+              cache_control: hdrs.cache_control.clone(),
+              content_disposition: hdrs.content_disposition.clone(),
+              content_encoding: hdrs.content_encoding.clone(),
+              content_language: hdrs.content_language.clone(),
+              expires: hdrs.expires.clone(),
+            },
+            ObjectLockMeta {
+              retention_mode: hdrs.retention_mode,
+              retain_until_ms: hdrs.retain_until_ms,
+              legal_hold: hdrs.legal_hold,
+            },
+          ),
+          checksum,
+          sse: SseMeta::from_parts_with_env(
+            hdrs.sse_alg,
+            eff_kms_key_id.clone(),
+            sse_env.clone(),
+            sse_c_alg,
+            sse_c_key_md5,
+          ),
+          ext_flags: 0,
         };
 
         let cond = if if_none_match.is_some_and(|v| v.trim() == "*") && prev_pair.is_none() {
@@ -460,7 +469,8 @@ impl<
               key,
               now,
               size_byte,
-              etag_hi,
+              etag,
+              multipart_parts: 0,
               placement,
               inline_data: inline_data.clone(),
               blob_ref,
@@ -530,27 +540,29 @@ impl<
           self.delete_orphan_blobs(outcome.orphan_blobs).await;
         }
         let mut resp = Response::new(StatusCode::OK).header("etag", format!("\"{etag_str}\""));
-        if !outcome.version_id.is_empty() {
-          resp = resp.header("x-amz-version-id", outcome.version_id);
+        if let Some(vid) = outcome.version_id {
+          resp = resp.header("x-amz-version-id", vid);
         }
-        if !hdrs.sse_alg.is_empty() {
-          resp = resp.header("x-amz-server-side-encryption", hdrs.sse_alg);
-          if !hdrs.sse_kms_key_id.is_empty() {
+        if !hdrs.sse_alg.is_none() {
+          resp = resp.header("x-amz-server-side-encryption", hdrs.sse_alg.as_header());
+          if !eff_kms_key_id.is_empty() {
             resp = resp.header(
               "x-amz-server-side-encryption-aws-kms-key-id",
-              hdrs.sse_kms_key_id,
+              eff_kms_key_id,
             );
           }
         }
-        if !sse_c_alg.is_empty() {
+        if !sse_c_alg.is_none()
+          && let Some(md5_b64) = sse_c_key_md5_b64
+        {
           resp = resp
-            .header("x-amz-server-side-encryption-customer-algorithm", sse_c_alg)
             .header(
-              "x-amz-server-side-encryption-customer-key-md5",
-              sse_c_key_md5,
-            );
+              "x-amz-server-side-encryption-customer-algorithm",
+              sse_c_alg.as_header(),
+            )
+            .header("x-amz-server-side-encryption-customer-key-md5", md5_b64);
         }
-        resp = apply_checksum_header(resp, checksum_alg, &checksum_b64);
+        resp = apply_checksum_header(resp, checksum);
         Ok(resp)
       }
       Err(err) => {
@@ -569,15 +581,13 @@ pub(crate) fn check_write_preconditions(
   if_none_match: Option<&str>,
 ) -> S3Result<()> {
   if let Some(m) = if_match {
-    let Some((cur, ex)) = existing else {
+    let Some((cur, _ex)) = existing else {
       return Err(S3Error::new(
         S3ErrCode::PreconditionFailed,
         "If-Match target object does not exist",
       ));
     };
-    let etag = ex
-      .as_ref()
-      .map_or_else(|| format!("{:016x}", cur.etag), ObjectExtraMeta::etag_str);
+    let etag = format_etag_bytes(&cur.etag, cur.multipart_parts);
     if !etag_header_matches(m, &etag) {
       return Err(S3Error::new(
         S3ErrCode::PreconditionFailed,
@@ -586,11 +596,9 @@ pub(crate) fn check_write_preconditions(
     }
   }
   if let Some(nm) = if_none_match
-    && let Some((cur, ex)) = existing
+    && let Some((cur, _ex)) = existing
   {
-    let etag = ex
-      .as_ref()
-      .map_or_else(|| format!("{:016x}", cur.etag), ObjectExtraMeta::etag_str);
+    let etag = format_etag_bytes(&cur.etag, cur.multipart_parts);
     if etag_header_matches(nm, &etag) {
       return Err(S3Error::new(
         S3ErrCode::PreconditionFailed,
@@ -606,6 +614,7 @@ pub(crate) fn apply_object_headers(
   query: &QueryParams,
   etag: &str,
   updated_ms: u64,
+  version_seq: u64,
   extra: Option<&ObjectExtraMeta>,
 ) -> Response {
   resp = resp
@@ -622,50 +631,51 @@ pub(crate) fn apply_object_headers(
   resp = resp.header("content-type", content_type.to_owned());
 
   if let Some(ex) = extra {
-    for (k, v) in &ex.user_meta {
+    for (k, v) in ex.user_meta() {
       resp = resp.header(format!("x-amz-meta-{k}"), v.clone());
     }
-    if !ex.version_id.is_empty() {
-      resp = resp.header("x-amz-version-id", ex.version_id.clone());
+    if let Some(vid) = ex.stored_version(updated_ms, version_seq).format_http() {
+      resp = resp.header("x-amz-version-id", vid);
     }
-    if !ex.tags.is_empty() {
-      resp = resp.header("x-amz-tagging-count", ex.tags.len().to_string());
+    if !ex.tags().is_empty() {
+      resp = resp.header("x-amz-tagging-count", ex.tags().len().to_string());
     }
-    if !ex.sse_alg.is_empty() {
-      resp = resp.header("x-amz-server-side-encryption", ex.sse_alg.clone());
-      if !ex.sse_kms_key_id.is_empty() {
+    if !ex.sse.sse_alg().is_none() {
+      resp = resp.header("x-amz-server-side-encryption", ex.sse.sse_alg().as_header());
+      if !ex.sse.kms_key_id().is_empty() {
         resp = resp.header(
           "x-amz-server-side-encryption-aws-kms-key-id",
-          ex.sse_kms_key_id.clone(),
+          ex.sse.kms_key_id().to_owned(),
         );
       }
     }
-    if !ex.sse_c_alg.is_empty() {
-      resp = resp
-        .header(
-          "x-amz-server-side-encryption-customer-algorithm",
-          ex.sse_c_alg.clone(),
-        )
-        .header(
+    if !ex.sse.sse_c_alg().is_none() {
+      resp = resp.header(
+        "x-amz-server-side-encryption-customer-algorithm",
+        ex.sse.sse_c_alg().as_header(),
+      );
+      if let Some(md5_raw) = ex.sse.sse_c_key_md5() {
+        resp = resp.header(
           "x-amz-server-side-encryption-customer-key-md5",
-          ex.sse_c_key_md5.clone(),
+          base64_encode(&md5_raw),
         );
+      }
     }
-    if ex.retention_mode != RETENTION_NONE {
-      let m = if ex.retention_mode == RETENTION_COMPLIANCE {
+    if ex.retention_mode() != RETENTION_NONE {
+      let m = if ex.retention_mode() == RETENTION_COMPLIANCE {
         "COMPLIANCE"
       } else {
         "GOVERNANCE"
       };
       resp = resp.header("x-amz-object-lock-mode", m).header(
         "x-amz-object-lock-retain-until-date",
-        format_iso8601_ms(ex.retain_until_ms),
+        format_iso8601_ms(ex.retain_until_ms()),
       );
     }
-    if ex.legal_hold {
+    if ex.legal_hold() {
       resp = resp.header("x-amz-object-lock-legal-hold", "ON");
     }
-    resp = apply_checksum_header(resp, ex.checksum_alg, &ex.checksum_b64);
+    resp = apply_checksum_header(resp, ex.checksum);
   }
 
   let opt_hdr = |q_name: &str, stored: Option<&str>| -> Option<String> {
@@ -676,29 +686,29 @@ pub(crate) fn apply_object_headers(
   };
   if let Some(v) = opt_hdr(
     "response-cache-control",
-    extra.map(|e| e.cache_control.as_str()),
+    extra.map(ObjectExtraMeta::cache_control),
   ) {
     resp = resp.header("cache-control", v);
   }
   if let Some(v) = opt_hdr(
     "response-content-disposition",
-    extra.map(|e| e.content_disposition.as_str()),
+    extra.map(ObjectExtraMeta::content_disposition),
   ) {
     resp = resp.header("content-disposition", v);
   }
   if let Some(v) = opt_hdr(
     "response-content-encoding",
-    extra.map(|e| e.content_encoding.as_str()),
+    extra.map(ObjectExtraMeta::content_encoding),
   ) {
     resp = resp.header("content-encoding", v);
   }
   if let Some(v) = opt_hdr(
     "response-content-language",
-    extra.map(|e| e.content_language.as_str()),
+    extra.map(ObjectExtraMeta::content_language),
   ) {
     resp = resp.header("content-language", v);
   }
-  if let Some(v) = opt_hdr("response-expires", extra.map(|e| e.expires.as_str())) {
+  if let Some(v) = opt_hdr("response-expires", extra.map(ObjectExtraMeta::expires)) {
     resp = resp.header("expires", v);
   }
   resp

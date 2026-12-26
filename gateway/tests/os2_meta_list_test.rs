@@ -13,8 +13,8 @@ use anydb_obj_s3::{
 use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
   meta::{
-    MultipartPartRecord, MultipartUploadRecord, OBJ_MP_PART, ObjectExtraMeta, bucket_version_range,
-    extra_meta_key, mp_part_key, mp_upload_bucket_range, mp_upload_index_bucket_range,
+    MultipartPartRecord, MultipartUploadRecord, OBJ_MP_PART, bucket_version_range,
+    etag_bytes_from_halves, mp_part_key, mp_upload_bucket_range, mp_upload_index_bucket_range,
     mp_upload_index_key, mp_upload_key, version_meta_key,
   },
 };
@@ -397,7 +397,7 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
   let host = addr.to_string();
   let creds = (ak.as_str(), sk.as_slice());
 
-  // 1. ListObjectsV2 across 1000 objects executes 0 object_current_key reads (seed extra_meta ONLY for k0010..k0999).
+  // 1. ListObjectsV2 across 1000 objects executes 0 extra_meta_key reads (seed ObjectCurrent ONLY for k0010..k0999).
   assert_eq!(
     send_signed(addr, &host, "PUT", "/list-bkt", creds, &[], b"")
       .await
@@ -428,17 +428,16 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
   }
   for i in 10..1000_u32 {
     let key = format!("k{i:04}");
-    let ex_k = extra_meta_key(list_bid, &key);
-    let ex = ObjectExtraMeta {
-      etag_hi: 1,
-      etag_lo: i as u64,
+    let cur_k = object_current_key(list_bid, &key);
+    let cur = ObjectCurrentRecord {
+      etag: etag_bytes_from_halves(1, i as u64),
       size_byte: 5,
       updated_ms: 1_700_000_000_000 + i as u64,
-      ..ObjectExtraMeta::default()
+      ..ObjectCurrentRecord::default()
     };
-    let f = kv.shard_fence(&ex_k).expect("f");
+    let f = kv.shard_fence(&cur_k).expect("f");
     let mut txn = kv.begin(None).await.expect("txn");
-    txn.put(ex_k, icode::encode(&ex)).expect("put ex");
+    txn.put(cur_k, icode::encode(&cur)).expect("put cur");
     txn.commit(&[f], None).await.expect("commit");
   }
   let scans_before = kv.scan_call_cnt();
@@ -591,12 +590,10 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
     let rec = MultipartPartRecord {
       part_number: pn,
       size_byte: 1024,
-      etag_hi: 1,
-      etag_lo: pn as u64,
+      etag: etag_bytes_from_halves(1, pn as u64),
       crc32c: 0,
-      checksum_alg: 0,
-      checksum_b64: String::new(),
-      obj_key: String::new(),
+      checksum: None,
+      blob_coord: None,
       inline_data: vec![0x55u8; 16],
       stored_byte: 16,
       updated_ms: 1_700_000_000_000,

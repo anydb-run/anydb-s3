@@ -9,7 +9,7 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::key::object_current_key;
-use anydb_s3_gateway::{BoundS3Server, S3GatewayCfg, bind_s3_gateway};
+use anydb_s3_gateway::{BoundS3Server, S3GatewayCfg, bind_s3_gateway, checksum::SseKeyProvider};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{ListPageReq, ObjStore};
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
@@ -35,8 +35,10 @@ async fn setup_gateway() -> (
   let (tid, _owner_session, ak, sk) =
     setup_tenant_owner(&plane, "ver-org", "verorg", b"test-secret-key-version-lock").await;
   let stop = Shutdown::new();
+  let sse_provider = SseKeyProvider::with_local_master_key(1, [0x42_u8; 32]).expect("sse");
   let cfg = S3GatewayCfg {
     max_skew_secs: None,
+    sse_key_provider: Some(sse_provider),
     ..S3GatewayCfg::default()
   };
   let bound = bind_s3_gateway(

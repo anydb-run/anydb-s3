@@ -10,6 +10,7 @@ use anydb_spi_obj::{
   ObjStore, ObjStreamStore, RangeSpec, StreamGetReq,
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
+use chunk_aead::{ChunkHeader, PartSpan};
 use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::{
   buf::LocalBuf,
@@ -20,15 +21,15 @@ use hio::{
 use crate::{
   auth::{CAP_S3_READ, QueryParams, now_ms},
   checksum::{
-    open_sse_c, open_sse_c_stored_checked, parse_byte_range, parse_sse_c_headers, ssec_object_aad,
-    ssec_part_aad, verify_ssec_object_headers,
+    open_chunked_stored_checked, parse_byte_range, parse_sse_c_headers, ssec_part_aad,
+    verify_ssec_object_headers,
   },
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{ObjectExtraMeta, S3Store},
+  meta::{S3Store, SseCAlg, format_etag_bytes},
   object::{apply_object_headers, check_read_preconditions, validate_object_key},
   ssec_mp::{
-    SsecChunkSpanReq, SsecMpPartSpan, SsecObjLayout, read_range_checked_with, read_range_vec,
-    read_ssec_chunk_span, stream_ssec_chunk_span,
+    SsecChunkSpanReq, SsecObjLayout, read_range_checked_with, read_ssec_chunk_span,
+    stream_ssec_chunk_span,
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -37,7 +38,8 @@ struct SsecMpRangeReq<'a> {
   obj_key: &'a ObjKey,
   ssec_key: &'a [u8; 32],
   part_aad: &'a [u8],
-  span: &'a SsecMpPartSpan,
+  span: &'a PartSpan,
+  hdr: ChunkHeader,
   p_start: u64,
   p_end: u64,
 }
@@ -45,7 +47,7 @@ struct SsecMpRangeReq<'a> {
 struct SsecMpServeSpec {
   obj_key: ObjKey,
   upload_id: String,
-  spans: Vec<SsecMpPartSpan>,
+  spans: Vec<PartSpan>,
   bucket_id: u64,
   ssec_key: [u8; 32],
   status: StatusCode,
@@ -70,47 +72,19 @@ impl<
     read_range_checked_with(&self.obj, obj_key, off, len, "short read from object store").await
   }
 
-  async fn read_legacy_ssec_mp_part_slice(obj: &O, req: &SsecMpRangeReq<'_>) -> S3Result<Vec<u8>> {
-    let span = req.span;
-    let sealed = read_range_vec(
-      obj,
-      req.obj_key,
-      span.data_off,
-      span.stored_len,
-      "short read for legacy SSE-C part",
-    )
-    .await?;
-    let plain = open_sse_c(req.ssec_key, req.part_aad, &sealed)?;
-    let p_start = usize::try_from(req.p_start)
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "SSE-C part slice start overflow"))?;
-    let p_end = usize::try_from(req.p_end)
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "SSE-C part slice end overflow"))?;
-    plain
-      .get(p_start..=p_end)
-      .map(ToOwned::to_owned)
-      .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "SSE-C part slice out of bounds"))
-  }
-
   async fn read_ssec_mp_part_buf(
     obj: &O,
     req: &SsecMpRangeReq<'_>,
     out_buf: &mut Vec<u8>,
   ) -> S3Result<()> {
-    let span = req.span;
-    if span.chunk_plain_len == 0 {
-      let slice = Self::read_legacy_ssec_mp_part_slice(obj, req).await?;
-      out_buf.extend_from_slice(&slice);
-      return Ok(());
-    }
     read_ssec_chunk_span(
       obj,
       &SsecChunkSpanReq {
         obj_key: req.obj_key,
         ssec_key: req.ssec_key,
         aad: req.part_aad,
-        data_off: span.data_off,
-        chunk_plain_len: span.chunk_plain_len,
-        plain_len: span.plain_len,
+        data_off: req.span.data_off,
+        hdr: req.hdr,
         p_start: req.p_start,
         p_end: req.p_end,
       },
@@ -124,20 +98,14 @@ impl<
     req: &SsecMpRangeReq<'_>,
     out_tx: &ChunkTx,
   ) -> S3Result<bool> {
-    let span = req.span;
-    if span.chunk_plain_len == 0 {
-      let slice = Self::read_legacy_ssec_mp_part_slice(obj, req).await?;
-      return Ok(out_tx.send(LocalBuf::from_vec(slice)).await.is_ok());
-    }
     stream_ssec_chunk_span(
       obj,
       &SsecChunkSpanReq {
         obj_key: req.obj_key,
         ssec_key: req.ssec_key,
         aad: req.part_aad,
-        data_off: span.data_off,
-        chunk_plain_len: span.chunk_plain_len,
-        plain_len: span.plain_len,
+        data_off: req.span.data_off,
+        hdr: req.hdr,
         p_start: req.p_start,
         p_end: req.p_end,
       },
@@ -176,6 +144,7 @@ impl<
     if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
       let mut out = Vec::with_capacity(slice_len as usize);
       for span in &matching {
+        let hdr = self.load_part_chunk_header(&obj_key, span).await?;
         let p_start = start.saturating_sub(span.plain_off);
         let p_end = end.saturating_sub(span.plain_off).min(span.plain_len - 1);
         let part_aad = ssec_part_aad(bucket_id, &upload_id, span.part_num);
@@ -186,6 +155,7 @@ impl<
             ssec_key: &ssec_key,
             part_aad: &part_aad,
             span,
+            hdr,
             p_start,
             p_end,
           },
@@ -196,10 +166,16 @@ impl<
       return Ok(Response::from_vec(status, out));
     }
 
+    let mut span_hdrs = Vec::with_capacity(matching.len());
+    for span in &matching {
+      let hdr = self.load_part_chunk_header(&obj_key, span).await?;
+      span_hdrs.push((*span, hdr));
+    }
+
     let (tx, stream_body) = StreamBody::channel(8);
     let obj = self.obj.clone();
     spawn_local(async move {
-      for span in &matching {
+      for (span, hdr) in &span_hdrs {
         let p_start = start.saturating_sub(span.plain_off);
         let p_end = end.saturating_sub(span.plain_off).min(span.plain_len - 1);
         let part_aad = ssec_part_aad(bucket_id, &upload_id, span.part_num);
@@ -210,6 +186,7 @@ impl<
             ssec_key: &ssec_key,
             part_aad: &part_aad,
             span,
+            hdr: *hdr,
             p_start,
             p_end,
           },
@@ -270,29 +247,31 @@ impl<
       ));
     };
     if is_delete_marker {
-      let dm_vid = ex.as_ref().map_or("", |e| e.version_id.as_str());
-      return Ok(
-        S3Error::new(
-          S3ErrCode::MethodNotAllowed,
-          "The specified method is not allowed against this resource.",
-        )
-        .into_response(ctx.method(), ctx.head().path(), "s3-dm")
-        .header("x-amz-delete-marker", "true")
-        .header("x-amz-version-id", dm_vid.to_owned()),
-      );
+      let mut resp = S3Error::new(
+        S3ErrCode::MethodNotAllowed,
+        "The specified method is not allowed against this resource.",
+      )
+      .into_response(ctx.method(), ctx.head().path(), "s3-dm")
+      .header("x-amz-delete-marker", "true");
+      if let Some(dm_vid) = ex.as_ref().and_then(|e| {
+        e.stored_version(cur.updated_ms, cur.version_seq)
+          .format_http()
+      }) {
+        resp = resp.header("x-amz-version-id", dm_vid);
+      }
+      return Ok(resp);
     }
 
     let req_ssec = parse_sse_c_headers(ctx, false)?;
     verify_ssec_object_headers(
       req_ssec.as_ref(),
-      ex.as_ref().map_or("", |e| e.sse_c_alg.as_str()),
-      ex.as_ref().map_or("", |e| e.sse_c_key_md5.as_str()),
+      ex.as_ref().map_or(SseCAlg::None, |e| e.sse.sse_c_alg()),
+      ex.as_ref().and_then(|e| e.sse.sse_c_key_md5()),
       false,
     )?;
+    let cipher = self.resolve_read_cipher(res.resource_id, key, ex.as_ref(), req_ssec.as_ref())?;
 
-    let etag = ex
-      .as_ref()
-      .map_or_else(|| format!("{:016x}", cur.etag), ObjectExtraMeta::etag_str);
+    let etag = format_etag_bytes(&cur.etag, cur.multipart_parts);
 
     if let Some(cond_resp) = check_read_preconditions(ctx, &etag, cur.updated_ms, false)? {
       return Ok(cond_resp);
@@ -332,25 +311,25 @@ impl<
         query,
         &etag,
         cur.updated_ms,
+        cur.version_seq,
         ex.as_ref(),
       ));
     }
 
-    if let Some(ssec) = &req_ssec {
+    if let Some((dec_key, base_aad)) = cipher {
       let mut resp = if cur.placement == Placement::Inline {
-        let mp_parts = ex.as_ref().map_or(0, |e| e.multipart_parts);
-        let plain = open_sse_c_stored_checked(
-          &ssec.key,
+        let plain = open_chunked_stored_checked(
+          &dec_key,
           res.resource_id,
-          key,
-          mp_parts,
-          cur.size_byte,
+          &base_aad,
+          cur.multipart_parts,
+          Some(cur.size_byte),
           &cur.inline_data,
         )?;
         let payload = match range_bounds {
           Some((start, end)) => plain
             .get(start as usize..=end as usize)
-            .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "SSE-C slice out of bounds"))?
+            .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "encrypted slice out of bounds"))?
             .to_vec(),
           None => plain,
         };
@@ -362,18 +341,20 @@ impl<
             "missing ObjectExtraMeta for out-of-line object",
           )
         })?;
-        let obj_key = ObjKey::parse(&extra.obj_key)?;
+        let coord = extra.blob_coord.ok_or_else(|| {
+          S3Error::new(
+            S3ErrCode::InternalError,
+            "missing ScopedBlobCoord for out-of-line object",
+          )
+        })?;
+        let obj_key = coord.to_obj_key()?;
         match self
-          .probe_ssec_layout(&obj_key, extra.multipart_parts, cur.size_byte)
+          .probe_ssec_layout(&obj_key, cur.multipart_parts, cur.size_byte)
           .await?
         {
-          SsecObjLayout::Chunked {
-            chunk_plain_len,
-            plain_len,
-          } => {
-            let (start, end) = range_bounds.unwrap_or((0, plain_len.saturating_sub(1)));
-            let base_aad = ssec_object_aad(res.resource_id, key);
-            if plain_len == 0 {
+          SsecObjLayout::Chunked { hdr } => {
+            let (start, end) = range_bounds.unwrap_or((0, hdr.plain_len.saturating_sub(1)));
+            if hdr.plain_len == 0 {
               Response::from_vec(status, Vec::new())
             } else if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
               let mut payload = Vec::new();
@@ -381,11 +362,10 @@ impl<
                 &self.obj,
                 &SsecChunkSpanReq {
                   obj_key: &obj_key,
-                  ssec_key: &ssec.key,
+                  ssec_key: &dec_key,
                   aad: &base_aad,
                   data_off: 0,
-                  chunk_plain_len,
-                  plain_len,
+                  hdr,
                   p_start: start,
                   p_end: end,
                 },
@@ -396,17 +376,15 @@ impl<
             } else {
               let (tx, stream_body) = StreamBody::channel(8);
               let obj = self.obj.clone();
-              let ssec_key = ssec.key;
               spawn_local(async move {
                 if let Err(err) = stream_ssec_chunk_span(
                   &obj,
                   &SsecChunkSpanReq {
                     obj_key: &obj_key,
-                    ssec_key: &ssec_key,
+                    ssec_key: &dec_key,
                     aad: &base_aad,
                     data_off: 0,
-                    chunk_plain_len,
-                    plain_len,
+                    hdr,
                     p_start: start,
                     p_end: end,
                   },
@@ -414,7 +392,7 @@ impl<
                 )
                 .await
                 {
-                  log::error!("s3 SSE-C stream read failed: {}", err.message());
+                  log::error!("s3 encrypted stream read failed: {}", err.message());
                   tx.abort();
                 }
                 drop(tx);
@@ -430,32 +408,13 @@ impl<
                 upload_id,
                 spans,
                 bucket_id: res.resource_id,
-                ssec_key: ssec.key,
+                ssec_key: dec_key,
                 status,
                 slice_len,
                 range_bounds,
                 total_plain_len: cur.size_byte,
               })
               .await?
-          }
-          SsecObjLayout::Legacy { .. } => {
-            let sealed = self.obj.get(&obj_key).await?.data;
-            let plain = open_sse_c_stored_checked(
-              &ssec.key,
-              res.resource_id,
-              key,
-              extra.multipart_parts,
-              cur.size_byte,
-              &sealed,
-            )?;
-            let payload = match range_bounds {
-              Some((start, end)) => plain
-                .get(start as usize..=end as usize)
-                .ok_or_else(|| S3Error::new(S3ErrCode::InvalidRange, "SSE-C slice out of bounds"))?
-                .to_vec(),
-              None => plain,
-            };
-            Response::from_vec(status, payload)
           }
         }
       };
@@ -471,6 +430,7 @@ impl<
         query,
         &etag,
         cur.updated_ms,
+        cur.version_seq,
         ex.as_ref(),
       ));
     }
@@ -497,6 +457,7 @@ impl<
         query,
         &etag,
         cur.updated_ms,
+        cur.version_seq,
         ex.as_ref(),
       ));
     }
@@ -507,7 +468,13 @@ impl<
         "missing ObjectExtraMeta for out-of-line object",
       )
     })?;
-    let obj_key = ObjKey::parse(&extra.obj_key)?;
+    let coord = extra.blob_coord.ok_or_else(|| {
+      S3Error::new(
+        S3ErrCode::InternalError,
+        "missing ScopedBlobCoord for out-of-line object",
+      )
+    })?;
+    let obj_key = coord.to_obj_key()?;
     if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
       let payload = match range_bounds {
         Some((start, _end)) => {
@@ -539,6 +506,7 @@ impl<
         query,
         &etag,
         cur.updated_ms,
+        cur.version_seq,
         Some(extra),
       ));
     }
@@ -617,6 +585,7 @@ impl<
       query,
       &etag,
       cur.updated_ms,
+      cur.version_seq,
       Some(extra),
     ))
   }

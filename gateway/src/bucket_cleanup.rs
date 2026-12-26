@@ -7,7 +7,7 @@ use core::{
 };
 
 use anydb_spi_kv::{CdcSource, KeyRange, KvPair, KvStore, KvTxn};
-use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, ObjStreamStore};
+use anydb_spi_obj::{ObjErr, ObjStore, ObjStreamStore};
 
 use crate::{
   bucket_cfg::CFG_CORS_ROUTE,
@@ -462,14 +462,14 @@ impl<
           del_keys.push(p.key);
           continue;
         };
-        if !part.obj_key.is_empty() {
-          let Ok(ok) = ObjKey::parse(&part.obj_key) else {
+        if let Some(coord) = part.blob_coord {
+          let Ok(ok) = coord.to_obj_key() else {
             log::warn!(
-              "s3 discarding multipart part with invalid obj_key: bucket={} upload={} part={} key_len={}",
+              "s3 discarding multipart part with invalid blob_coord: bucket={} upload={} part={} ver={}",
               bucket_id,
               upload_id,
               part.part_number,
-              part.obj_key.len()
+              coord.ver
             );
             del_keys.push(p.key);
             continue;

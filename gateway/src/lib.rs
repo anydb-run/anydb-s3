@@ -11,6 +11,7 @@ pub mod checksum;
 pub mod error;
 mod keys;
 pub mod meta;
+mod meta_bin;
 mod multipart;
 mod multipart_complete;
 mod multipart_copy;
@@ -30,6 +31,7 @@ pub mod server;
 mod sha256_stream;
 pub mod sigv4;
 mod sigv4_chunked;
+mod sigv4_sign;
 mod ssec_copy;
 mod ssec_mp;
 mod usage_acc;
@@ -49,7 +51,9 @@ pub use server::{
   BoundS3Server, S3Gateway, S3GatewayCfg, S3GatewayHooks, bind_s3_gateway,
   bind_s3_gateway_with_hooks, serve_s3,
 };
-pub use sigv4::{SigV4SignReq, presign_sigv4_query, sign_sigv4_headers};
+pub use sigv4::{
+  SigV4PresignOpts, SigV4SignReq, presign_sigv4_query, presign_sigv4_query_with, sign_sigv4_headers,
+};
 pub use usage_quota::{
   DEFAULT_USAGE_FLUSH_THRESHOLD, DEFAULT_USAGE_HARD_CAP, NoopQuotaLease, NoopUsageSink,
   QuotaLeaseGrant, QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3QuotaLedger,

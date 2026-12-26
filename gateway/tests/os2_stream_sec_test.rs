@@ -400,7 +400,7 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     .expect("get")
     .expect("ex");
   let ex: ObjectExtraMeta = icode::decode(&ex_raw).expect("decode");
-  let ok = ObjKey::parse(&ex.obj_key).expect("ok");
+  let ok = ex.blob_coord.expect("coord").to_obj_key().expect("ok");
   assert!(obj.delete(&ok).await.expect("del"));
   obj
     .put(&ok, b"truncated", PutCond::if_absent())

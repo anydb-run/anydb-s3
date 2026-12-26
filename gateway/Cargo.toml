@@ -24,14 +24,22 @@ anydb_spi_type.workspace = true
 anydb_store.workspace = true
 anydb_tenant.workspace = true
 anydb_net.workspace = true
+aws_sigv4.workspace = true
+base64.workspace = true
+byte_wild.workspace = true
+chunk_aead.workspace = true
+civil_date.workspace = true
 crc32c_simd.workspace = true
+iam_policy.workspace = true
 icode.workspace = true
 ordkey.workspace = true
 ihash.workspace = true
+pg_bytea.workspace = true
 hio = { workspace = true, features = ["net", "http1", "srv", "tcp"] }
 hio_trait.workspace = true
 itoa.workspace = true
 log.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
@@ -39,4 +47,3 @@ anydb_mock_kv.workspace = true
 anydb_mock_obj.workspace = true
 hio = { workspace = true, features = ["mock"] }
 hmac.workspace = true
-sha2.workspace = true

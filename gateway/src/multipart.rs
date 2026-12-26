@@ -1,5 +1,6 @@
 //! S3 multipart upload lifecycle (`?uploads`, `?partNumber=&uploadId=`, abort).
 
+use anydb_base::crypto::ct_eq;
 use anydb_obj_s3::INLINE_MAX_BYTE;
 use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_spi_obj::{MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore};
@@ -11,14 +12,14 @@ use hio::srv::{Ctx, Response, StatusCode};
 use crate::{
   auth::{CAP_S3_WRITE, now_ms},
   checksum::{
-    S3ChecksumAlg, SSEC_CHUNK_BYTE, SseCustomerKey, apply_checksum_header, parse_sse_c_headers,
-    seal_sse_c_chunked, ssec_chunked_total_len, ssec_part_aad,
+    S3ChecksumAlg, SSEC_CHUNK_BYTE, apply_checksum_header, base64_encode, chunked_sealed_total_len,
+    parse_sse_c_headers, seal_sse_c_chunked, ssec_part_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, S3Store,
-    bucket_lifecycle_lock_key, cleanup_upload_key, format_etag_str, mp_part_key,
-    mp_upload_index_key, mp_upload_key, push_unique_fence, scoped_obj_key,
+    BLOB_KIND_PART, DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, S3Store,
+    ScopedBlobCoord, SseAlg, SseCAlg, bucket_lifecycle_lock_key, cleanup_upload_key,
+    format_etag_bytes, mp_part_key, mp_upload_index_key, mp_upload_key, push_unique_fence,
   },
   object::validate_object_key,
   object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget},
@@ -40,13 +41,13 @@ pub struct PartTarget<'a> {
 
 pub(crate) fn apply_sse_headers(
   mut resp: Response,
-  sse_alg: &str,
+  sse_alg: SseAlg,
   sse_kms_key_id: &str,
-  sse_c_alg: &str,
-  sse_c_key_md5: &str,
+  sse_c_alg: SseCAlg,
+  sse_c_key_md5: Option<[u8; 16]>,
 ) -> Response {
-  if !sse_alg.is_empty() {
-    resp = resp.header("x-amz-server-side-encryption", sse_alg.to_owned());
+  if !sse_alg.is_none() {
+    resp = resp.header("x-amz-server-side-encryption", sse_alg.as_header());
     if !sse_kms_key_id.is_empty() {
       resp = resp.header(
         "x-amz-server-side-encryption-aws-kms-key-id",
@@ -54,16 +55,17 @@ pub(crate) fn apply_sse_headers(
       );
     }
   }
-  if !sse_c_alg.is_empty() {
-    resp = resp
-      .header(
-        "x-amz-server-side-encryption-customer-algorithm",
-        sse_c_alg.to_owned(),
-      )
-      .header(
+  if !sse_c_alg.is_none() {
+    resp = resp.header(
+      "x-amz-server-side-encryption-customer-algorithm",
+      sse_c_alg.as_header(),
+    );
+    if let Some(md5_raw) = sse_c_key_md5 {
+      resp = resp.header(
         "x-amz-server-side-encryption-customer-key-md5",
-        sse_c_key_md5.to_owned(),
+        base64_encode(&md5_raw),
       );
+    }
   }
   resp
 }
@@ -99,48 +101,43 @@ impl<
     Ok(rec)
   }
 
-  /// Stores a single multipart part payload inline or into `ObjStore`, applying chunked SSE-C when requested.
+  /// Stores a single multipart part payload inline or into `ObjStore`, applying chunked AEAD when `cipher_key` is set.
   pub(crate) async fn store_part_payload(
     &self,
     tenant_id: TenantId,
     bucket_id: u64,
     upload_id: &str,
     part_number: u32,
-    ssec: Option<&SseCustomerKey>,
+    cipher_key: Option<&[u8; 32]>,
     data: &[u8],
-  ) -> S3Result<(Vec<u8>, String, Option<ObjKey>, u32, u64)> {
-    if let Some(sk) = ssec {
+  ) -> S3Result<(Vec<u8>, Option<ScopedBlobCoord>, Option<ObjKey>, u32, u64)> {
+    if let Some(enc_key) = cipher_key {
       let aad = ssec_part_aad(bucket_id, upload_id, part_number);
-      let est_len = ssec_chunked_total_len(data.len() as u64, SSEC_CHUNK_BYTE);
+      let est_len = chunked_sealed_total_len(data.len() as u64, SSEC_CHUNK_BYTE as u32)?;
       if est_len <= INLINE_MAX_BYTE {
-        let sealed = seal_sse_c_chunked(&sk.key, &aad, data)?;
+        let sealed = seal_sse_c_chunked(enc_key, &aad, data)?;
         let crc = crc32c(&sealed);
         let stored_len = sealed.len() as u64;
-        return Ok((sealed, String::new(), None, crc, stored_len));
+        return Ok((sealed, None, None, crc, stored_len));
       }
       let part_seq = self.plane.alloc_global(b"s3_blob").await?;
-      let ok = scoped_obj_key(
+      let coord = ScopedBlobCoord::new(
         tenant_id,
         bucket_id,
-        "mp",
+        BLOB_KIND_PART,
         &format!("{upload_id}/{part_number}"),
         part_seq,
-      )?;
+      );
+      let ok = coord.to_obj_key()?;
       let res = if est_len <= MAX_SMALL_OBJ_BYTE as u64 {
-        let sealed = seal_sse_c_chunked(&sk.key, &aad, data)?;
+        let sealed = seal_sse_c_chunked(enc_key, &aad, data)?;
         let vcrc = self.store_large_payload(&ok, &sealed).await?;
         Ok((vcrc, sealed.len() as u64))
       } else {
-        self.store_sse_c_stream(&ok, &sk.key, &aad, data).await
+        self.store_sse_c_stream(&ok, enc_key, &aad, data).await
       };
       return match res {
-        Ok((crc, stored_len)) => Ok((
-          Vec::new(),
-          ok.as_str().to_owned(),
-          Some(ok),
-          crc,
-          stored_len,
-        )),
+        Ok((crc, stored_len)) => Ok((Vec::new(), Some(coord), Some(ok), crc, stored_len)),
         Err(err) => {
           self.delete_orphan_blobs(vec![ok]).await;
           Err(err)
@@ -151,24 +148,19 @@ impl<
     let crc = crc32c(data);
     let stored_len = data.len() as u64;
     if stored_len <= INLINE_MAX_BYTE {
-      return Ok((data.to_vec(), String::new(), None, crc, stored_len));
+      return Ok((data.to_vec(), None, None, crc, stored_len));
     }
     let part_seq = self.plane.alloc_global(b"s3_blob").await?;
-    let ok = scoped_obj_key(
+    let coord = ScopedBlobCoord::new(
       tenant_id,
       bucket_id,
-      "mp",
+      BLOB_KIND_PART,
       &format!("{upload_id}/{part_number}"),
       part_seq,
-    )?;
+    );
+    let ok = coord.to_obj_key()?;
     match self.store_large_payload(&ok, data).await {
-      Ok(verified) if verified == crc => Ok((
-        Vec::new(),
-        ok.as_str().to_owned(),
-        Some(ok),
-        crc,
-        stored_len,
-      )),
+      Ok(verified) if verified == crc => Ok((Vec::new(), Some(coord), Some(ok), crc, stored_len)),
       Ok(_) => {
         self.delete_orphan_blobs(vec![ok]).await;
         Err(S3Error::new(
@@ -227,10 +219,9 @@ impl<
         Some(raw) => {
           let prev: MultipartPartRecord = icode::decode(&raw)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
-          if prev.obj_key.is_empty() {
-            None
-          } else {
-            Some(ObjKey::parse(&prev.obj_key)?)
+          match prev.blob_coord {
+            Some(coord) => Some(coord.to_obj_key()?),
+            None => None,
           }
         }
         None => None,
@@ -277,9 +268,16 @@ impl<
       None => 0,
     };
     let (sse_c_alg, sse_c_key_md5) = match &hdrs.sse_c {
-      Some(ssec) => (String::from("AES256"), ssec.key_md5_b64.clone()),
-      None => (String::new(), String::new()),
+      Some(ssec) => (SseCAlg::Aes256, Some(ssec.key_md5_raw)),
+      None => (SseCAlg::None, None),
     };
+    let (_, eff_kms_key_id, sse_env) = self.prepare_write_sse(
+      res.resource_id,
+      key,
+      hdrs.sse_c.as_ref(),
+      hdrs.sse_alg,
+      &hdrs.sse_kms_key_id,
+    )?;
 
     let id = self.plane.alloc_global(b"s3_upload").await?;
     let upload_id = format!("{id:016x}");
@@ -295,15 +293,16 @@ impl<
       content_language: hdrs.content_language,
       expires: hdrs.expires,
       checksum_alg,
-      sse_alg: hdrs.sse_alg.clone(),
-      sse_kms_key_id: hdrs.sse_kms_key_id.clone(),
-      sse_c_alg: sse_c_alg.clone(),
-      sse_c_key_md5: sse_c_key_md5.clone(),
+      sse_alg: hdrs.sse_alg,
+      sse_kms_key_id: eff_kms_key_id.clone(),
+      sse_c_alg,
+      sse_c_key_md5,
       retention_mode: hdrs.retention_mode,
       retain_until_ms: hdrs.retain_until_ms,
       legal_hold: hdrs.legal_hold,
       tags: hdrs.tags,
       created_ms: now,
+      sse_env,
     };
     let kv = self.plane.store();
     let ukey = mp_upload_key(res.resource_id, &upload_id);
@@ -360,10 +359,10 @@ impl<
       .body(xml.into_bytes());
     Ok(apply_sse_headers(
       resp,
-      &hdrs.sse_alg,
-      &hdrs.sse_kms_key_id,
-      &sse_c_alg,
-      &sse_c_key_md5,
+      hdrs.sse_alg,
+      &eff_kms_key_id,
+      sse_c_alg,
+      sse_c_key_md5,
     ))
   }
 
@@ -419,20 +418,23 @@ impl<
     let up = self.load_upload(bucket_id, upload_id, key).await?;
 
     let req_ssec = parse_sse_c_headers(ctx, false)?;
-    let ssec_key = if !up.sse_c_alg.is_empty() {
+    let part_enc_key: Option<[u8; 32]> = if !up.sse_c_alg.is_none() {
       let ssec = req_ssec.as_ref().ok_or_else(|| {
         S3Error::new(
           S3ErrCode::InvalidRequest,
           "SSE-C headers required for encrypted multipart upload",
         )
       })?;
-      if ssec.key_md5_b64 != up.sse_c_key_md5 {
+      let matches = up
+        .sse_c_key_md5
+        .is_some_and(|exp| ct_eq(&ssec.key_md5_raw, &exp));
+      if !matches {
         return Err(S3Error::new(
           S3ErrCode::InvalidArgument,
           "SSE-C key does not match CreateMultipartUpload",
         ));
       }
-      Some(ssec)
+      Some(ssec.key)
     } else {
       if req_ssec.is_some() {
         return Err(S3Error::new(
@@ -440,11 +442,27 @@ impl<
           "SSE-C headers cannot be added to an unencrypted multipart upload",
         ));
       }
-      None
+      if !up.sse_alg.is_none() {
+        let dek = self.sse_provider.borrow().unwrap_dek(
+          bucket_id,
+          key,
+          up.sse_alg,
+          &up.sse_kms_key_id,
+          &up.sse_env,
+        )?;
+        Some(*dek.as_bytes())
+      } else {
+        None
+      }
     };
 
-    let part_aad = ssec_key.map(|_| ssec_part_aad(bucket_id, upload_id, part_number));
-    let ssec_arg = ssec_key.zip(part_aad.as_deref());
+    let part_aad = part_enc_key
+      .as_ref()
+      .map(|_| ssec_part_aad(bucket_id, upload_id, part_number));
+    let cipher_arg = part_enc_key
+      .as_ref()
+      .zip(part_aad.as_ref())
+      .map(|(k, a)| (k, a.as_slice()));
     let ingested = self
       .ingest_payload_stream(
         ctx,
@@ -455,82 +473,63 @@ impl<
             upload_id,
             part_number,
           },
-          ssec: ssec_arg,
+          cipher: cipher_arg,
           quota: None,
         },
         payload,
       )
       .await?;
 
-    let (
-      inline_data,
-      obj_key_str,
-      new_ok,
-      crc,
-      size_byte,
-      stored_byte,
-      etag_hi,
-      etag_lo,
-      csum_alg,
-      csum_b64,
-    ) = match ingested {
-      IngestedPayload::Inline {
-        data,
-        crc32c,
-        plain_size,
-        stored_size,
-        etag_hi,
-        etag_lo,
-        checksum_alg,
-        checksum_b64,
-        ..
-      } => (
-        data,
-        String::new(),
-        None,
-        crc32c,
-        plain_size,
-        stored_size,
-        etag_hi,
-        etag_lo,
-        checksum_alg,
-        checksum_b64,
-      ),
-      IngestedPayload::OutOfLine {
-        obj_key,
-        crc32c,
-        plain_size,
-        stored_size,
-        etag_hi,
-        etag_lo,
-        checksum_alg,
-        checksum_b64,
-        ..
-      } => (
-        Vec::new(),
-        obj_key.as_str().to_owned(),
-        Some(obj_key),
-        crc32c,
-        plain_size,
-        stored_size,
-        etag_hi,
-        etag_lo,
-        checksum_alg,
-        checksum_b64,
-      ),
-    };
-    let etag_str = format_etag_str(etag_hi, etag_lo, 0);
+    let (inline_data, blob_coord, new_ok, crc, size_byte, stored_byte, etag, checksum) =
+      match ingested {
+        IngestedPayload::Inline {
+          data,
+          crc32c,
+          plain_size,
+          stored_size,
+          etag,
+          checksum,
+          ..
+        } => (
+          data,
+          None,
+          None,
+          crc32c,
+          plain_size,
+          stored_size,
+          etag,
+          checksum,
+        ),
+        IngestedPayload::OutOfLine {
+          coord,
+          obj_key,
+          crc32c,
+          plain_size,
+          stored_size,
+          etag,
+          checksum,
+          ..
+        } => (
+          Vec::new(),
+          Some(coord),
+          Some(obj_key),
+          crc32c,
+          plain_size,
+          stored_size,
+          etag,
+          checksum,
+        ),
+      };
+    let etag_str = format_etag_bytes(&etag, 0);
 
     let now = now_ms();
     let part_rec = MultipartPartRecord {
       part_number,
       size_byte,
-      etag_hi,
-      etag_lo,
+      etag,
       crc32c: crc,
-      checksum_alg: csum_alg,
-      checksum_b64: csum_b64.clone(),
-      obj_key: obj_key_str,
+      checksum,
+      blob_coord,
       inline_data,
       stored_byte,
       updated_ms: now,
@@ -545,13 +544,13 @@ impl<
           self.delete_orphan_blobs(vec![ok]).await;
         }
         let mut resp = Response::new(StatusCode::OK).header("etag", format!("\"{etag_str}\""));
-        resp = apply_checksum_header(resp, csum_alg, &csum_b64);
+        resp = apply_checksum_header(resp, checksum);
         Ok(apply_sse_headers(
           resp,
-          &up.sse_alg,
+          up.sse_alg,
           &up.sse_kms_key_id,
-          &up.sse_c_alg,
-          &up.sse_c_key_md5,
+          up.sse_c_alg,
+          up.sse_c_key_md5,
         ))
       }
       Err(err) => {

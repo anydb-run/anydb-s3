@@ -16,7 +16,7 @@ use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
   bucket_cfg::{BucketVersioningState, CFG_QUOTA, CFG_VERSIONING},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{ObjectVersionMeta, S3Store, bucket_cfg_key, version_meta_bucket_range},
+  meta::{S3Store, VersionListEntry, bucket_cfg_key, version_list_bucket_range},
   usage_quota::{
     QuotaReservation, QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageAccumulator,
     S3UsageBucketKey, S3UsageCounters, S3UsageSink,
@@ -116,7 +116,7 @@ impl<
           lower = last;
         }
       } else {
-        let (mut lower, upper) = version_meta_bucket_range(bucket_id);
+        let (mut lower, upper) = version_list_bucket_range(bucket_id);
         loop {
           if lower >= upper {
             break;
@@ -131,10 +131,10 @@ impl<
           let mut last = Vec::new();
           for pair in batch {
             last = pair.key.clone();
-            let vm: ObjectVersionMeta = icode::decode(&pair.val)
-              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
-            if !vm.is_delete_marker {
-              bytes = bytes.saturating_add(vm.size_byte);
+            let entry: VersionListEntry = icode::decode(&pair.val)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
+            if !entry.is_delete_marker() {
+              bytes = bytes.saturating_add(entry.size_byte);
               objs = objs.saturating_add(1);
             }
           }

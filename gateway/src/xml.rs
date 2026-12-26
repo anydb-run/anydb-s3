@@ -79,7 +79,7 @@ pub fn unescape_xml(raw: &str) -> String {
 
 /// Converts Unix seconds to UTC `(year, month, day, hour, minute, second, weekday)`.
 ///
-/// Uses Howard Hinnant's civil-from-days algorithm (`weekday`: `0` = Sunday .. `6` = Saturday).
+/// Uses `civil_date::civil_from_days` (`weekday`: `0` = Sunday .. `6` = Saturday).
 #[must_use]
 pub fn utc_components_from_secs(secs: i64) -> (i64, u8, u8, u8, u8, u8, u8) {
   let days = secs.div_euclid(86_400);
@@ -88,18 +88,8 @@ pub fn utc_components_from_secs(secs: i64) -> (i64, u8, u8, u8, u8, u8, u8) {
   let minute = ((rem % 3_600) / 60) as u8;
   let second = (rem % 60) as u8;
   let weekday = (days + 4).rem_euclid(7) as u8;
-
-  let z = days + 719_468;
-  let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-  let doe = (z - era * 146_097) as u64;
-  let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-  let y = (yoe as i64) + era * 400;
-  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  let mp = (5 * doy + 2) / 153;
-  let d = doy - (153 * mp + 2) / 5 + 1;
-  let m = if mp < 10 { mp + 3 } else { mp - 9 };
-  let year = y + i64::from(m <= 2);
-  (year, m as u8, d as u8, hour, minute, second, weekday)
+  let (year, month, day) = civil_date::civil_from_days(days);
+  (year, month, day, hour, minute, second, weekday)
 }
 
 /// Converts UTC `(year, month, day, hour, minute, second)` to Unix seconds.
@@ -112,33 +102,16 @@ pub fn unix_secs_from_utc(
   minute: u8,
   second: u8,
 ) -> Option<i64> {
-  if !(1..=12).contains(&month)
-    || !(1..=31).contains(&day)
-    || hour > 23
-    || minute > 59
-    || second > 59
-  {
+  if !(1..=12).contains(&month) || day == 0 || hour > 23 || minute > 59 || second > 59 {
     return None;
   }
-  let max_day = match month {
-    4 | 6 | 9 | 11 => 30,
-    2 => {
-      let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-      if leap { 29 } else { 28 }
-    }
-    _ => 31,
-  };
-  if day > max_day {
+  if day > civil_date::days_in_month(year, month) {
     return None;
   }
-  let y = year - i64::from(month <= 2);
-  let era = if y >= 0 { y } else { y - 399 } / 400;
-  let yoe = (y - era * 400) as u64;
-  let m = u64::from(month);
-  let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  let days = era * 146_097 + (doe as i64) - 719_468;
-  Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
+  let days = civil_date::days_from_civil(year, month, day);
+  let day_secs = days.checked_mul(86_400)?;
+  let tod = i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
+  day_secs.checked_add(tod)
 }
 
 /// Formats epoch milliseconds as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.000Z`).

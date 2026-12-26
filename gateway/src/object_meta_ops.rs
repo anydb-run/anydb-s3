@@ -13,7 +13,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     ObjectExtraMeta, ObjectVersionMeta, RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE,
-    S3Store, extra_meta_key, format_etag_str, push_unique_fence, version_meta_key,
+    S3Store, extra_meta_key, format_etag_bytes, push_unique_fence, version_meta_key,
   },
   object::validate_object_key,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -79,7 +79,7 @@ impl<
     key: &str,
     version_id: Option<&str>,
     mut f: F,
-  ) -> S3Result<ObjectExtraMeta>
+  ) -> S3Result<(ObjectExtraMeta, Option<String>)>
   where
     F: FnMut(&mut ObjectExtraMeta) -> S3Result<()>,
   {
@@ -91,7 +91,7 @@ impl<
     for _attempt in 0..MAX_CONFLICT_RETRIES {
       let mut txn = kv.begin(None).await?;
       let mut fence_li = Vec::new();
-      let step_res: S3Result<(String, ObjectExtraMeta)> = async {
+      let step_res: S3Result<(ObjectExtraMeta, Option<String>)> = async {
         let cur_opt = match txn.get(&cur_key, None).await? {
           Some(raw) => Some(
             icode::decode::<ObjectCurrentRecord>(&raw)
@@ -102,7 +102,7 @@ impl<
         let stored_vid = match version_id {
           Some(vid) => vid.to_owned(),
           None => {
-            if cur_opt.is_none() {
+            let Some(cur) = cur_opt.as_ref() else {
               if Self::latest_is_delete_marker_in_txn(&txn, bucket_id, key)
                 .await?
                 .is_some()
@@ -113,16 +113,13 @@ impl<
                 ));
               }
               return Err(S3Error::new(S3ErrCode::NoSuchKey, "object does not exist"));
-            }
+            };
             match txn.get(&ex_key, None).await? {
               Some(raw) => {
                 let ex: ObjectExtraMeta = icode::decode(&raw)
                   .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
-                if ex.version_id.is_empty() {
-                  String::from("null")
-                } else {
-                  ex.version_id
-                }
+                ex.stored_version(cur.updated_ms, cur.version_seq)
+                  .storage_key_id()
               }
               None => String::from("null"),
             }
@@ -142,14 +139,16 @@ impl<
         };
         let mut vm: ObjectVersionMeta = icode::decode(&raw_vm)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
-        if vm.is_delete_marker {
+        if vm.is_delete_marker() {
           return Err(S3Error::new(
             S3ErrCode::MethodNotAllowed,
             "method not allowed against delete marker",
           ));
         }
 
-        f(&mut vm.extra)?;
+        let mut extra = vm.take_hydrated_extra();
+        f(&mut extra)?;
+        vm.set_stripped_extra(extra.clone());
 
         push_unique_fence(kv, &mut fence_li, &vm_key)?;
         txn.put(vm_key, icode::encode(&vm))?;
@@ -158,13 +157,13 @@ impl<
         {
           push_unique_fence(kv, &mut fence_li, &cur_key)?;
           push_unique_fence(kv, &mut fence_li, &ex_key)?;
-          txn.put(ex_key.clone(), icode::encode(&vm.extra))?;
+          txn.put(ex_key.clone(), icode::encode(&extra))?;
         }
-        Ok((vm.extra.version_id.clone(), vm.extra))
+        Ok((extra, vm.stored_version().format_http()))
       }
       .await;
 
-      let (_vid, out_extra) = match step_res {
+      let out_extra = match step_res {
         Ok(v) => v,
         Err(err) => {
           let _ = txn.rollback().await;
@@ -218,12 +217,16 @@ impl<
     let target = self
       .resolve_target_version(res.resource_id, key, version_id)
       .await?;
-    let xml = render_tagging_xml(&target.extra.tags);
+    let xml = render_tagging_xml(target.extra.tags());
     let mut resp = Response::new(StatusCode::OK)
       .header("content-type", "application/xml")
       .body(xml.into_bytes());
-    if !target.extra.version_id.is_empty() {
-      resp = resp.header("x-amz-version-id", target.extra.version_id);
+    if let Some(vid) = target
+      .extra
+      .stored_version(target.cur.updated_ms, target.cur.version_seq)
+      .format_http()
+    {
+      resp = resp.header("x-amz-version-id", vid);
     }
     Ok(resp)
   }
@@ -256,15 +259,15 @@ impl<
       )
       .await?;
     let tags = parse_tagging_xml(body)?;
-    let updated = self
+    let (_updated, ver_opt) = self
       .mutate_object_extra_in_txn(res.resource_id, key, version_id, |extra| {
-        extra.tags = tags.clone();
+        extra.set_tags(tags.clone());
         Ok(())
       })
       .await?;
     let mut resp = Response::new(StatusCode::OK);
-    if !updated.version_id.is_empty() {
-      resp = resp.header("x-amz-version-id", updated.version_id);
+    if let Some(vid) = ver_opt {
+      resp = resp.header("x-amz-version-id", vid);
     }
     Ok(resp)
   }
@@ -293,15 +296,15 @@ impl<
         CapMask::from_raw(CAP_S3_WRITE),
       )
       .await?;
-    let updated = self
+    let (_updated, ver_opt) = self
       .mutate_object_extra_in_txn(res.resource_id, key, version_id, |extra| {
-        extra.tags.clear();
+        extra.set_tags(Vec::new());
         Ok(())
       })
       .await?;
     let mut resp = Response::new(StatusCode::NO_CONTENT);
-    if !updated.version_id.is_empty() {
-      resp = resp.header("x-amz-version-id", updated.version_id);
+    if let Some(vid) = ver_opt {
+      resp = resp.header("x-amz-version-id", vid);
     }
     Ok(resp)
   }
@@ -328,13 +331,16 @@ impl<
     let target = self
       .resolve_target_version(res.resource_id, key, query.get("versionId"))
       .await?;
-    if target.extra.retention_mode == RETENTION_NONE {
+    if target.extra.retention_mode() == RETENTION_NONE {
       return Err(S3Error::new(
         S3ErrCode::ObjectLockConfigurationNotFoundError,
         "object does not have a retention configuration",
       ));
     }
-    let xml = render_retention_xml(target.extra.retention_mode, target.extra.retain_until_ms);
+    let xml = render_retention_xml(
+      target.extra.retention_mode(),
+      target.extra.retain_until_ms(),
+    );
     Ok(
       Response::new(StatusCode::OK)
         .header("content-type", "application/xml")
@@ -377,8 +383,8 @@ impl<
     }
     self
       .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
-        let ex_mode = extra.retention_mode;
-        let ex_until = extra.retain_until_ms;
+        let ex_mode = extra.retention_mode();
+        let ex_until = extra.retain_until_ms();
         if ex_until > now {
           if ex_mode == RETENTION_COMPLIANCE
             && (new_mode != RETENTION_COMPLIANCE || new_until < ex_until)
@@ -398,8 +404,7 @@ impl<
             ));
           }
         }
-        extra.retention_mode = new_mode;
-        extra.retain_until_ms = new_until;
+        extra.set_retention(new_mode, new_until);
         Ok(())
       })
       .await?;
@@ -428,7 +433,7 @@ impl<
     let target = self
       .resolve_target_version(res.resource_id, key, query.get("versionId"))
       .await?;
-    let xml = render_legal_hold_xml(target.extra.legal_hold);
+    let xml = render_legal_hold_xml(target.extra.legal_hold());
     Ok(
       Response::new(StatusCode::OK)
         .header("content-type", "application/xml")
@@ -459,7 +464,7 @@ impl<
     let hold = parse_legal_hold_xml(body)?;
     self
       .mutate_object_extra_in_txn(res.resource_id, key, query.get("versionId"), |extra| {
-        extra.legal_hold = hold;
+        extra.set_legal_hold(hold);
         Ok(())
       })
       .await?;
@@ -487,31 +492,27 @@ impl<
     let target = self
       .resolve_target_version(res.resource_id, key, version_id)
       .await?;
-    let parts_cnt = target.extra.multipart_parts;
-    let etag_hi = target.extra.etag_hi;
-    let etag_lo = target.extra.etag_lo;
-    let etag_str = if etag_hi != 0 || etag_lo != 0 {
-      format_etag_str(etag_hi, etag_lo, parts_cnt)
-    } else {
-      format!("{:016x}{:016x}", target.cur.etag, 0u64)
-    };
-    let checksum_pair = (target.extra.checksum_alg != 0 && !target.extra.checksum_b64.is_empty())
-      .then(|| {
-        let tag = match target.extra.checksum_alg {
-          1 => "ChecksumCRC32",
-          2 => "ChecksumCRC32C",
-          3 => "ChecksumSHA1",
-          _ => "ChecksumSHA256",
-        };
-        (tag, target.extra.checksum_b64.as_str())
-      });
+    let parts_cnt = target.cur.multipart_parts;
+    let etag_str = format_etag_bytes(&target.cur.etag, parts_cnt);
+    let checksum_storage = target
+      .extra
+      .checksum
+      .as_ref()
+      .map(|c| (c.xml_tag(), c.to_base64()));
+    let checksum_pair = checksum_storage
+      .as_ref()
+      .map(|(tag, b64)| (*tag, b64.as_str()));
     let xml = render_object_attributes(&etag_str, target.cur.size_byte, checksum_pair, parts_cnt);
     let mut resp = Response::new(StatusCode::OK)
       .header("content-type", "application/xml")
       .header("last-modified", format_http_date_ms(target.cur.updated_ms))
       .body(xml.into_bytes());
-    if !target.extra.version_id.is_empty() {
-      resp = resp.header("x-amz-version-id", target.extra.version_id);
+    if let Some(vid) = target
+      .extra
+      .stored_version(target.cur.updated_ms, target.cur.version_seq)
+      .format_http()
+    {
+      resp = resp.header("x-amz-version-id", vid);
     }
     Ok(resp)
   }

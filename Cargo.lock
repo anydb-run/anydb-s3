@@ -270,15 +270,22 @@ dependencies = [
  "anydb_spi_type",
  "anydb_store",
  "anydb_tenant",
+ "aws_sigv4",
+ "base64",
+ "byte_wild",
+ "chunk_aead",
+ "civil_date",
  "crc32c_simd",
  "hio",
  "hio_trait",
  "hmac",
+ "iam_policy",
  "icode",
  "ihash",
  "itoa",
  "log",
  "ordkey",
+ "pg_bytea",
  "sha2",
  "thiserror",
 ]
@@ -418,6 +425,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "aws_sigv4"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "civil_date",
+ "crc32c_simd",
+ "crc32fast",
+ "hmac",
+ "pg_bytea",
+ "sha2",
+ "subtle",
+ "thiserror",
+]
+
+[[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "bigdecimal"
 version = "0.4.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -522,6 +550,20 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "chunk_aead"
+version = "0.1.0"
+dependencies = [
+ "crc32c_simd",
+ "ring",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "civil_date"
+version = "0.1.0"
 
 [[package]]
 name = "cmov"
@@ -1262,6 +1304,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "typenum",
+]
+
+[[package]]
+name = "iam_policy"
+version = "0.1.0"
+dependencies = [
+ "byte_wild",
+ "ihash",
+ "thiserror",
 ]
 
 [[package]]

@@ -20,10 +20,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, bind_s3_gateway,
-  checksum::{
-    SsecChunkCoalescer, base64_encode, open_sse_c_stored, seal_sse_c, ssec_object_aad,
-    ssec_part_aad,
-  },
+  checksum::{base64_encode, open_sse_c_stored, ssec_object_aad, ssec_part_aad},
   meta::{DEFAULT_BUCKET_NS, MultipartPartRecord, mp_part_range, push_unique_fence},
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
@@ -33,6 +30,9 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{EngineId, EngineMask, Epoch, TenantId};
 use anydb_tenant::TenantPlane;
+use chunk_aead::{
+  AeadAlg, CHUNK_HDR_LEN, CHUNK_MAGIC, ChunkCfg, ChunkCoalescer, seal_chunked_into,
+};
 use common::{send_signed, setup_tenant_owner, xml_tag};
 use hio::spawn_local;
 use icode::{decode as icode_decode, encode as icode_encode};
@@ -69,7 +69,7 @@ impl ObjStore for IntegrityFaultObjStore {
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
     let mut bytes = self.inner.range_read(key, range).await?;
-    if self.short_peek_4_bytes.get() && range.off == 0 && range.len == 20 {
+    if self.short_peek_4_bytes.get() && range.off == 0 && range.len == CHUNK_HDR_LEN as u32 {
       bytes.truncate(4);
       return Ok(bytes);
     }
@@ -79,10 +79,10 @@ impl ObjStore for IntegrityFaultObjStore {
     }
     if let Some(fake_len) = self.tamper_ssec_plain_len.get()
       && range.off == 0
-      && bytes.len() >= 20
-      && bytes.starts_with(b"SSECCK01")
+      && bytes.len() >= CHUNK_HDR_LEN
+      && bytes.starts_with(CHUNK_MAGIC)
     {
-      bytes[12..20].copy_from_slice(&fake_len.to_be_bytes());
+      bytes[16..24].copy_from_slice(&fake_len.to_be_bytes());
     }
     Ok(bytes)
   }
@@ -269,19 +269,23 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   assert_eq!(part_pairs.len(), 1);
   let pair = &part_pairs[0];
   let mut part_rec: MultipartPartRecord = icode_decode(&pair.val).expect("decode part");
-  let chunk_32k = 32 * 1024_usize;
-  let mut repacked = Vec::with_capacity(part_payload.len() + 20 + 8 * 48);
-  repacked.extend_from_slice(b"SSECCK01");
-  repacked.extend_from_slice(&(chunk_32k as u32).to_be_bytes());
-  repacked.extend_from_slice(&(part_payload.len() as u64).to_be_bytes());
+  let chunk_32k = 32 * 1024_u32;
+  let mut repacked = Vec::new();
   let part_aad = ssec_part_aad(bucket_id, &uid_ssec, 1);
-  for (idx, chunk) in part_payload.chunks(chunk_32k).enumerate() {
-    let mut chunk_aad = Vec::with_capacity(part_aad.len() + 8);
-    chunk_aad.extend_from_slice(&part_aad);
-    chunk_aad.extend_from_slice(&(idx as u64).to_be_bytes());
-    repacked.extend_from_slice(&seal_sse_c(&ssec_key, &chunk_aad, chunk).expect("seal"));
-  }
-  let part_ok = ObjKey::parse(&part_rec.obj_key).expect("part ok");
+  seal_chunked_into(
+    AeadAlg::Aes256Gcm,
+    chunk_32k,
+    &ssec_key,
+    &part_aad,
+    &part_payload,
+    &mut repacked,
+  )
+  .expect("seal");
+  let part_ok = part_rec
+    .blob_coord
+    .expect("part coord")
+    .to_obj_key()
+    .expect("part ok");
   assert!(obj.delete(&part_ok).await.expect("del old part"));
   let _ = obj
     .put(&part_ok, &repacked, PutCond::if_absent())
@@ -645,14 +649,18 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
 
 #[hio::test]
 async fn ar52_02_coalescer_bounded_4mib_and_store_sse_c_stream_coalesced() {
-  // 1. Feed a single 4 MiB slice into `SsecChunkCoalescer` and verify bounded peak buffers.
+  // 1. Feed a single 4 MiB slice into `ChunkCoalescer` and verify exact 256 KiB output capacities.
   let plain_4m: Vec<u8> = (0..(4 * 1024 * 1024_usize))
     .map(|i| ((i * 17 + 9) & 0xff) as u8)
     .collect();
   let key = [0x5a_u8; 32];
   let aad = ssec_object_aad(42, "bounded.bin");
-  let cap_limit = DEFAULT_CHUNK_BYTE + 64 * 1024 + 64;
-  let mut coalescer = SsecChunkCoalescer::new(Some((key, aad)), plain_4m.len() as u64);
+  let mut coalescer = ChunkCoalescer::new(
+    ChunkCfg::default(),
+    Some((&key, &aad)),
+    plain_4m.len() as u64,
+  )
+  .expect("coalescer");
   let mut sealed_all = Vec::new();
   let mut off = 0usize;
   while off < plain_4m.len() {
@@ -661,23 +669,21 @@ async fn ar52_02_coalescer_bounded_4mib_and_store_sse_c_stream_coalesced() {
       .expect("push_plain_step");
     assert!(n > 0);
     off += n;
-    assert!(coalescer.out_buf_len() <= cap_limit);
-    assert!(coalescer.out_buf_cap() <= cap_limit);
-    assert!(coalescer.plain_buf_len() <= 64 * 1024);
+    assert!(coalescer.queued_plain_total() <= plain_4m.len() as u64);
     while let Some(chunk) = coalescer.pop_ready_chunk() {
-      assert!(chunk.len() <= DEFAULT_CHUNK_BYTE);
-      assert!(coalescer.out_buf_len() <= cap_limit);
-      assert!(coalescer.out_buf_cap() <= cap_limit);
+      assert_eq!(chunk.len(), DEFAULT_CHUNK_BYTE);
+      assert_eq!(chunk.capacity(), DEFAULT_CHUNK_BYTE);
       sealed_all.extend_from_slice(&chunk);
     }
   }
   coalescer.finish().expect("finish");
   while let Some(chunk) = coalescer.pop_ready_chunk() {
+    assert!(chunk.len() <= DEFAULT_CHUNK_BYTE);
     sealed_all.extend_from_slice(&chunk);
   }
-  let (_crc, p_tot, s_tot) = coalescer.into_stats();
-  assert_eq!(p_tot, plain_4m.len() as u64);
-  assert_eq!(s_tot, sealed_all.len() as u64);
+  let stats = coalescer.into_stats();
+  assert_eq!(stats.plain_total, plain_4m.len() as u64);
+  assert_eq!(stats.stored_total, sealed_all.len() as u64);
   assert_eq!(
     open_sse_c_stored(&key, 42, "bounded.bin", 0, &sealed_all).expect("decrypt"),
     plain_4m

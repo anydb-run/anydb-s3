@@ -116,9 +116,9 @@ pub fn percent_decode(raw: &str) -> S3Result<String> {
           "truncated percent escape",
         ));
       };
-      let hi_val = hex_nibble(hi)
+      let hi_val = pg_bytea::hex_digit(hi)
         .ok_or_else(|| S3Error::new(S3ErrCode::InvalidUri, "invalid hex in percent escape"))?;
-      let lo_val = hex_nibble(lo)
+      let lo_val = pg_bytea::hex_digit(lo)
         .ok_or_else(|| S3Error::new(S3ErrCode::InvalidUri, "invalid hex in percent escape"))?;
       out.push((hi_val << 4) | lo_val);
       idx += 3;
@@ -149,16 +149,6 @@ pub fn uri_encode(raw: &str, encode_slash: bool) -> String {
     }
   }
   out
-}
-
-#[inline]
-const fn hex_nibble(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
 }
 
 /// Strips `:port` from an HTTP `Host` header, preserving IPv6 bracketed addresses.
@@ -305,18 +295,19 @@ pub fn encode_s3_access_key(tenant_id: TenantId, seq: u32) -> String {
 /// Decodes a self-routing S3 Access Key ID (`AK<32hex>` or `<32hex>`) and validates its checksum.
 #[must_use]
 pub fn decode_s3_access_key(raw: &str) -> Option<AccessKeyId> {
-  let hex_part = raw
-    .strip_prefix("AK")
-    .or_else(|| raw.strip_prefix("ak"))
-    .unwrap_or(raw);
+  let hex_part = if let Some(rest) = raw.strip_prefix("AK").or_else(|| raw.strip_prefix("ak")) {
+    rest
+  } else {
+    raw
+  };
   if hex_part.len() != anydb_tenant::ACCESS_KEY_LEN * 2 {
     return None;
   }
   let mut bytes = [0u8; anydb_tenant::ACCESS_KEY_LEN];
   let raw_bytes = hex_part.as_bytes();
   for (idx, dst) in bytes.iter_mut().enumerate() {
-    let hi = hex_nibble(raw_bytes[idx * 2])?;
-    let lo = hex_nibble(raw_bytes[idx * 2 + 1])?;
+    let hi = pg_bytea::hex_digit(raw_bytes[idx * 2])?;
+    let lo = pg_bytea::hex_digit(raw_bytes[idx * 2 + 1])?;
     *dst = (hi << 4) | lo;
   }
   AccessKeyId::from_raw(&bytes)

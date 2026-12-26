@@ -17,9 +17,10 @@ use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, S3QuotaLedger, S3Store, S3UsageAccumulator, bind_s3_gateway,
   error::S3ErrCode,
   meta::{
-    MultipartPartRecord, MultipartUploadRecord, cleanup_bucket_all_range, cleanup_bucket_key,
-    cleanup_upload_all_range, cleanup_upload_key, mp_part_key, mp_part_range,
-    mp_upload_index_bucket_range, mp_upload_index_key, mp_upload_key, push_unique_fence,
+    BLOB_KIND_PART, MultipartPartRecord, MultipartUploadRecord, ScopedBlobCoord,
+    cleanup_bucket_all_range, cleanup_bucket_key, cleanup_upload_all_range, cleanup_upload_key,
+    mp_part_key, mp_part_range, mp_upload_index_bucket_range, mp_upload_index_key, mp_upload_key,
+    push_unique_fence,
   },
 };
 use anydb_spi_kv::{
@@ -30,7 +31,7 @@ use anydb_spi_obj::{
   ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
   PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
-use anydb_spi_type::{DeadlineMs, EngineMask, Epoch, HlcTs};
+use anydb_spi_type::{DeadlineMs, EngineMask, Epoch, HlcTs, TenantId};
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner, xml_tag};
 use hio::{
@@ -69,7 +70,7 @@ macro_rules! mem_store {
   }};
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct FailDeleteObjStore {
   inner: MemObjStore,
   recorded_puts: Rc<RefCell<Vec<String>>>,
@@ -80,13 +81,7 @@ struct FailDeleteObjStore {
 
 impl FailDeleteObjStore {
   fn new() -> Self {
-    Self {
-      inner: MemObjStore::new(),
-      recorded_puts: Rc::new(RefCell::new(Vec::new())),
-      fail_key_substr: Rc::new(RefCell::new(None)),
-      delete_calls: Rc::new(Cell::new(0)),
-      pause_gate: Rc::new(RefCell::new(None)),
-    }
+    Self::default()
   }
   fn should_fail(&self, key: &ObjKey) -> bool {
     self
@@ -162,7 +157,7 @@ impl ObjStreamStore for FailDeleteObjStore {
   }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct FailScanKvStore {
   inner: MemKvStore,
   fail_on_nth_scan: Rc<Cell<usize>>,
@@ -172,12 +167,7 @@ struct FailScanKvStore {
 
 impl FailScanKvStore {
   fn new() -> Self {
-    Self {
-      inner: MemKvStore::new(),
-      fail_on_nth_scan: Rc::new(Cell::new(0)),
-      fail_prefix: Rc::new(RefCell::new(Vec::new())),
-      scan_starts: Rc::new(RefCell::new(Vec::new())),
-    }
+    Self::default()
   }
 }
 
@@ -298,8 +288,8 @@ async fn bound_server_early_exit_without_stop_trigger_wakes_sweep_task() {
   );
   sleep(Duration::from_millis(20)).await;
   flag.set();
-  let res = timeout(Duration::from_millis(500), srv).await;
-  res
+  timeout(Duration::from_millis(500), srv)
+    .await
     .expect("serve exit 500ms")
     .expect("no panic")
     .expect("no io err");
@@ -331,13 +321,18 @@ async fn put_kv_batches<B: KvStore>(kv: &B, mut items: Vec<(Vec<u8>, Vec<u8>)>) 
   }
 }
 
-fn part_rec_val(part_number: u32, obj_key: &str) -> Vec<u8> {
-  let rec = MultipartPartRecord {
-    part_number,
-    obj_key: obj_key.to_owned(),
-    ..Default::default()
+macro_rules! pcoord {
+  ($b:expr, $k:expr) => {
+    ScopedBlobCoord::new(TenantId::ROOT, $b, BLOB_KIND_PART, $k, 1)
   };
-  icode::encode(&rec)
+}
+
+fn part_rec_val(part_number: u32, coord: Option<ScopedBlobCoord>) -> Vec<u8> {
+  icode::encode(&MultipartPartRecord {
+    part_number,
+    blob_coord: coord,
+    ..Default::default()
+  })
 }
 
 async fn kv_get<B: KvStore>(kv: &B, key: &[u8]) -> Option<Vec<u8>> {
@@ -350,25 +345,29 @@ async fn kv_scan<B: KvStore>(kv: &B, (s, e): (Vec<u8>, Vec<u8>)) -> Vec<KvPair> 
     .expect("scan")
 }
 
-async fn put_obj(obj: &FailDeleteObjStore, key: &str, data: &[u8]) {
-  obj
-    .put(&ObjKey::parse(key).expect("ok"), data, PutCond::default())
-    .await
-    .expect("put");
+async fn put_coord(obj: &FailDeleteObjStore, coord: ScopedBlobCoord, data: &[u8]) {
+  let ok = coord.to_obj_key().expect("ok");
+  obj.put(&ok, data, PutCond::default()).await.expect("put");
 }
 
-async fn seed_failing_upload_prefix<B: KvStore>(kv: &B, count: usize, tail_key: &[u8]) {
-  let (fail_val, mut items) = (
-    part_rec_val(1, "mp/fail-part"),
-    Vec::with_capacity(count * 2),
-  );
-  for i in 0..count {
+async fn seed_failing_upload_prefix<B: KvStore>(
+  kv: &B,
+  obj: &FailDeleteObjStore,
+  cnt: usize,
+  bound_mk: &[u8],
+) {
+  let fail_coord = pcoord!(0, "fail-part");
+  let fail_val = part_rec_val(1, Some(fail_coord));
+  let mut items = Vec::with_capacity(cnt * 2);
+  for i in 0..cnt {
     let uid = format!("fail-{i:05}");
-    let mk = cleanup_upload_key(0, &uid);
-    assert!(mk.as_slice() < tail_key);
-    items.extend([(mk, vec![1]), (mp_part_key(0, &uid, 1), fail_val.clone())]);
+    let fk = cleanup_upload_key(0, &uid);
+    assert!(fk.as_slice() < bound_mk);
+    items.extend([(fk, vec![1]), (mp_part_key(0, &uid, 1), fail_val.clone())]);
   }
   put_kv_batches(kv, items).await;
+  *obj.fail_key_substr.borrow_mut() =
+    Some(format!("{:032x}", u128::from_be_bytes(fail_coord.key_hash)));
 }
 
 async fn seed_tail_upload(
@@ -377,15 +376,15 @@ async fn seed_tail_upload(
   cnt: usize,
   tail: &str,
 ) -> Vec<u8> {
-  put_obj(obj, tail, b"tail").await;
+  let tail_coord = pcoord!(9, tail);
+  put_coord(obj, tail_coord, b"tail").await;
   let mk = cleanup_upload_key(9, tail);
-  seed_failing_upload_prefix(kv, cnt, &mk).await;
+  seed_failing_upload_prefix(kv, obj, cnt, &mk).await;
   let recs = vec![
     (mk.clone(), vec![1]),
-    (mp_part_key(9, tail, 1), part_rec_val(1, tail)),
+    (mp_part_key(9, tail, 1), part_rec_val(1, Some(tail_coord))),
   ];
   put_kv_batches(kv, recs).await;
-  *obj.fail_key_substr.borrow_mut() = Some(String::from("fail-part"));
   mk
 }
 
@@ -465,24 +464,33 @@ async fn run_paused_sweep_and_stop(kv: &MemKvStore, obj: &FailDeleteObjStore) ->
   obj.delete_calls.set(0);
   let (entered, resume) = (Shutdown::new(), Shutdown::new());
   *obj.pause_gate.borrow_mut() = Some((entered.clone(), resume.clone()));
-
   let stop = Shutdown::new();
-  let interval = Some(Duration::from_millis(5));
-  let bound = bind_test(kv.clone(), obj.clone(), interval, stop.clone());
+  let bound = bind_test(
+    kv.clone(),
+    obj.clone(),
+    Some(Duration::from_millis(5)),
+    stop.clone(),
+  );
   let srv = spawn_local(async move { bound.serve().await });
-
   entered.wait().await;
   let scans_at_pause = kv.scan_call_cnt();
   stop.trigger();
   resume.trigger();
-  let res = timeout(Duration::from_millis(500), srv).await;
-  res.expect("stop").expect("join").expect("serve");
+  timeout(Duration::from_millis(500), srv)
+    .await
+    .expect("stop")
+    .expect("join")
+    .expect("serve");
   scans_at_pause
 }
 
 async fn blob_count(obj: &FailDeleteObjStore, limit: usize) -> usize {
-  let req = ListPageReq::prefix("", limit);
-  obj.list_page(&req).await.expect("list").item_li.len()
+  obj
+    .list_page(&ListPageReq::prefix("", limit))
+    .await
+    .expect("list")
+    .item_li
+    .len()
 }
 
 async fn assert_drained(
@@ -531,8 +539,7 @@ async fn sweep_pending_cleanups_paginates_past_256_and_isolates_item_failure() {
   assert!(page.item_li.len() == 1 && page.item_li[0].key.as_str() == bad_blob_key);
 
   *obj.fail_key_substr.borrow_mut() = None;
-  assert_eq!(sweep_ok!(bound2.store()), 1);
-  assert_eq!(blob_count(&obj, 512).await, 0);
+  assert!(sweep_ok!(bound2.store()) == 1 && blob_count(&obj, 512).await == 0);
 }
 
 #[hio::test]
@@ -556,15 +563,12 @@ async fn ar22_01_sweep_corrupt_markers_discarded_and_some_bucket_uses_point_look
   );
   bad_up.extend_from_slice(&[0x00, 0x01]);
   bad_bkt.extend_from_slice(&[0x00, 0x01]);
-  put_kv_batches(
-    &kv,
-    vec![
-      (bad_up.clone(), vec![1]),
-      (bad_bkt.clone(), vec![1]),
-      (other_mk.clone(), vec![1]),
-    ],
-  )
-  .await;
+  let rows = vec![
+    (bad_up.clone(), vec![1]),
+    (bad_bkt.clone(), vec![1]),
+    (other_mk.clone(), vec![1]),
+  ];
+  put_kv_batches(&kv, rows).await;
 
   let bound2 = bind_test(kv.clone(), obj.clone(), None, Shutdown::new());
   let (scans0, store2) = (kv.scan_call_cnt(), bound2.store());
@@ -604,8 +608,7 @@ async fn ar32_01_rolling_cursor_advances_past_8192_failing_prefix_and_reclaims_t
   let tail_mk = kv_scan(&kv, cleanup_upload_all_range()).await[0]
     .key
     .clone();
-  seed_failing_upload_prefix(&kv, 8250, &tail_mk).await;
-  *obj.fail_key_substr.borrow_mut() = Some(String::from("fail-part"));
+  seed_failing_upload_prefix(&kv, &obj, 8250, &tail_mk).await;
   let bound = bind_test(kv.clone(), obj.clone(), None, Shutdown::new());
   assert_eq!(sweep_err!(bound.store()), S3ErrCode::InvalidArgument);
   assert_eq!(blob_count(&obj, 64).await, 1);
@@ -646,7 +649,8 @@ async fn ar42_01_shared_quota_cursors_isolated_and_scan_error_preserves_cursor()
 async fn ar42_01_retired_bucket_budget_bounded_and_corrupt_upload_discarded() {
   let (kv, obj, store) = mem_store!();
   let bid = 42u64;
-  put_obj(&obj, "mp/retired-good", b"blob").await;
+  let good_coord = pcoord!(bid, "retired-good");
+  put_coord(&obj, good_coord, b"blob").await;
   let (bkt_mk, mut items) = (cleanup_bucket_key(bid), Vec::with_capacity(35 * 256 + 4));
   items.extend([
     (bkt_mk.clone(), Vec::new()),
@@ -654,7 +658,7 @@ async fn ar42_01_retired_bucket_budget_bounded_and_corrupt_upload_discarded() {
     (mp_upload_key(bid, "good-up"), up_rec!(bid, "good-up")),
     (
       mp_part_key(bid, "good-up", 1),
-      part_rec_val(1, "mp/retired-good"),
+      part_rec_val(1, Some(good_coord)),
     ),
   ]);
   items.extend((0..(35 * 256usize)).map(|i| {
@@ -671,8 +675,7 @@ async fn ar42_01_retired_bucket_budget_bounded_and_corrupt_upload_discarded() {
   for u in ["bad-up", "good-up"] {
     assert_eq!(kv_get(&kv, &mp_upload_key(bid, u)).await, None);
   }
-  assert_eq!(blob_count(&obj, 16).await, 0);
-  assert_eq!(sweep_ok!(store), 1);
+  assert!(blob_count(&obj, 16).await == 0 && sweep_ok!(store) == 1);
   assert_drained(&kv, &obj, &bkt_mk, Some(mp_upload_index_bucket_range(bid))).await;
 }
 
@@ -680,15 +683,16 @@ async fn ar42_01_retired_bucket_budget_bounded_and_corrupt_upload_discarded() {
 async fn ar52_01_40_page_part_drain_bounded_and_resumes() {
   let (kv, obj, store) = mem_store!();
   let (bid, uid) = (55u64, "huge-40p");
-  put_obj(&obj, "mp/huge-blob", b"p1").await;
+  let huge_coord = pcoord!(bid, "huge-blob");
+  put_coord(&obj, huge_coord, b"p1").await;
   let (mk, inline, mut items) = (
     cleanup_upload_key(bid, uid),
-    part_rec_val(2, ""),
+    part_rec_val(2, None),
     Vec::with_capacity(40 * 256 + 1),
   );
   items.extend([
     (mk.clone(), Vec::new()),
-    (mp_part_key(bid, uid, 1), part_rec_val(1, "mp/huge-blob")),
+    (mp_part_key(bid, uid, 1), part_rec_val(1, Some(huge_coord))),
   ]);
   items.extend((2..=(40 * 256u32)).map(|pn| (mp_part_key(bid, uid, pn), inline.clone())));
   put_kv_batches(&kv, items).await;
@@ -705,13 +709,14 @@ async fn ar52_01_40_page_part_drain_bounded_and_resumes() {
 async fn ar52_01_corrupt_part_and_invalid_obj_key_discarded_without_blocking() {
   let (kv, obj, store) = mem_store!();
   let (bid, uid) = (66u64, "bad-parts");
-  put_obj(&obj, "mp/good-part-3", b"ok").await;
+  let good3 = pcoord!(bid, "good-part-3");
+  put_coord(&obj, good3, b"ok").await;
   let mk = cleanup_upload_key(bid, uid);
   let items = vec![
     (mk.clone(), Vec::new()),
     (mp_part_key(bid, uid, 1), vec![0xff, 0x00, 0xaa]),
-    (mp_part_key(bid, uid, 2), part_rec_val(2, "/bad//obj")),
-    (mp_part_key(bid, uid, 3), part_rec_val(3, "mp/good-part-3")),
+    (mp_part_key(bid, uid, 2), part_rec_val(2, None)),
+    (mp_part_key(bid, uid, 3), part_rec_val(3, Some(good3))),
   ];
   put_kv_batches(&kv, items).await;
   assert_eq!(sweep_ok!(store), 1);
@@ -753,15 +758,16 @@ async fn seed_ar62_10part(
   }
   for i in 0..256u32 {
     let uid = format!("ar62-{i:03}");
-    items.push(if bkt {
+    let rec = if bkt {
       (mp_upload_key(bid, &uid), up_rec!(bid, &uid))
     } else {
       (cleanup_upload_key(bid, &uid), Vec::new())
-    });
+    };
+    items.push(rec);
     for pn in 1..=10u32 {
-      let ok = format!("mp/{bid}-{uid}-{pn}");
-      put_obj(obj, &ok, b"p").await;
-      items.push((mp_part_key(bid, &uid, pn), part_rec_val(pn, &ok)));
+      let c = pcoord!(bid, &format!("{uid}-{pn}"));
+      put_coord(obj, c, b"p").await;
+      items.push((mp_part_key(bid, &uid, pn), part_rec_val(pn, Some(c))));
     }
   }
   put_kv_batches(kv, items).await;
@@ -771,20 +777,14 @@ async fn seed_ar62_10part(
 #[hio::test]
 async fn ar62_01_nonfull_part_pages_respect_round_scan_budget() {
   let (kv, obj, store) = mem_store!();
-  let (last_up, b0) = (
-    seed_ar62_10part(&kv, &obj, 70, false).await,
-    kv.scan_call_cnt(),
-  );
+  let b0 = kv.scan_call_cnt();
+  let last_up = seed_ar62_10part(&kv, &obj, 70, false).await;
   assert!(sweep_ok!(store) < 256 && kv.scan_call_cnt() - b0 <= 33);
   assert!(kv_get(&kv, &last_up).await.is_some());
-
-  let (bkt_mk, b1) = (
-    seed_ar62_10part(&kv, &obj, 71, true).await,
-    kv.scan_call_cnt(),
-  );
+  let b1 = kv.scan_call_cnt();
+  let bkt_mk = seed_ar62_10part(&kv, &obj, 71, true).await;
   assert!(sweep_ok!(store) < 256 && kv.scan_call_cnt() - b1 <= 64);
   assert!(kv_get(&kv, &bkt_mk).await.is_some());
-
   for _ in 0..32 {
     if sweep_ok!(store) == 0 && kv_get(&kv, &bkt_mk).await.is_none() {
       break;

@@ -18,11 +18,8 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
 use anydb_s3_gateway::{
-  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway,
-  checksum::base64_encode,
-  meta::{ObjectExtraMeta, extra_meta_key, mp_part_range},
-  sign_sigv4_headers, uri_encode,
-  xml::utc_components_from_secs,
+  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, checksum::base64_encode,
+  meta::mp_part_range, sign_sigv4_headers, uri_encode, xml::utc_components_from_secs,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{
@@ -550,24 +547,13 @@ async fn r2l5_06_multiwindow_range_over_4gib_ssec_streaming_copy_and_cleanup_swe
 
   // 2. Range exceeding u32::MAX (> 4 GiB) on 5 GB object enters 206 streaming without 416 InvalidRange.
   let cur_k = object_current_key(bucket_id, "win.bin");
-  let ex_k = extra_meta_key(bucket_id, "win.bin");
   let mut cur: ObjectCurrentRecord =
     icode::decode(&kv.get(&cur_k, None, None).await.expect("kv").expect("cur")).expect("cur dec");
-  let mut ex: ObjectExtraMeta =
-    icode::decode(&kv.get(&ex_k, None, None).await.expect("kv").expect("ex")).expect("ex dec");
   cur.size_byte = 5_000_000_000;
-  ex.size_byte = 5_000_000_000;
-  ex.crc32c = 0;
   let f_cur = kv.shard_fence(&cur_k).expect("f_cur");
-  let f_ex = kv.shard_fence(&ex_k).expect("f_ex");
-  let mut fences = vec![f_cur];
-  if f_ex.shard != fences[0].shard {
-    fences.push(f_ex);
-  }
   let mut txn = kv.begin(None).await.expect("txn");
   txn.put(cur_k, icode::encode(&cur)).expect("put cur");
-  txn.put(ex_k, icode::encode(&ex)).expect("put ex");
-  txn.commit(&fences, None).await.expect("commit");
+  txn.commit(&[f_cur], None).await.expect("commit");
   obj.synthetic_len.set(Some(5_000_000_000));
 
   let (auth_4g, date_4g, ph_4g) = sign_sigv4_headers(&SigV4SignReq {

@@ -10,21 +10,29 @@ use anydb_spi_obj::{
 };
 use anydb_spi_tenant::AuthSession;
 use anydb_tenant::ResourceRecord;
+use chunk_aead::{ChunkCfg, ChunkCoalescer};
 use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::srv::Ctx;
 
 use crate::{
   auth::refresh_tenant_state,
   bucket_cfg::BucketVersioningState,
-  checksum::{SSEC_CHUNK_BYTE, SseCustomerKey, seal_sse_c_chunked, ssec_chunked_total_len},
+  checksum::{
+    SSEC_CHUNK_BYTE, SseCustomerKey, chunked_sealed_total_len, map_chunk_err, seal_sse_c_chunked,
+    sse_object_aad, ssec_object_aad,
+  },
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{S3Store, scoped_obj_key},
+  meta::{
+    BLOB_KIND_OBJECT, BLOB_KIND_PART, ChecksumDigest, ObjectExtraMeta, S3Store, ScopedBlobCoord,
+    SseAlg, SseMeta,
+  },
   sha256_stream::PayloadDigestAcc,
   sigv4_chunked::ReqPayloadStream,
-  ssec_mp::SsecChunkCoalescer,
   usage_ops::WriteQuotaReq,
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
 };
+
+pub(crate) type PreparedSseWrite = (Option<([u8; 32], Vec<u8>)>, String, Vec<u8>);
 
 pub(crate) enum StreamBlobTarget<'a> {
   Object {
@@ -48,19 +56,19 @@ pub(crate) struct IngestStreamReq<'a> {
   pub session: &'a AuthSession,
   pub bucket_id: u64,
   pub target: StreamBlobTarget<'a>,
-  pub ssec: Option<(&'a SseCustomerKey, &'a [u8])>,
+  pub cipher: Option<(&'a [u8; 32], &'a [u8])>,
   pub quota: Option<StreamQuotaCtx<'a>>,
 }
 
 struct SsecStreamWriteReq<'a> {
   ok: &'a ObjKey,
-  sk: &'a SseCustomerKey,
+  key: &'a [u8; 32],
   aad: &'a [u8],
   plain_len: u64,
   head_buf: Vec<u8>,
 }
 
-type StreamWriteParts = (u32, u64, u64, (u64, u64), (u8, String));
+type StreamWriteParts = (u32, u64, u64, [u8; 16], Option<ChecksumDigest>);
 
 pub(crate) enum IngestedPayload<L: S3QuotaLeaseSpi + 'static> {
   Inline {
@@ -68,22 +76,19 @@ pub(crate) enum IngestedPayload<L: S3QuotaLeaseSpi + 'static> {
     crc32c: u32,
     plain_size: u64,
     stored_size: u64,
-    etag_hi: u64,
-    etag_lo: u64,
-    checksum_alg: u8,
-    checksum_b64: String,
+    etag: [u8; 16],
+    checksum: Option<ChecksumDigest>,
     quota_guard: Option<QuotaReservation<L>>,
   },
   OutOfLine {
     blob_id: u64,
+    coord: ScopedBlobCoord,
     obj_key: ObjKey,
     crc32c: u32,
     plain_size: u64,
     stored_size: u64,
-    etag_hi: u64,
-    etag_lo: u64,
-    checksum_alg: u8,
-    checksum_b64: String,
+    etag: [u8; 16],
+    checksum: Option<ChecksumDigest>,
     quota_guard: Option<QuotaReservation<L>>,
   },
 }
@@ -95,29 +100,90 @@ impl<
   L: S3QuotaLeaseSpi + 'static,
 > S3Store<B, O, S, L>
 {
+  pub(crate) fn prepare_write_sse(
+    &self,
+    bucket_id: u64,
+    key: &str,
+    ssec: Option<&SseCustomerKey>,
+    sse_alg: SseAlg,
+    requested_kms_id: &str,
+  ) -> S3Result<PreparedSseWrite> {
+    if let Some(sk) = ssec {
+      return Ok((
+        Some((sk.key, ssec_object_aad(bucket_id, key))),
+        String::new(),
+        Vec::new(),
+      ));
+    }
+    if !sse_alg.is_none() {
+      let (dek, eff_kms_id, env) = self.sse_provider.borrow().generate_and_wrap_dek(
+        bucket_id,
+        key,
+        sse_alg,
+        requested_kms_id,
+      )?;
+      let aad = sse_object_aad(bucket_id, key, sse_alg, &eff_kms_id);
+      return Ok((Some((*dek.as_bytes(), aad)), eff_kms_id, env));
+    }
+    Ok((None, String::new(), Vec::new()))
+  }
+
+  pub(crate) fn resolve_read_cipher(
+    &self,
+    bucket_id: u64,
+    key: &str,
+    ex: Option<&ObjectExtraMeta>,
+    req_ssec: Option<&SseCustomerKey>,
+  ) -> S3Result<Option<([u8; 32], Vec<u8>)>> {
+    if let Some(sk) = req_ssec {
+      return Ok(Some((sk.key, ssec_object_aad(bucket_id, key))));
+    }
+    match ex.map(|e| &e.sse) {
+      Some(SseMeta::Aes256 { env }) => {
+        let dek = self
+          .sse_provider
+          .borrow()
+          .unwrap_dek(bucket_id, key, SseAlg::Aes256, "", env)?;
+        let aad = sse_object_aad(bucket_id, key, SseAlg::Aes256, "");
+        Ok(Some((*dek.as_bytes(), aad)))
+      }
+      Some(SseMeta::AwsKms { key_id, env }) => {
+        let dek =
+          self
+            .sse_provider
+            .borrow()
+            .unwrap_dek(bucket_id, key, SseAlg::AwsKms, key_id, env)?;
+        let aad = sse_object_aad(bucket_id, key, SseAlg::AwsKms, key_id);
+        Ok(Some((*dek.as_bytes(), aad)))
+      }
+      None | Some(SseMeta::None | SseMeta::SseC { .. }) => Ok(None),
+    }
+  }
+
   async fn alloc_stream_obj_key(
     &self,
     session: &AuthSession,
     bucket_id: u64,
     target: &StreamBlobTarget<'_>,
-  ) -> S3Result<(u64, ObjKey)> {
+  ) -> S3Result<(u64, ScopedBlobCoord, ObjKey)> {
     let blob_id = self.plane.alloc_global(b"s3_blob").await?;
-    let ok = match target {
+    let coord = match target {
       StreamBlobTarget::Object { key } => {
-        scoped_obj_key(session.tenant_id, bucket_id, "o", key, blob_id)?
+        ScopedBlobCoord::new(session.tenant_id, bucket_id, BLOB_KIND_OBJECT, key, blob_id)
       }
       StreamBlobTarget::Part {
         upload_id,
         part_number,
-      } => scoped_obj_key(
+      } => ScopedBlobCoord::new(
         session.tenant_id,
         bucket_id,
-        "mp",
+        BLOB_KIND_PART,
         &format!("{upload_id}/{part_number}"),
         blob_id,
-      )?,
+      ),
     };
-    Ok((blob_id, ok))
+    let ok = coord.to_obj_key()?;
+    Ok((blob_id, coord, ok))
   }
 
   async fn reserve_stream_quota(
@@ -148,7 +214,7 @@ impl<
       session,
       bucket_id,
       target,
-      ssec,
+      cipher,
       quota: quota_ctx,
     } = req;
     let mut digest_acc = PayloadDigestAcc::from_ctx(ctx)?;
@@ -178,15 +244,15 @@ impl<
         ));
       }
       digest_acc.update(&head_buf);
-      let ((etag_hi, etag_lo), (checksum_alg, checksum_b64)) = digest_acc.finish()?;
+      let (etag, checksum) = digest_acc.finish()?;
       let quota_guard = if let Some(qctx) = &quota_ctx {
         self.reserve_stream_quota(qctx, plain_size).await?
       } else {
         None
       };
 
-      if let Some((sk, aad)) = ssec {
-        let sealed = seal_sse_c_chunked(&sk.key, aad, &head_buf)?;
+      if let Some((enc_key, aad)) = cipher {
+        let sealed = seal_sse_c_chunked(enc_key, aad, &head_buf)?;
         let crc = crc32c(&sealed);
         let stored_size = sealed.len() as u64;
         if stored_size <= INLINE_MAX_BYTE {
@@ -195,14 +261,12 @@ impl<
             crc32c: crc,
             plain_size,
             stored_size,
-            etag_hi,
-            etag_lo,
-            checksum_alg,
-            checksum_b64,
+            etag,
+            checksum,
             quota_guard,
           });
         }
-        let (blob_id, ok) = self
+        let (blob_id, coord, ok) = self
           .alloc_stream_obj_key(session, bucket_id, &target)
           .await?;
         let vcrc = match self.store_large_payload(&ok, &sealed).await {
@@ -214,14 +278,13 @@ impl<
         };
         return Ok(IngestedPayload::OutOfLine {
           blob_id,
+          coord,
           obj_key: ok,
           crc32c: vcrc,
           plain_size,
           stored_size,
-          etag_hi,
-          etag_lo,
-          checksum_alg,
-          checksum_b64,
+          etag,
+          checksum,
           quota_guard,
         });
       }
@@ -232,18 +295,16 @@ impl<
         crc32c: crc,
         plain_size,
         stored_size: plain_size,
-        etag_hi,
-        etag_lo,
-        checksum_alg,
-        checksum_b64,
+        etag,
+        checksum,
         quota_guard,
       });
     }
 
-    if ssec.is_some() && declared_len.is_none() {
+    if cipher.is_some() && declared_len.is_none() {
       return Err(S3Error::new(
         S3ErrCode::InvalidRequest,
-        "Content-Length or x-amz-decoded-content-length is required for streaming SSE-C uploads",
+        "Content-Length or x-amz-decoded-content-length is required for streaming encrypted uploads",
       ));
     }
     if let Some(d) = declared_len
@@ -260,17 +321,17 @@ impl<
       _ => None,
     };
 
-    let (blob_id, ok) = self
+    let (blob_id, coord, ok) = self
       .alloc_stream_obj_key(session, bucket_id, &target)
       .await?;
 
-    let stream_res = if let Some((sk, aad)) = ssec {
+    let stream_res = if let Some((enc_key, aad)) = cipher {
       let plain_len = declared_len.unwrap_or(0);
       self
         .stream_ssec_into_obj(
           SsecStreamWriteReq {
             ok: &ok,
-            sk,
+            key: enc_key,
             aad,
             plain_len,
             head_buf,
@@ -285,14 +346,13 @@ impl<
         .await
     };
 
-    let (crc32c, plain_size, stored_size, (etag_hi, etag_lo), (checksum_alg, checksum_b64)) =
-      match stream_res {
-        Ok(vals) => vals,
-        Err(err) => {
-          self.delete_orphan_blobs(vec![ok]).await;
-          return Err(err);
-        }
-      };
+    let (crc32c, plain_size, stored_size, etag, checksum) = match stream_res {
+      Ok(vals) => vals,
+      Err(err) => {
+        self.delete_orphan_blobs(vec![ok]).await;
+        return Err(err);
+      }
+    };
 
     let quota_guard = if pre_quota_guard.is_some() {
       pre_quota_guard
@@ -314,14 +374,13 @@ impl<
 
     Ok(IngestedPayload::OutOfLine {
       blob_id,
+      coord,
       obj_key: ok,
       crc32c,
       plain_size,
       stored_size,
-      etag_hi,
-      etag_lo,
-      checksum_alg,
-      checksum_b64,
+      etag,
+      checksum,
       quota_guard,
     })
   }
@@ -422,25 +481,23 @@ impl<
   ) -> S3Result<StreamWriteParts> {
     let SsecStreamWriteReq {
       ok,
-      sk,
+      key,
       aad,
       plain_len,
       head_buf,
     } = req;
-    let expected_stored = ssec_chunked_total_len(plain_len, SSEC_CHUNK_BYTE);
+    let expected_stored = chunked_sealed_total_len(plain_len, SSEC_CHUNK_BYTE as u32)?;
     let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
     let init = StreamPutInit::new(ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
 
-    let mut coalescer_init = SsecChunkCoalescer::new(Some((sk.key, aad.to_vec())), plain_len);
-    let mut pending_init = (Vec::new(), 0usize);
+    let mut coalescer_init = ChunkCoalescer::new(ChunkCfg::default(), Some((key, aad)), plain_len)
+      .map_err(map_chunk_err)?;
     if !head_buf.is_empty() {
       digest_acc.update(&head_buf);
-      let consumed = coalescer_init.push_plain_step(&head_buf)?;
-      if consumed < head_buf.len() {
-        pending_init = (head_buf, consumed);
-      }
+      coalescer_init
+        .push_owned_chunk(head_buf)
+        .map_err(map_chunk_err)?;
     }
-    let pending_src = RefCell::new(pending_init);
     let payload_cell = RefCell::new(Some(payload));
     let digest_cell = RefCell::new(Some(digest_acc));
     let coalescer = RefCell::new(coalescer_init);
@@ -456,21 +513,22 @@ impl<
           if coalescer.borrow().is_eof() {
             return Ok(None);
           }
-          if let Some(err) = drain_pending_ssec_chunk(&pending_src, &coalescer) {
-            *err_cell.borrow_mut() = Some(err);
-            return Err(ObjErr::Cancelled);
-          }
-          if coalescer.borrow().out_buf_len() >= DEFAULT_CHUNK_BYTE {
-            continue;
+          match coalescer.borrow_mut().pump_pending() {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(err) => {
+              let s3_err = map_chunk_err(err);
+              let msg = s3_err.message().to_owned();
+              *err_cell.borrow_mut() = Some(s3_err);
+              return Err(ObjErr::Backend(msg.into()));
+            }
           }
           let Some(mut src) = payload_cell.borrow_mut().take() else {
             return Err(ObjErr::Cancelled);
           };
           let res = src.next_plain_chunk().await;
           *payload_cell.borrow_mut() = Some(src);
-          if let Err(err) =
-            push_ssec_chunk_step(res, plain_len, &pending_src, &coalescer, &digest_cell)
-          {
+          if let Err(err) = push_ssec_chunk_step(res, plain_len, &coalescer, &digest_cell) {
             *err_cell.borrow_mut() = Some(err);
             return Err(ObjErr::Cancelled);
           }
@@ -482,71 +540,38 @@ impl<
       return Err(err);
     }
     let meta = put_res?;
-    let (crc, total_plain, _stored_total) = coalescer.into_inner().into_stats();
-    if total_plain != plain_len {
+    let stats = coalescer.into_inner().into_stats();
+    if stats.plain_total != plain_len {
       return Err(S3Error::new(
         S3ErrCode::InvalidArgument,
-        "SSE-C payload size does not match declared Content-Length",
+        "encrypted payload size does not match declared Content-Length",
       ));
     }
-    verify_stream_meta_and_digest(&meta, crc, plain_len, expected_stored, digest_cell)
-  }
-}
-
-fn drain_pending_ssec_chunk(
-  pending_src: &RefCell<(Vec<u8>, usize)>,
-  coalescer: &RefCell<SsecChunkCoalescer>,
-) -> Option<S3Error> {
-  let mut pending = pending_src.borrow_mut();
-  if pending.1 >= pending.0.len() {
-    return None;
-  }
-  match coalescer
-    .borrow_mut()
-    .push_plain_step(&pending.0[pending.1..])
-  {
-    Ok(n) => {
-      pending.1 += n;
-      if pending.1 >= pending.0.len() {
-        pending.0 = Vec::new();
-        pending.1 = 0;
-      }
-      None
-    }
-    Err(err) => Some(err),
+    verify_stream_meta_and_digest(&meta, stats.crc32c, plain_len, expected_stored, digest_cell)
   }
 }
 
 fn push_ssec_chunk_step(
   res: S3Result<Option<Vec<u8>>>,
   plain_len: u64,
-  pending_src: &RefCell<(Vec<u8>, usize)>,
-  coalescer: &RefCell<SsecChunkCoalescer>,
+  coalescer: &RefCell<ChunkCoalescer>,
   digest_cell: &RefCell<Option<PayloadDigestAcc>>,
 ) -> S3Result<()> {
   match res? {
     Some(chunk) => {
       let mut co = coalescer.borrow_mut();
-      let pending_rem = {
-        let p = pending_src.borrow();
-        p.0.len().saturating_sub(p.1)
-      };
-      if co.plain_total() + (pending_rem as u64) + (chunk.len() as u64) > plain_len {
+      if co.queued_plain_total().saturating_add(chunk.len() as u64) > plain_len {
         return Err(S3Error::new(
           S3ErrCode::InvalidArgument,
-          "SSE-C payload exceeds declared Content-Length",
+          "encrypted payload exceeds declared Content-Length",
         ));
       }
       if let Some(acc) = digest_cell.borrow_mut().as_mut() {
         acc.update(&chunk);
       }
-      let n = co.push_plain_step(&chunk)?;
-      if n < chunk.len() {
-        *pending_src.borrow_mut() = (chunk, n);
-      }
-      Ok(())
+      co.push_owned_chunk(chunk).map_err(map_chunk_err)
     }
-    None => coalescer.borrow_mut().finish(),
+    None => coalescer.borrow_mut().finish().map_err(map_chunk_err),
   }
 }
 

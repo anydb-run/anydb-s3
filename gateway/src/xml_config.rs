@@ -13,7 +13,7 @@ use crate::{
   bucket_cors::is_valid_cors_origin_pattern,
   checksum::parse_http_or_iso_secs,
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE},
+  meta::{RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, SseAlg},
   xml::{S3_XMLNS, escape_xml, first_tag_text, format_iso8601_ms, iter_tag_blocks, unescape_xml},
 };
 
@@ -506,16 +506,16 @@ pub fn parse_encryption_xml(raw: &[u8]) -> S3Result<BucketEncryptionConfig> {
       "missing <ServerSideEncryptionConfiguration>",
     ));
   }
-  let sse_algorithm = first_tag_text(text, "SSEAlgorithm")?
+  let raw_alg = first_tag_text(text, "SSEAlgorithm")?
     .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing <SSEAlgorithm>"))?;
-  if sse_algorithm != "AES256" && sse_algorithm != "aws:kms" {
+  let Some(sse_algorithm) = SseAlg::parse(&raw_alg).filter(|a| !a.is_none()) else {
     return Err(S3Error::new(
       S3ErrCode::MalformedXml,
       "unsupported SSEAlgorithm",
     ));
-  }
+  };
   let kms_key_id = first_tag_text(text, "KMSMasterKeyID")?.unwrap_or_default();
-  if sse_algorithm == "AES256" && !kms_key_id.is_empty() {
+  if sse_algorithm == SseAlg::Aes256 && !kms_key_id.is_empty() {
     return Err(S3Error::new(
       S3ErrCode::InvalidArgument,
       "KMSMasterKeyID is invalid with AES256",
@@ -537,7 +537,7 @@ pub fn render_encryption_xml(cfg: &BucketEncryptionConfig) -> String {
   let _ = write!(
     out,
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ServerSideEncryptionConfiguration xmlns=\"{S3_XMLNS}\"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>{}</SSEAlgorithm>",
-    escape_xml(&cfg.sse_algorithm),
+    escape_xml(cfg.sse_algorithm.as_header()),
   );
   if !cfg.kms_key_id.is_empty() {
     let _ = write!(

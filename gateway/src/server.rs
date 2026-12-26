@@ -7,13 +7,16 @@ use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use hio::{
+  current_net_core,
   signal::ShutdownFlag,
   spawn_local,
   srv::{Ctx, Layer, Method, Response, Router, Server, Service, SrvCfg, StatusCode},
+  tcp::TcpListener,
   time::sleep,
 };
 use hio_trait::IoResult;
 
+pub use crate::checksum::SseKeyProvider;
 use crate::{
   auth::{QueryParams, parse_s3_route},
   bucket_cors::CorsRespHint,
@@ -33,60 +36,9 @@ const DEFAULT_MAX_S3_BODY_LEN: usize = if usize::BITS >= 64 {
 };
 const MAX_CTRL_BODY_LEN: usize = 16 * 1024 * 1024;
 
-const BUCKET_SUBRESOURCES: &[&str] = &[
-  "notification",
-  "uploads",
-  "delete",
-  "location",
-  "cors",
-  "tagging",
-  "policy",
-  "policyStatus",
-  "publicAccessBlock",
-  "versioning",
-  "versions",
-  "lifecycle",
-  "encryption",
-  "object-lock",
-  "quota",
-  "usage",
-];
-
-const BUCKET_LIST_PARAMS: &[&str] = &[
-  "list-type",
-  "prefix",
-  "delimiter",
-  "max-keys",
-  "continuation-token",
-  "start-after",
-  "marker",
-  "encoding-type",
-  "fetch-owner",
-  "key-marker",
-  "version-id-marker",
-  "max-uploads",
-  "upload-id-marker",
-];
-
-const OBJECT_PARAMS: &[&str] = &[
-  "versionId",
-  "uploadId",
-  "partNumber",
-  "uploads",
-  "tagging",
-  "retention",
-  "legal-hold",
-  "attributes",
-  "max-parts",
-  "part-number-marker",
-  "encoding-type",
-  "response-content-type",
-  "response-content-language",
-  "response-expires",
-  "response-cache-control",
-  "response-content-disposition",
-  "response-content-encoding",
-];
+const BUCKET_SUBRESOURCES: &str = "notification,uploads,delete,location,cors,tagging,policy,policyStatus,publicAccessBlock,versioning,versions,lifecycle,encryption,object-lock,quota,usage";
+const BUCKET_LIST_PARAMS: &str = "list-type,prefix,delimiter,max-keys,continuation-token,start-after,marker,encoding-type,fetch-owner,key-marker,version-id-marker,max-uploads,upload-id-marker";
+const OBJECT_PARAMS: &str = "versionId,uploadId,partNumber,uploads,tagging,retention,legal-hold,attributes,max-parts,part-number-marker,encoding-type,response-content-type,response-content-language,response-expires,response-cache-control,response-content-disposition,response-content-encoding";
 
 fn is_passthrough_param(key: &str) -> bool {
   key == "x-id"
@@ -102,10 +54,10 @@ fn validate_query_params(method: Method, has_key: bool, query: &QueryParams) -> 
       continue;
     }
     let allowed = if has_key {
-      OBJECT_PARAMS.contains(&k.as_str())
+      OBJECT_PARAMS.split(',').any(|p| p == k)
     } else {
-      BUCKET_SUBRESOURCES.contains(&k.as_str())
-        || (method == Method::Get && BUCKET_LIST_PARAMS.contains(&k.as_str()))
+      BUCKET_SUBRESOURCES.split(',').any(|p| p == k)
+        || (method == Method::Get && BUCKET_LIST_PARAMS.split(',').any(|p| p == k))
     };
     if !allowed {
       return Err(S3Error::new(
@@ -138,11 +90,16 @@ pub struct S3GatewayCfg {
   pub max_skew_secs: Option<u64>,
   /// Window size in bytes for multi-window streaming `Range` reads.
   pub stream_range_window_bytes: u64,
+  /// Logical worker core id partitioning `x-amz-request-id` across cores.
+  pub core_id: u16,
   /// Interval for background `sweep_pending_cleanups` runs (`None` disables background sweeps).
   ///
   /// In multi-core deployments only the designated coordinator core should set `Some(interval)`;
   /// non-coordinator worker cores should set `None` to avoid redundant full-range scans.
   pub cleanup_sweep_interval: Option<Duration>,
+  /// Optional key wrapper configuration enabling `SSE-S3` (`AES256`) and `SSE-KMS` (`aws:kms`).
+  /// When `None`, `ANYDB_SSE_S3_MASTER_KEY` is inspected; if unset, `AES256`/`aws:kms` fail closed.
+  pub sse_key_provider: Option<SseKeyProvider>,
 }
 
 impl Default for S3GatewayCfg {
@@ -157,7 +114,9 @@ impl Default for S3GatewayCfg {
       drain_timeout: Duration::from_secs(10),
       max_skew_secs: Some(900),
       stream_range_window_bytes: DEFAULT_STREAM_RANGE_WINDOW_BYTE,
+      core_id: 0,
       cleanup_sweep_interval: Some(Duration::from_secs(30)),
+      sse_key_provider: None,
     }
   }
 }
@@ -208,8 +167,13 @@ impl<
     cfg: S3GatewayCfg,
     hooks: S3GatewayHooks<S, L>,
   ) -> S3Result<Self> {
+    let provider = match &cfg.sse_key_provider {
+      Some(p) => p.clone(),
+      None => SseKeyProvider::from_env()?,
+    };
     let store = Rc::new(S3Store::new_with_hooks(kv, obj, hooks.usage, hooks.quota)?);
     store.set_stream_range_window_bytes(cfg.stream_range_window_bytes);
+    store.set_sse_provider(provider);
     Ok(Self {
       store,
       cfg,
@@ -227,7 +191,7 @@ impl<
   pub async fn dispatch(&self, ctx: &Ctx<Self>) -> Response {
     let seq = self.req_seq.get().wrapping_add(1).max(1);
     self.req_seq.set(seq);
-    let req_id = format!("req-{seq:016x}");
+    let req_id = format!("req-{:04x}-{seq:016x}", self.cfg.core_id);
     let mut cors_hint = CorsRespHint::Unauthenticated;
     let resp = match self.dispatch_inner(ctx, seq, &mut cors_hint).await {
       Ok(resp) => resp.header("x-amz-request-id", req_id),
@@ -757,8 +721,9 @@ pub fn bind_s3_gateway_with_hooks<
     .with_read_timeout(cfg.read_timeout)
     .with_drain_timeout(cfg.drain_timeout);
   let flag = ShutdownFlag::new();
-  let server = Server::bind(addr)
-    .map_err(|err| S3Error::new(S3ErrCode::InternalError, err.to_string()))?
+  let listener = TcpListener::bind_reused(current_net_core(), addr)
+    .map_err(|err| S3Error::new(S3ErrCode::InternalError, err.to_string()))?;
+  let server = Server::with_listener(listener)
     .cfg(srv_cfg)
     .with_shutdown_flag(flag.clone());
   Ok(BoundS3Server {

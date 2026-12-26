@@ -15,7 +15,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, S3Store, bind_s3_gateway,
-  checksum::base64_encode,
+  checksum::{SseKeyProvider, base64_encode},
   meta::{ObjectExtraMeta, extra_meta_key, mp_part_range},
 };
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -133,8 +133,18 @@ async fn setup_gateway() -> (
   let (tid, _owner, ak, sk) =
     setup_tenant_owner(&plane, "rl5-mp-org", "rl5mp", b"rl5-mp-secret-key").await;
   let stop = Shutdown::new();
+  let mut sse_provider = SseKeyProvider::with_local_master_key(1, [0x21_u8; 32]).expect("sse");
+  sse_provider
+    .register_kms_key(
+      "arn:aws:kms:us-east-1:123456789012:key/test-kms-id",
+      1,
+      [0x22_u8; 32],
+      true,
+    )
+    .expect("kms");
   let cfg = S3GatewayCfg {
     max_skew_secs: None,
+    sse_key_provider: Some(sse_provider),
     ..S3GatewayCfg::default()
   };
   let bound = bind_s3_gateway(
@@ -556,7 +566,11 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
     .expect("kv get")
     .expect("meta");
   let meta: ObjectExtraMeta = icode::decode(&meta_raw).expect("decode meta");
-  let ok = ObjKey::parse(&meta.obj_key).expect("obj_key");
+  let ok = meta
+    .blob_coord
+    .expect("coord")
+    .to_obj_key()
+    .expect("obj_key");
   let orig = obj.inner.get(&ok).await.expect("orig").data;
 
   // 1) Corrupt trailing SSECIDX1 CRC (write via put_stream since blob exceeds 4 MiB Put limit).
@@ -595,11 +609,11 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
     500
   );
 
-  // 2) Truncated < 38B SSECMP01 container (just magic + 4 bytes).
+  // 2) Truncated < 38B CHKMP001 container (just magic + 4 bytes).
   assert!(obj.inner.delete(&ok).await.expect("del"));
   obj
     .inner
-    .put(&ok, b"SSECMP01\x01\x00\x00\x00", PutCond::if_absent())
+    .put(&ok, b"CHKMP001\x01\x00\x00\x00", PutCond::if_absent())
     .await
     .expect("put short");
   assert_eq!(

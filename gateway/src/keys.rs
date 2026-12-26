@@ -282,17 +282,23 @@ pub fn version_list_prefix_bounds(bucket_id: u64, prefix: &str) -> Option<(Vec<u
 
 /// Decodes `(bucket_id, key)` from a `VersionListEntry` key.
 pub fn decode_version_list_key(raw: &[u8]) -> Option<(u64, String)> {
+  let (bucket_id, key, ..) = decode_version_list_parts(raw)?;
+  Some((bucket_id, key))
+}
+
+/// Decodes `(bucket_id, key, hlc_ms, hlc_logical, seq)` from a `VersionListEntry` key.
+pub fn decode_version_list_parts(raw: &[u8]) -> Option<(u64, String, u64, u32, u64)> {
   if raw.len() < 2 || raw[0] != OBJ_PREFIX || raw[1] != OBJ_VERSION_LIST {
     return None;
   }
   let mut cur = KeyCursor::new(&raw[2..]);
   let bucket_id = cur.u64().ok()?;
   let key = String::from_utf8(cur.bytes().ok()?).ok()?;
-  let _ = cur.u64_desc().ok()?;
-  let _ = cur.u32_desc().ok()?;
-  let _ = cur.u64_desc().ok()?;
+  let hlc_ms = cur.u64_desc().ok()?;
+  let hlc_logical = cur.u32_desc().ok()?;
+  let seq = cur.u64_desc().ok()?;
   cur.finish().ok()?;
-  Some((bucket_id, key))
+  Some((bucket_id, key, hlc_ms, hlc_logical, seq))
 }
 
 /// Half-open bounds covering all `ObjectVersionRecord` rows of `bucket_id`.

@@ -19,9 +19,9 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BlobEntry, GatewayTxnSink, ObjectExtraMeta, ObjectVersionMeta, RETENTION_COMPLIANCE,
-    RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, VersionListEntry, blob_entry_key,
-    extra_meta_key, object_version_range, push_unique_fence, version_list_key,
-    version_list_object_range, version_meta_key,
+    RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, SseAlg, StoredVersionId, VersionListEntry,
+    blob_entry_key, decode_version_list_parts, extra_meta_key, object_version_range,
+    push_unique_fence, version_list_key, version_list_object_range, version_meta_key,
   },
   object::build_event_payload,
   usage_ops::UsageDeltaSummary,
@@ -40,7 +40,7 @@ pub(crate) struct ExtractedHeaders {
   pub content_language: String,
   pub expires: String,
   pub tags: Vec<(String, String)>,
-  pub sse_alg: String,
+  pub sse_alg: SseAlg,
   pub sse_kms_key_id: String,
   pub sse_c: Option<SseCustomerKey>,
   pub retention_mode: u8,
@@ -100,30 +100,30 @@ pub(crate) fn extract_put_headers<G>(
     ));
   }
   let (sse_alg, sse_kms_key_id) = if sse_c.is_some() {
-    (String::new(), String::new())
-  } else if let Some(alg) = req_sse {
-    if alg != "AES256" && alg != "aws:kms" {
+    (SseAlg::None, String::new())
+  } else if let Some(alg_raw) = req_sse {
+    let Some(alg) = SseAlg::parse(alg_raw).filter(|a| !a.is_none()) else {
       return Err(S3Error::new(
         S3ErrCode::InvalidArgument,
         "unsupported x-amz-server-side-encryption",
       ));
-    }
-    if alg == "AES256" && req_kms_key.is_some() {
+    };
+    if alg == SseAlg::Aes256 && req_kms_key.is_some() {
       return Err(S3Error::new(
         S3ErrCode::InvalidArgument,
         "KMS key id is invalid with AES256",
       ));
     }
-    (alg.to_owned(), req_kms_key.unwrap_or("").to_owned())
+    (alg, req_kms_key.unwrap_or("").to_owned())
   } else if req_kms_key.is_some() {
     return Err(S3Error::new(
       S3ErrCode::InvalidArgument,
       "KMS key id requires x-amz-server-side-encryption: aws:kms",
     ));
   } else if let Some(def) = enc_cfg {
-    (def.sse_algorithm.clone(), def.kms_key_id.clone())
+    (def.sse_algorithm, def.kms_key_id.clone())
   } else {
-    (String::new(), String::new())
+    (SseAlg::None, String::new())
   };
 
   let hdr_mode = ctx.header("x-amz-object-lock-mode");
@@ -224,29 +224,26 @@ pub(crate) fn enforce_delete_lock(
   let Some(ex) = extra else {
     return Ok(());
   };
-  if ex.legal_hold {
+  if ex.legal_hold() {
     return Err(S3Error::new(
       S3ErrCode::AccessDenied,
       "object is protected by Legal Hold",
     ));
   }
-  if ex.retention_mode == RETENTION_COMPLIANCE && ex.retain_until_ms > now {
+  if ex.retention_mode() == RETENTION_COMPLIANCE && ex.retain_until_ms() > now {
     return Err(S3Error::new(
       S3ErrCode::AccessDenied,
       "object is protected by COMPLIANCE retention",
     ));
   }
-  if ex.retention_mode == RETENTION_GOVERNANCE && ex.retain_until_ms > now && !bypass_governance {
+  if ex.retention_mode() == RETENTION_GOVERNANCE && ex.retain_until_ms() > now && !bypass_governance
+  {
     return Err(S3Error::new(
       S3ErrCode::AccessDenied,
       "object is protected by GOVERNANCE retention",
     ));
   }
   Ok(())
-}
-
-pub(crate) fn format_version_id(hlc_ms: u64, seq: u64) -> String {
-  format!("v{hlc_ms:016x}{seq:08x}")
 }
 
 pub(crate) struct WriteObjectSpec<'a> {
@@ -256,7 +253,8 @@ pub(crate) struct WriteObjectSpec<'a> {
   pub key: &'a str,
   pub now: u64,
   pub size_byte: u64,
-  pub etag_hi: u64,
+  pub etag: [u8; 16],
+  pub multipart_parts: u32,
   pub placement: Placement,
   pub inline_data: Vec<u8>,
   pub blob_ref: Option<BlobRef>,
@@ -270,7 +268,7 @@ pub(crate) struct WriteObjectSpec<'a> {
 }
 
 pub(crate) struct WriteObjectOutcome {
-  pub version_id: String,
+  pub version_id: Option<String>,
   pub orphan_blobs: Vec<ObjKey>,
   pub delta: UsageDeltaSummary,
 }
@@ -316,21 +314,23 @@ impl<
           "specified versionId does not exist",
         ));
       };
-      let vm: ObjectVersionMeta = icode::decode(&vm_raw)
+      let mut vm: ObjectVersionMeta = icode::decode(&vm_raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
-      if vm.is_delete_marker {
+      if vm.is_delete_marker() {
+        let mut extra = ObjectExtraMeta::default();
+        extra.set_version_kind(vm.stored_version());
         let cur = ObjectCurrentRecord {
-          bucket_id,
-          key: key.to_owned(),
           version_seq: vm.seq,
           size_byte: 0,
-          etag: 0,
+          etag: [0u8; 16],
+          multipart_parts: 0,
           placement: Placement::Inline,
           inline_data: Vec::new(),
           blob_ref: None,
-          updated_ms: vm.updated_ms,
+          updated_ms: vm.hlc_ms,
+          ext_flags: 0,
         };
-        return Ok(Some((cur, Some(vm.extra), true)));
+        return Ok(Some((cur, Some(extra), true)));
       }
       let vk = object_version_key(bucket_id, key, vm.hlc_ms, vm.hlc_logical, vm.seq);
       let Some(vraw) = kv.get(&vk, None, None).await? else {
@@ -342,17 +342,17 @@ impl<
       let ver: ObjectVersionRecord = icode::decode(&vraw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
       let cur = ObjectCurrentRecord {
-        bucket_id,
-        key: ver.key,
-        version_seq: ver.seq,
+        version_seq: vm.seq,
         size_byte: ver.size_byte,
         etag: ver.etag,
+        multipart_parts: ver.multipart_parts,
         placement: ver.placement,
         inline_data: ver.inline_data,
         blob_ref: ver.blob_ref,
-        updated_ms: vm.updated_ms,
+        updated_ms: vm.hlc_ms,
+        ext_flags: ver.ext_flags,
       };
-      return Ok(Some((cur, Some(vm.extra), false)));
+      return Ok(Some((cur, Some(vm.take_hydrated_extra()), false)));
     }
     match self.load_current_object(bucket_id, key).await? {
       Some((cur, ex)) => Ok(Some((cur, ex, false))),
@@ -372,9 +372,19 @@ impl<
     let Some(first) = pairs.into_iter().next() else {
       return Ok(None);
     };
+    let Some((_, _, hlc_ms, _, seq)) = decode_version_list_parts(&first.key) else {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "corrupt VersionList key",
+      ));
+    };
     let entry: VersionListEntry = icode::decode(&first.val)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
-    Ok(entry.is_delete_marker.then_some(entry.version_id))
+    Ok(
+      entry
+        .is_delete_marker()
+        .then(|| entry.version_id_str(hlc_ms, seq)),
+    )
   }
 
   /// Transaction-local delete-marker check reading from `txn` snapshot.
@@ -388,9 +398,19 @@ impl<
     let Some(first) = pairs.into_iter().next() else {
       return Ok(None);
     };
+    let Some((_, _, hlc_ms, _, seq)) = decode_version_list_parts(&first.key) else {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "corrupt VersionList key",
+      ));
+    };
     let entry: VersionListEntry = icode::decode(&first.val)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
-    Ok(entry.is_delete_marker.then_some(entry.version_id))
+    Ok(
+      entry
+        .is_delete_marker()
+        .then(|| entry.version_id_str(hlc_ms, seq)),
+    )
   }
 
   /// Writes `ObjectCurrent`, `ObjectExtraMeta`, `ObjectVersion`, `VersionListEntry`, and `ObjectVersionMeta` inside `txn`.
@@ -407,7 +427,8 @@ impl<
       key,
       now,
       size_byte,
-      etag_hi,
+      etag,
+      multipart_parts,
       placement,
       inline_data,
       blob_ref,
@@ -462,18 +483,15 @@ impl<
     let mut delta_logical_bytes = new_bytes;
     let mut delta_obj_cnt = 1i64;
 
-    let version_id = match versioning {
+    let stored_version = match versioning {
       BucketVersioningState::Unversioned | BucketVersioningState::Suspended => {
         // Replace any existing `"null"` version and release its blob if unreferenced.
         let null_vm_key = version_meta_key(bucket_id, key, "null");
         if let Some(raw_vm) = txn.get(&null_vm_key, None).await? {
           let old_vm: ObjectVersionMeta = icode::decode(&raw_vm)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
-          if !old_vm.is_delete_marker {
-            enforce_delete_lock(false, Some(&old_vm.extra), now)?;
-            let old_b = i64::try_from(old_vm.size_byte).unwrap_or(i64::MAX);
-            delta_logical_bytes = new_bytes.saturating_sub(old_b);
-            delta_obj_cnt = 0;
+          if !old_vm.is_delete_marker() {
+            enforce_delete_lock(false, old_vm.extra.as_ref(), now)?;
           }
           let old_vk = object_version_key(
             bucket_id,
@@ -486,6 +504,11 @@ impl<
           if let Some(old_vraw) = txn.get(&old_vk, None).await? {
             let old_ver: ObjectVersionRecord = icode::decode(&old_vraw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
+            if !old_vm.is_delete_marker() {
+              let old_b = i64::try_from(old_ver.size_byte).unwrap_or(i64::MAX);
+              delta_logical_bytes = new_bytes.saturating_sub(old_b);
+              delta_obj_cnt = 0;
+            }
             if let Some(ok) = self
               .dec_blob_ref_in_txn(txn, fence_li, old_ver.blob_ref.as_ref())
               .await?
@@ -519,40 +542,38 @@ impl<
           }
         }
         if versioning == BucketVersioningState::Suspended {
-          String::from("null")
+          StoredVersionId::Null
         } else {
-          String::new()
+          StoredVersionId::Unversioned
         }
       }
-      BucketVersioningState::Enabled => format_version_id(hlc_ms, next_seq),
+      BucketVersioningState::Enabled => StoredVersionId::Assigned {
+        hlc_ms,
+        seq: next_seq,
+      },
     };
 
-    extra_rec.version_id = version_id.clone();
-    extra_rec.size_byte = size_byte;
-    extra_rec.updated_ms = hlc_ms;
+    extra_rec.set_version_kind(stored_version);
     let cur_rec = ObjectCurrentRecord {
-      bucket_id,
-      key: key.to_owned(),
       version_seq: next_seq,
       size_byte,
-      etag: etag_hi,
+      etag,
+      multipart_parts,
       placement,
+      updated_ms: hlc_ms,
       inline_data: inline_data.clone(),
       blob_ref: blob_ref.clone(),
-      updated_ms: hlc_ms,
+      ext_flags: 0,
     };
     let ver_rec = ObjectVersionRecord {
-      bucket_id,
-      key: key.to_owned(),
-      hlc_physical_ms: hlc_ms,
-      hlc_logical,
-      seq: next_seq,
       size_byte,
-      etag: etag_hi,
+      etag,
+      multipart_parts,
       is_current: true,
       placement,
       inline_data,
       blob_ref,
+      ext_flags: 0,
     };
 
     let cur_key = object_current_key(bucket_id, key);
@@ -566,38 +587,26 @@ impl<
     push_unique_fence(kv, fence_li, &ver_key)?;
     txn.put(ver_key, icode::encode(&ver_rec))?;
 
-    let stored_vid = if version_id.is_empty() {
-      String::from("null")
-    } else {
-      version_id.clone()
-    };
+    let is_null_version = !matches!(stored_version, StoredVersionId::Assigned { .. });
     let vlist = VersionListEntry {
-      version_id: stored_vid.clone(),
-      hlc_ms,
-      hlc_logical,
-      seq: next_seq,
-      is_delete_marker: false,
-      updated_ms: hlc_ms,
+      flags: VersionListEntry::pack_flags(false, is_null_version),
       size_byte,
-      etag_hi: extra_rec.etag_hi,
-      etag_lo: extra_rec.etag_lo,
-      multipart_parts: extra_rec.multipart_parts,
+      etag,
+      multipart_parts,
     };
     let vl_key = version_list_key(bucket_id, key, hlc_ms, hlc_logical, next_seq);
     push_unique_fence(kv, fence_li, &vl_key)?;
     txn.put(vl_key, icode::encode(&vlist))?;
 
-    let vm_key = version_meta_key(bucket_id, key, &stored_vid);
-    let vm = ObjectVersionMeta {
-      version_id: stored_vid,
+    let vm_key = version_meta_key(bucket_id, key, &stored_version.storage_key_id());
+    let mut vm = ObjectVersionMeta {
       hlc_ms,
       hlc_logical,
       seq: next_seq,
-      is_delete_marker: false,
-      updated_ms: hlc_ms,
-      size_byte,
-      extra: extra_rec,
+      flags: ObjectVersionMeta::pack_flags(false, is_null_version),
+      extra: None,
     };
+    vm.set_stripped_extra(extra_rec);
     push_unique_fence(kv, fence_li, &vm_key)?;
     txn.put(vm_key, icode::encode(&vm))?;
 
@@ -623,7 +632,7 @@ impl<
     )?;
 
     Ok(WriteObjectOutcome {
-      version_id,
+      version_id: stored_version.format_http(),
       orphan_blobs,
       delta: UsageDeltaSummary {
         logical_bytes: delta_logical_bytes,
