@@ -16,8 +16,8 @@ use crate::{
     MultipartPartRecord, MultipartUploadRecord, S3Store, bucket_cfg_key, bucket_cfg_range,
     cleanup_bucket_all_range, cleanup_bucket_key, cleanup_upload_all_range,
     cleanup_upload_bucket_range, cors_route_key, decode_cleanup_bucket_key,
-    decode_cleanup_upload_key, mp_part_range, mp_upload_bucket_range, mp_upload_index_bucket_range,
-    mp_upload_index_key, push_unique_fence,
+    decode_cleanup_upload_key, decode_mp_upload_key, mp_part_range, mp_upload_bucket_range,
+    mp_upload_index_bucket_range, mp_upload_index_key, push_unique_fence,
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -142,7 +142,7 @@ impl<
     &self,
     key: &[u8],
     bid: u64,
-    uid: &str,
+    uid: u64,
     should_stop: &SFn,
     rem_pages: &Cell<Option<usize>>,
   ) -> S3Result<bool> {
@@ -184,7 +184,10 @@ impl<
         if should_stop() {
           return Ok(false);
         }
-        let Ok(up) = icode::decode::<MultipartUploadRecord>(&pair.val) else {
+        let (Ok(up), Some((_, uid))) = (
+          icode::decode::<MultipartUploadRecord>(&pair.val),
+          decode_mp_upload_key(&pair.key),
+        ) else {
           log::warn!(
             "s3 discarding corrupt upload record during bucket retire: bucket={} key_len={}",
             bucket_id,
@@ -194,17 +197,12 @@ impl<
           continue;
         };
         if !self
-          .drain_multipart_parts_in_batches_with_stop(
-            bucket_id,
-            &up.upload_id,
-            should_stop,
-            rem_pages,
-          )
+          .drain_multipart_parts_in_batches_with_stop(bucket_id, uid, should_stop, rem_pages)
           .await?
         {
           return Ok(false);
         }
-        let idx_key = mp_upload_index_key(bucket_id, &up.key, &up.upload_id);
+        let idx_key = mp_upload_index_key(bucket_id, &up.key, uid);
         commit_delete_keys(kv, vec![pair.key, idx_key]).await?;
       }
       if batch_len < DELETE_BATCH_LIMIT {
@@ -242,7 +240,7 @@ impl<
             return Ok(true);
           };
           self
-            .finish_upload_cleanup(&pair.key, bucket_id, &uid, should_stop, rem_pages)
+            .finish_upload_cleanup(&pair.key, bucket_id, uid, should_stop, rem_pages)
             .await
         },
       )
@@ -321,7 +319,7 @@ impl<
             match decode_cleanup_upload_key(&pair.key) {
               Some((bid, uid)) => {
                 match self
-                  .finish_upload_cleanup(&pair.key, bid, &uid, should_stop, up_rem)
+                  .finish_upload_cleanup(&pair.key, bid, uid, should_stop, up_rem)
                   .await
                 {
                   Ok(false) => return Ok(false),
@@ -413,7 +411,7 @@ impl<
   pub(crate) async fn drain_multipart_parts_in_batches(
     &self,
     bucket_id: u64,
-    upload_id: &str,
+    upload_id: u64,
   ) -> S3Result<()> {
     let _ = self
       .drain_multipart_parts_in_batches_with_stop(bucket_id, upload_id, &|| false, &Cell::new(None))
@@ -424,7 +422,7 @@ impl<
   pub(crate) async fn drain_multipart_parts_in_batches_with_stop<SFn: Fn() -> bool>(
     &self,
     bucket_id: u64,
-    upload_id: &str,
+    upload_id: u64,
     should_stop: &SFn,
     rem_pages: &Cell<Option<usize>>,
   ) -> S3Result<bool> {

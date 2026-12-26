@@ -19,7 +19,8 @@ use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
   checksum::base64_encode,
   meta::{
-    DEFAULT_BUCKET_NS, MultipartPartRecord, ScopedBlobCoord, mp_part_range, push_unique_fence,
+    DEFAULT_BUCKET_NS, MultipartPartRecord, ScopedBlobCoord, mp_part_range, parse_upload_id,
+    push_unique_fence,
   },
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
@@ -437,7 +438,8 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
     assert_eq!(up1.status, 200);
     let etag1 = extract_header_tag(&up1, "etag");
 
-    let (ps1, pe1) = mp_part_range(bucket_id, &uid1);
+    let uid1_num = ok_or_fail(parse_upload_id(&uid1), "uid1");
+    let (ps1, pe1) = mp_part_range(bucket_id, uid1_num);
     let pairs1 = ok_or_fail(
       kv.scan(&KeyRange::forward(ps1, pe1, 4), None, None).await,
       "scan inline part",
@@ -511,7 +513,8 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
     assert_eq!(up2.status, 200);
     let etag2 = extract_header_tag(&up2, "etag");
 
-    let (ps2, pe2) = mp_part_range(bucket_id, &uid2);
+    let uid2_num = ok_or_fail(parse_upload_id(&uid2), "uid2");
+    let (ps2, pe2) = mp_part_range(bucket_id, uid2_num);
     let pairs2 = ok_or_fail(
       kv.scan(&KeyRange::forward(ps2, pe2, 4), None, None).await,
       "scan ool part",

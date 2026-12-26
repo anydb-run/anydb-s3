@@ -15,6 +15,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     MultipartPartRecord, ObjectExtraMeta, S3Store, SseCAlg, compute_etag_bytes, format_etag_bytes,
+    parse_upload_id,
   },
   multipart::{MAX_PART_NUMBER, PartTarget, apply_sse_headers},
   object::{check_read_preconditions, validate_object_key},
@@ -185,7 +186,7 @@ impl<
       bucket: dst_bucket,
       key: dst_key,
       part_number,
-      upload_id,
+      upload_id: upload_id_raw,
     } = target;
     validate_object_key(dst_key)?;
     if !(1..=MAX_PART_NUMBER).contains(&part_number) {
@@ -194,6 +195,7 @@ impl<
         "partNumber must be between 1 and 10000",
       ));
     }
+    let upload_id = parse_upload_id(upload_id_raw)?;
     let (src_bucket, src_key, src_vid) = parse_copy_source(copy_source)?;
     validate_object_key(&src_key)?;
     let src_action = if src_vid.is_some() {
@@ -254,9 +256,10 @@ impl<
     )?;
 
     let dst_ssec = parse_sse_c_headers(ctx, false)?;
-    let dst_enc_key: Option<[u8; 32]> = if !up.sse_c_alg.is_none() {
+    let dst_enc_key: Option<[u8; 32]> = if !up.sse.sse_c_alg().is_none() {
       let valid = dst_ssec.as_ref().is_some_and(|dk| {
-        up.sse_c_key_md5
+        up.sse
+          .sse_c_key_md5()
           .is_some_and(|exp| ct_eq(&dk.key_md5_raw, &exp))
       });
       if !valid {
@@ -271,13 +274,13 @@ impl<
         S3ErrCode::InvalidRequest,
         "SSE-C headers cannot be added to an unencrypted multipart upload",
       ));
-    } else if !up.sse_alg.is_none() {
+    } else if !up.sse.sse_alg().is_none() {
       let dek = self.sse_provider.borrow().unwrap_dek(
         dst_bucket_id,
         dst_key,
-        up.sse_alg,
-        &up.sse_kms_key_id,
-        &up.sse_env,
+        up.sse.sse_alg(),
+        up.sse.kms_key_id(),
+        up.sse.envelope_bytes().unwrap_or(&[]),
       )?;
       Some(*dek.as_bytes())
     } else {
@@ -410,10 +413,10 @@ impl<
         }
         Ok(apply_sse_headers(
           resp,
-          up.sse_alg,
-          &up.sse_kms_key_id,
-          up.sse_c_alg,
-          up.sse_c_key_md5,
+          up.sse.sse_alg(),
+          up.sse.kms_key_id(),
+          up.sse.sse_c_alg(),
+          up.sse.sse_c_key_md5(),
         ))
       }
       Err(err) => {

@@ -7,7 +7,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
-  meta::{mp_part_range, mp_upload_key},
+  meta::{mp_part_range, mp_upload_key, parse_upload_id},
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{ListPageReq, ObjStore};
@@ -409,13 +409,18 @@ async fn s3_gateway_concurrency_races_range416_and_abort_blob_release() {
     "abort must delete all part blobs from ObjStore"
   );
 
+  let abort_uid_num = parse_upload_id(&abort_uid).expect("uid");
   assert!(
-    kv.get(&mp_upload_key(race_res.resource_id, &abort_uid), None, None)
-      .await
-      .unwrap()
-      .is_none()
+    kv.get(
+      &mp_upload_key(race_res.resource_id, abort_uid_num),
+      None,
+      None
+    )
+    .await
+    .unwrap()
+    .is_none()
   );
-  let (ps, pe) = mp_part_range(race_res.resource_id, &abort_uid);
+  let (ps, pe) = mp_part_range(race_res.resource_id, abort_uid_num);
   assert!(
     kv.scan(&KeyRange::forward(ps, pe, 16), None, None)
       .await

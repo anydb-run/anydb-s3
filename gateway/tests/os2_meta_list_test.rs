@@ -15,7 +15,7 @@ use anydb_s3_gateway::{
   meta::{
     MultipartPartRecord, MultipartUploadRecord, OBJ_MP_PART, bucket_version_range,
     etag_bytes_from_halves, mp_part_key, mp_upload_bucket_range, mp_upload_index_bucket_range,
-    mp_upload_index_key, mp_upload_key, version_meta_key,
+    mp_upload_index_key, mp_upload_key, parse_upload_id, version_meta_key,
   },
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
@@ -585,8 +585,9 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
   )
   .await;
   let uid = xml_tag(init_mp.body_str(), "UploadId").expect("uid");
+  let uid_num = parse_upload_id(&uid).expect("uid_num");
   for pn in 1..=1200_u32 {
-    let pk = mp_part_key(list_bid, &uid, pn);
+    let pk = mp_part_key(list_bid, uid_num, pn);
     let rec = MultipartPartRecord {
       part_number: pn,
       size_byte: 1024,
@@ -635,18 +636,15 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
     .expect("drain")
     .resource_id;
   for i in 0..1100_u64 {
-    let uid_i = format!("{i:016x}");
     let key_i = format!("k{i:04}");
     let up = MultipartUploadRecord {
-      bucket_id: drain_bid,
-      upload_id: uid_i.clone(),
       key: key_i.clone(),
       created_ms: 1_700_000_000_000,
       ..MultipartUploadRecord::default()
     };
-    let uk = mp_upload_key(drain_bid, &uid_i);
-    let ik = mp_upload_index_key(drain_bid, &key_i, &uid_i);
-    let pk = mp_part_key(drain_bid, &uid_i, 1);
+    let uk = mp_upload_key(drain_bid, i);
+    let ik = mp_upload_index_key(drain_bid, &key_i, i);
+    let pk = mp_part_key(drain_bid, i, 1);
     let rec = MultipartPartRecord {
       part_number: 1,
       size_byte: 8,

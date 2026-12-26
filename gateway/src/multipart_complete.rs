@@ -25,11 +25,10 @@ use crate::{
   checksum::{decode_and_check_chunk_header, map_chunk_err},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BLOB_KIND_OBJECT, BlobEntry, DEFAULT_BUCKET_NS, HttpStdHeaders, MultipartPartRecord,
-    ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, S3Store, ScopedBlobCoord, SseMeta,
-    bucket_lifecycle_lock_key, cleanup_upload_key, etag_128_from_digest, etag_bytes_from_halves,
-    format_etag_bytes, mp_part_key, mp_part_range, mp_upload_index_key, mp_upload_key,
-    push_unique_fence,
+    BLOB_KIND_OBJECT, BlobEntry, DEFAULT_BUCKET_NS, MultipartPartRecord, ObjectExtraMeta, S3Store,
+    ScopedBlobCoord, bucket_lifecycle_lock_key, cleanup_upload_key, etag_128_from_digest,
+    etag_bytes_from_halves, format_etag_bytes, format_upload_id, mp_part_key, mp_part_range,
+    mp_upload_index_key, mp_upload_key, parse_upload_id, push_unique_fence,
   },
   multipart::{MAX_PART_NUMBER, apply_sse_headers},
   object::validate_object_key,
@@ -110,7 +109,7 @@ impl<
   async fn scan_and_verify_parts(
     &self,
     bucket_id: u64,
-    upload_id: &str,
+    upload_id: u64,
     req_parts: &[CompletePartReq],
   ) -> S3Result<Vec<(MultipartPartRecord, u64)>> {
     let mut prev_num = 0u32;
@@ -332,10 +331,11 @@ impl<
     session: &AuthSession,
     bucket: &str,
     key: &str,
-    upload_id: &str,
+    upload_id_raw: &str,
     body: &[u8],
   ) -> S3Result<Response> {
     validate_object_key(key)?;
+    let upload_id = parse_upload_id(upload_id_raw)?;
     let res = self
       .authorize_object(
         session,
@@ -389,9 +389,10 @@ impl<
       })
       .await?;
 
-    let is_encrypted = !upload.sse_c_alg.is_none() || !upload.sse_alg.is_none();
+    let is_encrypted = !upload.sse.sse_c_alg().is_none() || !upload.sse.sse_alg().is_none();
     let (global_hdr, trailer_bytes, expected_stored_len) = if is_encrypted {
-      let hdr = encode_mp_header(upload_id.as_bytes(), part_cnt).map_err(map_chunk_err)?;
+      let uid_str = format_upload_id(upload_id);
+      let hdr = encode_mp_header(uid_str.as_bytes(), part_cnt).map_err(map_chunk_err)?;
       let mut data_off = hdr.len() as u64;
       let mut plain_off = 0u64;
       let mut entries = Vec::with_capacity(selected_parts.len());
@@ -476,32 +477,9 @@ impl<
         crc32c: crc,
         blob_coord: blob_entry.as_ref().map(|e| e.blob_coord),
         content_type: upload.content_type.clone(),
-        opt: ObjectExtraMeta::build_opt(
-          ObjectUserAttrs {
-            user_meta: upload.user_meta.clone(),
-            tags: upload.tags.clone(),
-          },
-          HttpStdHeaders {
-            cache_control: upload.cache_control.clone(),
-            content_disposition: upload.content_disposition.clone(),
-            content_encoding: upload.content_encoding.clone(),
-            content_language: upload.content_language.clone(),
-            expires: upload.expires.clone(),
-          },
-          ObjectLockMeta {
-            retention_mode: upload.retention_mode,
-            retain_until_ms: upload.retain_until_ms,
-            legal_hold: upload.legal_hold,
-          },
-        ),
+        opt: upload.opt.clone(),
         checksum: None,
-        sse: SseMeta::from_parts_with_env(
-          upload.sse_alg,
-          upload.sse_kms_key_id.clone(),
-          upload.sse_env.clone(),
-          upload.sse_c_alg,
-          upload.sse_c_key_md5,
-        ),
+        sse: upload.sse.clone(),
         ext_flags: 0,
       };
 
@@ -659,10 +637,10 @@ impl<
         }
         Ok(apply_sse_headers(
           resp,
-          upload.sse_alg,
-          &upload.sse_kms_key_id,
-          upload.sse_c_alg,
-          upload.sse_c_key_md5,
+          upload.sse.sse_alg(),
+          upload.sse.kms_key_id(),
+          upload.sse.sse_c_alg(),
+          upload.sse.sse_c_key_md5(),
         ))
       }
       Err(err) => {

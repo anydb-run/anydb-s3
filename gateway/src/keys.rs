@@ -6,7 +6,7 @@ use anydb_spi_obj::ObjKey;
 use anydb_spi_type::TenantId;
 use ordkey::{KeyCursor, KeyEncoder, bytes_prefix_bounds, prefix_end};
 
-use crate::error::{S3Error, S3Result};
+use crate::error::{S3ErrCode, S3Error, S3Result};
 
 /// Gateway KV `b'o'` subdomain for per-object extended metadata (`(bucket_id, key)`).
 pub const OBJ_EXTRA_META: u8 = 0x30;
@@ -74,13 +74,44 @@ pub fn decode_extra_meta_key(raw: &[u8]) -> Option<(u64, String)> {
   Some((bucket_id, key))
 }
 
+/// Formats a 64-bit internal `upload_id` into canonical 16-character lowercase hex for HTTP/XML boundaries.
+#[must_use]
+pub fn format_upload_id(upload_id: u64) -> String {
+  format!("{upload_id:016x}")
+}
+
+/// Parses a 16-character hexadecimal S3 `uploadId` query parameter into `u64`.
+pub fn parse_upload_id(raw: &str) -> S3Result<u64> {
+  if raw.len() != 16 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+    return Err(S3Error::new(
+      S3ErrCode::InvalidArgument,
+      "uploadId must be 16 hexadecimal characters",
+    ));
+  }
+  u64::from_str_radix(raw, 16)
+    .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid uploadId"))
+}
+
 /// Encodes `MultipartUploadRecord` key.
 #[must_use]
-pub fn mp_upload_key(bucket_id: u64, upload_id: &str) -> Vec<u8> {
+pub fn mp_upload_key(bucket_id: u64, upload_id: u64) -> Vec<u8> {
   KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_MP_UPLOAD])
     .u64(bucket_id)
-    .bytes(upload_id.as_bytes())
+    .u64(upload_id)
     .finish()
+}
+
+/// Decodes `(bucket_id, upload_id)` from an `OBJ_MP_UPLOAD` key.
+#[must_use]
+pub fn decode_mp_upload_key(raw: &[u8]) -> Option<(u64, u64)> {
+  if raw.len() < 2 || raw[0] != OBJ_PREFIX || raw[1] != OBJ_MP_UPLOAD {
+    return None;
+  }
+  let mut cur = KeyCursor::new(&raw[2..]);
+  let bucket_id = cur.u64().ok()?;
+  let upload_id = cur.u64().ok()?;
+  cur.finish().ok()?;
+  Some((bucket_id, upload_id))
 }
 
 /// Half-open bounds covering all active multipart uploads of `bucket_id`.
@@ -95,11 +126,11 @@ pub fn mp_upload_bucket_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
 
 /// Encodes key-ordered multipart upload index key (`(bucket_id, key, upload_id)`).
 #[must_use]
-pub fn mp_upload_index_key(bucket_id: u64, key: &str, upload_id: &str) -> Vec<u8> {
+pub fn mp_upload_index_key(bucket_id: u64, key: &str, upload_id: u64) -> Vec<u8> {
   KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_MP_UPLOAD_INDEX])
     .u64(bucket_id)
     .bytes(key.as_bytes())
-    .bytes(upload_id.as_bytes())
+    .u64(upload_id)
     .finish()
 }
 
@@ -132,34 +163,34 @@ pub fn mp_upload_index_key_start(bucket_id: u64, key: &str) -> Vec<u8> {
 }
 
 /// Decodes `(bucket_id, key, upload_id)` from an `OBJ_MP_UPLOAD_INDEX` key.
-pub fn decode_mp_upload_index_key(raw: &[u8]) -> Option<(u64, String, String)> {
+pub fn decode_mp_upload_index_key(raw: &[u8]) -> Option<(u64, String, u64)> {
   if raw.len() < 2 || raw[0] != OBJ_PREFIX || raw[1] != OBJ_MP_UPLOAD_INDEX {
     return None;
   }
   let mut cur = KeyCursor::new(&raw[2..]);
   let bucket_id = cur.u64().ok()?;
   let key = String::from_utf8(cur.bytes().ok()?).ok()?;
-  let upload_id = String::from_utf8(cur.bytes().ok()?).ok()?;
+  let upload_id = cur.u64().ok()?;
   cur.finish().ok()?;
   Some((bucket_id, key, upload_id))
 }
 
 /// Encodes `MultipartPartRecord` key.
 #[must_use]
-pub fn mp_part_key(bucket_id: u64, upload_id: &str, part_number: u32) -> Vec<u8> {
+pub fn mp_part_key(bucket_id: u64, upload_id: u64, part_number: u32) -> Vec<u8> {
   KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_MP_PART])
     .u64(bucket_id)
-    .bytes(upload_id.as_bytes())
+    .u64(upload_id)
     .u32(part_number)
     .finish()
 }
 
 /// Half-open bounds covering all parts of `(bucket_id, upload_id)`.
 #[must_use]
-pub fn mp_part_range(bucket_id: u64, upload_id: &str) -> (Vec<u8>, Vec<u8>) {
+pub fn mp_part_range(bucket_id: u64, upload_id: u64) -> (Vec<u8>, Vec<u8>) {
   let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_MP_PART])
     .u64(bucket_id)
-    .bytes(upload_id.as_bytes())
+    .u64(upload_id)
     .finish();
   let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
   (start, end)
@@ -173,7 +204,7 @@ pub fn decode_mp_part_num(raw: &[u8]) -> Option<u32> {
   }
   let mut cur = KeyCursor::new(&raw[2..]);
   let _ = cur.u64().ok()?;
-  let _ = cur.bytes().ok()?;
+  let _ = cur.u64().ok()?;
   let part_num = cur.u32().ok()?;
   cur.finish().ok()?;
   Some(part_num)
@@ -333,10 +364,10 @@ pub fn version_prefix_bounds(bucket_id: u64, prefix: &str) -> Option<(Vec<u8>, V
 
 /// Encodes post-commit idempotent upload-parts cleanup marker `(bucket_id, upload_id)`.
 #[must_use]
-pub fn cleanup_upload_key(bucket_id: u64, upload_id: &str) -> Vec<u8> {
+pub fn cleanup_upload_key(bucket_id: u64, upload_id: u64) -> Vec<u8> {
   KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_UPLOAD])
     .u64(bucket_id)
-    .bytes(upload_id.as_bytes())
+    .u64(upload_id)
     .finish()
 }
 
@@ -376,7 +407,7 @@ pub fn cleanup_bucket_all_range() -> (Vec<u8>, Vec<u8>) {
 
 /// Decodes `(bucket_id, upload_id)` from a pending upload cleanup marker key.
 #[must_use]
-pub fn decode_cleanup_upload_key(raw: &[u8]) -> Option<(u64, String)> {
+pub fn decode_cleanup_upload_key(raw: &[u8]) -> Option<(u64, u64)> {
   if raw.len() < 3
     || raw[0] != OBJ_PREFIX
     || raw[1] != OBJ_CLEANUP_PENDING
@@ -386,7 +417,7 @@ pub fn decode_cleanup_upload_key(raw: &[u8]) -> Option<(u64, String)> {
   }
   let mut cur = KeyCursor::new(&raw[3..]);
   let bucket_id = cur.u64().ok()?;
-  let uid = String::from_utf8(cur.bytes().ok()?).ok()?;
+  let uid = cur.u64().ok()?;
   cur.finish().ok()?;
   Some((bucket_id, uid))
 }

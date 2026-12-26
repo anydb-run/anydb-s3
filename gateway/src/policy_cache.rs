@@ -6,7 +6,6 @@ use anydb_base::BoundedLru;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::AuthSession;
-use sha2::{Digest, Sha256};
 
 use crate::{
   bucket_cfg::{BucketPolicyRecord, CFG_PAB, CFG_POLICY, PublicAccessBlockConfig},
@@ -21,15 +20,15 @@ const POLICY_CACHE_CAP: usize = 256;
 
 #[derive(Clone)]
 struct CachedPolicy {
-  digest: [u8; 32],
+  policy_hash: u128,
   len: usize,
   compiled: Rc<CompiledPolicy>,
 }
 
-/// Bounded O(1) LRU cache mapping `bucket_id` to `(sha256, len, Rc<CompiledPolicy>)`.
+/// Bounded O(1) LRU cache mapping `bucket_id` to `(policy_hash, len, Rc<CompiledPolicy>)`.
 ///
 /// Raw `policy_json` strings (up to 20 KiB each) are never retained in memory;
-/// hits validate `(len, sha256)` in O(1) and promote the entry to MRU.
+/// hits validate `(policy_hash, len)` in O(1) without rehashing and promote the entry to MRU.
 pub(crate) struct PolicyCache {
   entries: BoundedLru<u64, CachedPolicy>,
 }
@@ -48,16 +47,19 @@ impl PolicyCache {
   pub(crate) fn get_or_compile(
     &self,
     bucket_id: u64,
+    policy_hash: u128,
     policy_json: &str,
   ) -> S3Result<Rc<CompiledPolicy>> {
+    let eff_hash = if policy_hash == 0 {
+      BucketPolicyRecord::compute_policy_hash(policy_json)
+    } else {
+      policy_hash
+    };
     let len = policy_json.len();
-    let digest_out = Sha256::digest(policy_json.as_bytes());
-    let mut digest = [0u8; 32];
-    digest.copy_from_slice(&digest_out);
     if let Some(compiled) = self
       .entries
       .with_mut(&bucket_id, |entry| {
-        (entry.len == len && entry.digest == digest).then(|| Rc::clone(&entry.compiled))
+        (entry.len == len && entry.policy_hash == eff_hash).then(|| Rc::clone(&entry.compiled))
       })
       .flatten()
     {
@@ -69,7 +71,7 @@ impl PolicyCache {
         let _ = self.entries.insert(
           bucket_id,
           CachedPolicy {
-            digest,
+            policy_hash: eff_hash,
             len,
             compiled: Rc::clone(&next),
           },
@@ -110,9 +112,10 @@ impl<
       return Ok(None);
     };
 
-    let compiled = self
-      .policy_cache
-      .get_or_compile(bucket_id, &rec.policy_json)?;
+    let compiled =
+      self
+        .policy_cache
+        .get_or_compile(bucket_id, rec.policy_hash, &rec.policy_json)?;
     let pab = if compiled.is_public {
       self
         .load_bucket_cfg::<PublicAccessBlockConfig>(bucket_id, CFG_PAB)

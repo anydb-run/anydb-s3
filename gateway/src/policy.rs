@@ -81,6 +81,7 @@ impl<
     let compiled = compile_bucket_policy(text)?;
     let is_public = compiled.is_public;
     let rec = BucketPolicyRecord {
+      policy_hash: BucketPolicyRecord::compute_policy_hash(text),
       policy_json: text.to_owned(),
       is_public,
     };

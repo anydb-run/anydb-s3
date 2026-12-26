@@ -18,8 +18,11 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
 use anydb_s3_gateway::{
-  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway, checksum::base64_encode,
-  meta::mp_part_range, sign_sigv4_headers, uri_encode, xml::utc_components_from_secs,
+  BoundS3Server, S3GatewayCfg, SigV4SignReq, bind_s3_gateway,
+  checksum::base64_encode,
+  meta::{mp_part_range, parse_upload_id},
+  sign_sigv4_headers, uri_encode,
+  xml::utc_components_from_secs,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{
@@ -716,7 +719,8 @@ async fn r2l5_06_multiwindow_range_over_4gib_ssec_streaming_copy_and_cleanup_swe
   )
   .await;
   assert_eq!(comp.status, 200);
-  let (ps, pe) = mp_part_range(bucket_id, &uid);
+  let uid_num = parse_upload_id(&uid).expect("uid");
+  let (ps, pe) = mp_part_range(bucket_id, uid_num);
   assert!(
     !kv
       .scan(&KeyRange::forward(ps.clone(), pe.clone(), 16), None, None)

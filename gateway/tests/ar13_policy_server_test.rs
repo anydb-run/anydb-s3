@@ -360,10 +360,10 @@ async fn seed_failing_upload_prefix<B: KvStore>(
   let fail_val = part_rec_val(1, Some(fail_coord));
   let mut items = Vec::with_capacity(cnt * 2);
   for i in 0..cnt {
-    let uid = format!("fail-{i:05}");
-    let fk = cleanup_upload_key(0, &uid);
+    let uid = i as u64;
+    let fk = cleanup_upload_key(0, uid);
     assert!(fk.as_slice() < bound_mk);
-    items.extend([(fk, vec![1]), (mp_part_key(0, &uid, 1), fail_val.clone())]);
+    items.extend([(fk, vec![1]), (mp_part_key(0, uid, 1), fail_val.clone())]);
   }
   put_kv_batches(kv, items).await;
   *obj.fail_key_substr.borrow_mut() =
@@ -374,9 +374,9 @@ async fn seed_tail_upload(
   kv: &MemKvStore,
   obj: &FailDeleteObjStore,
   cnt: usize,
-  tail: &str,
+  tail: u64,
 ) -> Vec<u8> {
-  let tail_coord = pcoord!(9, tail);
+  let tail_coord = pcoord!(9, "tail");
   put_coord(obj, tail_coord, b"tail").await;
   let mk = cleanup_upload_key(9, tail);
   seed_failing_upload_prefix(kv, obj, cnt, &mk).await;
@@ -389,9 +389,9 @@ async fn seed_tail_upload(
 }
 
 macro_rules! up_rec {
-  ($b:expr, $u:expr) => {{
+  () => {{
     let mut rec = MultipartUploadRecord::default();
-    (rec.bucket_id, rec.upload_id, rec.key) = ($b, $u.to_owned(), String::from("obj"));
+    rec.key = String::from("obj");
     icode::encode(&rec)
   }};
 }
@@ -631,8 +631,8 @@ async fn ar42_01_shared_quota_cursors_isolated_and_scan_error_preserves_cursor()
     S3Store::new_with_hooks(kv_a.clone(), obj_a.clone(), u_a, Rc::clone(&quota)).expect("a");
   let s_b = S3Store::new_with_hooks(kv_b.clone(), obj_b.clone(), u_b, quota).expect("b");
 
-  let tail_a_mk = seed_tail_upload(&kv_a.inner, &obj_a, 8250, "mp/tail-a").await;
-  let _ = seed_tail_upload(&kv_b, &obj_b, 8250, "mp/tail-b").await;
+  let tail_a_mk = seed_tail_upload(&kv_a.inner, &obj_a, 8250, 9001).await;
+  let _ = seed_tail_upload(&kv_b, &obj_b, 8250, 9002).await;
   assert!(
     sweep_err!(s_a) == S3ErrCode::InvalidArgument && sweep_err!(s_b) == S3ErrCode::InvalidArgument
   );
@@ -654,25 +654,19 @@ async fn ar42_01_retired_bucket_budget_bounded_and_corrupt_upload_discarded() {
   let (bkt_mk, mut items) = (cleanup_bucket_key(bid), Vec::with_capacity(35 * 256 + 4));
   items.extend([
     (bkt_mk.clone(), Vec::new()),
-    (mp_upload_key(bid, "bad-up"), vec![0xff, 0x00, 0xfe]),
-    (mp_upload_key(bid, "good-up"), up_rec!(bid, "good-up")),
-    (
-      mp_part_key(bid, "good-up", 1),
-      part_rec_val(1, Some(good_coord)),
-    ),
+    (mp_upload_key(bid, 1), vec![0xff, 0x00, 0xfe]),
+    (mp_upload_key(bid, 2), up_rec!()),
+    (mp_part_key(bid, 2, 1), part_rec_val(1, Some(good_coord))),
   ]);
-  items.extend((0..(35 * 256usize)).map(|i| {
-    (
-      mp_upload_index_key(bid, &format!("k-{i:05}"), "u1"),
-      vec![1],
-    )
-  }));
+  items.extend(
+    (0..(35 * 256usize)).map(|i| (mp_upload_index_key(bid, &format!("k-{i:05}"), 1), vec![1])),
+  );
   put_kv_batches(&kv, items).await;
 
   let b0 = kv.scan_call_cnt();
   assert!(sweep_ok!(store) == 0 && kv.scan_call_cnt() - b0 <= 64);
   assert!(kv_get(&kv, &bkt_mk).await.is_some());
-  for u in ["bad-up", "good-up"] {
+  for u in [1u64, 2u64] {
     assert_eq!(kv_get(&kv, &mp_upload_key(bid, u)).await, None);
   }
   assert!(blob_count(&obj, 16).await == 0 && sweep_ok!(store) == 1);
@@ -682,7 +676,7 @@ async fn ar42_01_retired_bucket_budget_bounded_and_corrupt_upload_discarded() {
 #[hio::test]
 async fn ar52_01_40_page_part_drain_bounded_and_resumes() {
   let (kv, obj, store) = mem_store!();
-  let (bid, uid) = (55u64, "huge-40p");
+  let (bid, uid) = (55u64, 40u64);
   let huge_coord = pcoord!(bid, "huge-blob");
   put_coord(&obj, huge_coord, b"p1").await;
   let (mk, inline, mut items) = (
@@ -708,7 +702,7 @@ async fn ar52_01_40_page_part_drain_bounded_and_resumes() {
 #[hio::test]
 async fn ar52_01_corrupt_part_and_invalid_obj_key_discarded_without_blocking() {
   let (kv, obj, store) = mem_store!();
-  let (bid, uid) = (66u64, "bad-parts");
+  let (bid, uid) = (66u64, 66u64);
   let good3 = pcoord!(bid, "good-part-3");
   put_coord(&obj, good3, b"ok").await;
   let mk = cleanup_upload_key(bid, uid);
@@ -727,7 +721,7 @@ async fn ar52_01_corrupt_part_and_invalid_obj_key_discarded_without_blocking() {
 async fn ar52_01_page2_scan_error_resumes_from_page2_without_rescanning_page1() {
   let (kv, obj) = (FailScanKvStore::new(), FailDeleteObjStore::new());
   let store = S3Store::new(kv.clone(), obj.clone()).expect("store");
-  let tail_mk = seed_tail_upload(&kv.inner, &obj, 280, "mp/page2-tail").await;
+  let tail_mk = seed_tail_upload(&kv.inner, &obj, 280, 9999).await;
   for _ in 0..9 {
     assert_eq!(sweep_err!(store), S3ErrCode::InvalidArgument);
   }
@@ -737,7 +731,7 @@ async fn ar52_01_page2_scan_error_resumes_from_page2_without_rescanning_page1() 
   assert_eq!(kv.fail_on_nth_scan.get(), 0);
   kv.scan_starts.borrow_mut().clear();
   assert_eq!(sweep_ok!(store), 1);
-  assert!(kv.scan_starts.borrow()[0] > cleanup_upload_key(0, "fail-00255"));
+  assert!(kv.scan_starts.borrow()[0] > cleanup_upload_key(0, 255));
   assert_drained(&kv.inner, &obj, &tail_mk, None).await;
 }
 
@@ -750,24 +744,23 @@ async fn seed_ar62_10part(
   let tail_mk = if bkt {
     cleanup_bucket_key(bid)
   } else {
-    cleanup_upload_key(bid, "ar62-255")
+    cleanup_upload_key(bid, 255)
   };
   let mut items = Vec::with_capacity(256 * 11 + 1);
   if bkt {
     items.push((tail_mk.clone(), Vec::new()));
   }
-  for i in 0..256u32 {
-    let uid = format!("ar62-{i:03}");
+  for i in 0..256u64 {
     let rec = if bkt {
-      (mp_upload_key(bid, &uid), up_rec!(bid, &uid))
+      (mp_upload_key(bid, i), up_rec!())
     } else {
-      (cleanup_upload_key(bid, &uid), Vec::new())
+      (cleanup_upload_key(bid, i), Vec::new())
     };
     items.push(rec);
     for pn in 1..=10u32 {
-      let c = pcoord!(bid, &format!("{uid}-{pn}"));
+      let c = pcoord!(bid, &format!("ar62-{i:03}-{pn}"));
       put_coord(obj, c, b"p").await;
-      items.push((mp_part_key(bid, &uid, pn), part_rec_val(pn, Some(c))));
+      items.push((mp_part_key(bid, i, pn), part_rec_val(pn, Some(c))));
     }
   }
   put_kv_batches(kv, items).await;

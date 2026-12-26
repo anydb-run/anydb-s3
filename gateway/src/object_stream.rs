@@ -24,7 +24,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BLOB_KIND_OBJECT, BLOB_KIND_PART, ChecksumDigest, ObjectExtraMeta, S3Store, ScopedBlobCoord,
-    SseAlg, SseMeta,
+    SseAlg, SseMeta, format_upload_id,
   },
   sha256_stream::PayloadDigestAcc,
   sigv4_chunked::ReqPayloadStream,
@@ -35,13 +35,8 @@ use crate::{
 pub(crate) type PreparedSseWrite = (Option<([u8; 32], Vec<u8>)>, String, Vec<u8>);
 
 pub(crate) enum StreamBlobTarget<'a> {
-  Object {
-    key: &'a str,
-  },
-  Part {
-    upload_id: &'a str,
-    part_number: u32,
-  },
+  Object { key: &'a str },
+  Part { upload_id: u64, part_number: u32 },
 }
 
 pub(crate) struct StreamQuotaCtx<'a> {
@@ -174,13 +169,16 @@ impl<
       StreamBlobTarget::Part {
         upload_id,
         part_number,
-      } => ScopedBlobCoord::new(
-        session.tenant_id,
-        bucket_id,
-        BLOB_KIND_PART,
-        &format!("{upload_id}/{part_number}"),
-        blob_id,
-      ),
+      } => {
+        let uid_str = format_upload_id(*upload_id);
+        ScopedBlobCoord::new(
+          session.tenant_id,
+          bucket_id,
+          BLOB_KIND_PART,
+          &format!("{uid_str}/{part_number}"),
+          blob_id,
+        )
+      }
     };
     let ok = coord.to_obj_key()?;
     Ok((blob_id, coord, ok))

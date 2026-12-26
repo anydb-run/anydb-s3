@@ -12,9 +12,9 @@ use crate::{
   auth::{CAP_S3_READ, QueryParams},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    MultipartPartRecord, S3Store, decode_mp_part_num, decode_mp_upload_index_key, mp_part_key,
-    mp_part_range, mp_upload_index_bucket_range, mp_upload_index_key_start,
-    mp_upload_index_prefix_bounds,
+    MultipartPartRecord, S3Store, decode_mp_part_num, decode_mp_upload_index_key, format_upload_id,
+    mp_part_key, mp_part_range, mp_upload_index_bucket_range, mp_upload_index_key_start,
+    mp_upload_index_prefix_bounds, parse_upload_id,
   },
   object::validate_object_key,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -39,10 +39,11 @@ impl<
     session: &AuthSession,
     bucket: &str,
     key: &str,
-    upload_id: &str,
+    upload_id_raw: &str,
     query: &QueryParams,
   ) -> S3Result<Response> {
     validate_object_key(key)?;
+    let upload_id = parse_upload_id(upload_id_raw)?;
     let res = self
       .authorize_object(
         session,
@@ -108,10 +109,11 @@ impl<
       }
     }
 
+    let upload_id_str = format_upload_id(upload_id);
     let xml = render_list_parts(&ListPartsXml {
       bucket,
       key,
-      upload_id,
+      upload_id: &upload_id_str,
       part_number_marker: marker,
       max_parts,
       is_truncated,
@@ -154,6 +156,13 @@ impl<
     }
     let key_marker = query.get("key-marker");
     let upload_id_marker = query.get("upload-id-marker");
+    let uid_marker = match key_marker
+      .filter(|s| !s.is_empty())
+      .and(upload_id_marker.filter(|s| !s.is_empty()))
+    {
+      Some(m) => Some(parse_upload_id(m)?),
+      None => None,
+    };
     let max_uploads = match query.get("max-uploads") {
       Some(v) => v
         .parse::<usize>()
@@ -236,8 +245,8 @@ impl<
           if let Some(km) = key_marker.filter(|s| !s.is_empty()) {
             match key.as_str().cmp(km) {
               Ordering::Less => continue,
-              Ordering::Equal => match upload_id_marker.filter(|s| !s.is_empty()) {
-                Some(um) if upload_id.as_str() <= um => continue,
+              Ordering::Equal => match uid_marker {
+                Some(um) if upload_id <= um => continue,
                 Some(_) => {}
                 None => continue,
               },
@@ -293,11 +302,12 @@ impl<
             )
           })?;
           let created_ms = u64::from_be_bytes(created_bytes);
+          let upload_id_str = format_upload_id(upload_id);
           next_km = Some(key.clone());
-          next_uidm = Some(upload_id.clone());
+          next_uidm = Some(upload_id_str.clone());
           upload_li.push(UploadXmlEntry {
             key,
-            upload_id,
+            upload_id: upload_id_str,
             created_ms,
           });
         }

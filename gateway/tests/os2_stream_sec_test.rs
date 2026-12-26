@@ -16,7 +16,7 @@ use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
   checksum::base64_encode,
-  meta::{ObjectExtraMeta, extra_meta_key, mp_part_range, mp_upload_key},
+  meta::{ObjectExtraMeta, extra_meta_key, mp_part_range, mp_upload_key, parse_upload_id},
   xml::utc_components_from_secs,
 };
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -470,13 +470,14 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     });
     let _ = up_t.await.expect("join up");
     assert_eq!(ab_t.await.expect("join abort").status, 204);
+    let uid_num = parse_upload_id(&uid).expect("uid");
     assert!(
-      kv.get(&mp_upload_key(abort_res.resource_id, &uid), None, None)
+      kv.get(&mp_upload_key(abort_res.resource_id, uid_num), None, None)
         .await
         .expect("g")
         .is_none()
     );
-    let (ps, pe) = mp_part_range(abort_res.resource_id, &uid);
+    let (ps, pe) = mp_part_range(abort_res.resource_id, uid_num);
     assert!(
       kv.scan(&KeyRange::forward(ps, pe, 16), None, None)
         .await

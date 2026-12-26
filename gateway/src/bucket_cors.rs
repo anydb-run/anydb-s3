@@ -8,7 +8,7 @@ use hio::srv::{Ctx, Method, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ, decode_s3_access_key, parse_s3_route},
-  bucket_cfg::{CFG_CORS, CFG_CORS_ROUTE, CorsConfig, CorsRule},
+  bucket_cfg::{CFG_CORS, CFG_CORS_ROUTE, CorsConfig, CorsRule, cors_methods_header},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     DEFAULT_BUCKET_NS, S3Store, bucket_cfg_key, cors_route_bucket_range, cors_route_key,
@@ -270,7 +270,7 @@ impl<
       .header("access-control-allow-origin", allow_origin)
       .header(
         "access-control-allow-methods",
-        rule.allowed_methods.join(", "),
+        cors_methods_header(rule.allowed_methods),
       )
       .header(
         "vary",
@@ -512,10 +512,7 @@ fn match_cors_rule<'a>(
       .allowed_origins
       .iter()
       .any(|pat| pat == "*" || origin_pattern_match(pat, origin));
-    let method_ok = rule
-      .allowed_methods
-      .iter()
-      .any(|m| m.eq_ignore_ascii_case(method));
+    let method_ok = rule.has_method(method);
     let headers_ok = req_headers.iter().all(|req_h| {
       rule
         .allowed_headers

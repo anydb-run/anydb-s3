@@ -21,7 +21,9 @@ use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, bind_s3_gateway,
   checksum::{base64_encode, open_sse_c_stored, ssec_object_aad, ssec_part_aad},
-  meta::{DEFAULT_BUCKET_NS, MultipartPartRecord, mp_part_range, push_unique_fence},
+  meta::{
+    DEFAULT_BUCKET_NS, MultipartPartRecord, mp_part_range, parse_upload_id, push_unique_fence,
+  },
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{
@@ -261,14 +263,13 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
     .expect("res")
     .expect("bucket")
     .resource_id;
-  let (ps, pe) = mp_part_range(bucket_id, &uid_ssec);
+  let (ps, pe) = mp_part_range(bucket_id, parse_upload_id(&uid_ssec).expect("uid"));
   let part_pairs = kv
     .scan(&KeyRange::forward(ps, pe, 8), None, None)
     .await
     .expect("scan part");
   assert_eq!(part_pairs.len(), 1);
-  let pair = &part_pairs[0];
-  let mut part_rec: MultipartPartRecord = icode_decode(&pair.val).expect("decode part");
+  let mut part_rec: MultipartPartRecord = icode_decode(&part_pairs[0].val).expect("decode part");
   let chunk_32k = 32 * 1024_u32;
   let mut repacked = Vec::new();
   let part_aad = ssec_part_aad(bucket_id, &uid_ssec, 1);
@@ -293,10 +294,10 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
     .expect("put 32k chunked part");
   part_rec.stored_byte = 0;
   let mut fence_li = Vec::new();
-  push_unique_fence(&kv, &mut fence_li, &pair.key).expect("fence");
+  push_unique_fence(&kv, &mut fence_li, &part_pairs[0].key).expect("fence");
   let mut txn = kv.begin(None).await.expect("txn");
   txn
-    .put(pair.key.clone(), icode_encode(&part_rec))
+    .put(part_pairs[0].key.clone(), icode_encode(&part_rec))
     .expect("put rec");
   txn.commit(&fence_li, None).await.expect("commit rec");
 

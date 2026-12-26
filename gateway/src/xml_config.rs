@@ -8,7 +8,7 @@ use crate::{
   auth::percent_decode,
   bucket_cfg::{
     BucketEncryptionConfig, BucketVersioningState, CorsConfig, CorsRule, LifecycleConfig,
-    LifecycleRule, ObjectLockConfig, PublicAccessBlockConfig,
+    LifecycleRule, ObjectLockConfig, PublicAccessBlockConfig, cors_method_bit, cors_methods_slice,
   },
   bucket_cors::is_valid_cors_origin_pattern,
   checksum::parse_http_or_iso_secs,
@@ -42,11 +42,8 @@ pub fn parse_cors_xml(raw: &[u8]) -> S3Result<CorsConfig> {
       .map(|s| unescape_xml(s.trim()))
       .filter(|s| !s.is_empty())
       .collect();
-    let allowed_methods: Vec<String> = iter_tag_blocks(block, "AllowedMethod")?
-      .into_iter()
-      .map(|s| unescape_xml(s.trim()))
-      .collect();
-    if allowed_origins.is_empty() || allowed_methods.is_empty() {
+    let raw_methods = iter_tag_blocks(block, "AllowedMethod")?;
+    if allowed_origins.is_empty() || raw_methods.is_empty() {
       return Err(S3Error::new(
         S3ErrCode::MalformedXml,
         "CORSRule requires AllowedOrigin and AllowedMethod",
@@ -60,13 +57,16 @@ pub fn parse_cors_xml(raw: &[u8]) -> S3Result<CorsConfig> {
         ));
       }
     }
-    for m in &allowed_methods {
-      if !matches!(m.as_str(), "GET" | "PUT" | "POST" | "DELETE" | "HEAD") {
+    let mut allowed_methods = 0u8;
+    for m in raw_methods {
+      let method_name = unescape_xml(m.trim());
+      let Some(bit) = cors_method_bit(method_name.as_str()) else {
         return Err(S3Error::new(
           S3ErrCode::InvalidRequest,
           "unsupported CORS AllowedMethod",
         ));
-      }
+      };
+      allowed_methods |= bit;
     }
     let allowed_headers: Vec<String> = iter_tag_blocks(block, "AllowedHeader")?
       .into_iter()
@@ -122,8 +122,8 @@ pub fn render_cors_xml(cfg: &CorsConfig) -> String {
     for o in &r.allowed_origins {
       let _ = write!(out, "<AllowedOrigin>{}</AllowedOrigin>", escape_xml(o));
     }
-    for m in &r.allowed_methods {
-      let _ = write!(out, "<AllowedMethod>{}</AllowedMethod>", escape_xml(m));
+    for m in cors_methods_slice(r.allowed_methods) {
+      let _ = write!(out, "<AllowedMethod>{m}</AllowedMethod>");
     }
     for h in &r.allowed_headers {
       let _ = write!(out, "<AllowedHeader>{}</AllowedHeader>", escape_xml(h));
@@ -367,7 +367,7 @@ pub fn parse_lifecycle_xml(raw: &[u8]) -> S3Result<LifecycleConfig> {
       first_tag_text(block, "Prefix")?.unwrap_or_default()
     };
     let mut expiration_days = None;
-    let mut expiration_date = String::new();
+    let mut expiration_date: Option<u64> = None;
     let mut expired_object_delete_marker = false;
     if let Some(exp) = iter_tag_blocks(block, "Expiration")?.first() {
       if let Some(d_str) = first_tag_text(exp, "Days")? {
@@ -383,13 +383,15 @@ pub fn parse_lifecycle_xml(raw: &[u8]) -> S3Result<LifecycleConfig> {
         expiration_days = Some(d);
       }
       if let Some(date_str) = first_tag_text(exp, "Date")? {
-        if parse_http_or_iso_secs(&date_str).is_none() {
-          return Err(S3Error::new(
-            S3ErrCode::InvalidArgument,
-            "invalid Expiration ISO-8601 Date",
-          ));
-        }
-        expiration_date = date_str;
+        let secs = parse_http_or_iso_secs(&date_str)
+          .filter(|&s| s >= 0)
+          .ok_or_else(|| {
+            S3Error::new(
+              S3ErrCode::InvalidArgument,
+              "invalid Expiration ISO-8601 Date",
+            )
+          })?;
+        expiration_date = Some((secs as u64).saturating_mul(1_000));
       }
       if let Some(dm_str) = first_tag_text(exp, "ExpiredObjectDeleteMarker")? {
         expired_object_delete_marker = dm_str.eq_ignore_ascii_case("true");
@@ -460,16 +462,14 @@ pub fn render_lifecycle_xml(cfg: &LifecycleConfig) -> String {
       escape_xml(&r.prefix),
       if r.enabled { "Enabled" } else { "Disabled" },
     );
-    if r.expiration_days.is_some()
-      || !r.expiration_date.is_empty()
-      || r.expired_object_delete_marker
+    if r.expiration_days.is_some() || r.expiration_date.is_some() || r.expired_object_delete_marker
     {
       out.push_str("<Expiration>");
       if let Some(d) = r.expiration_days {
         let _ = write!(out, "<Days>{}</Days>", ibuf.format(d));
       }
-      if !r.expiration_date.is_empty() {
-        let _ = write!(out, "<Date>{}</Date>", escape_xml(&r.expiration_date));
+      if let Some(ms) = r.expiration_date {
+        let _ = write!(out, "<Date>{}</Date>", format_iso8601_ms(ms));
       }
       if r.expired_object_delete_marker {
         out.push_str("<ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker>");
@@ -524,7 +524,7 @@ pub fn parse_encryption_xml(raw: &[u8]) -> S3Result<BucketEncryptionConfig> {
   let bucket_key_enabled =
     first_tag_text(text, "BucketKeyEnabled")?.is_some_and(|v| v.eq_ignore_ascii_case("true"));
   Ok(BucketEncryptionConfig {
-    sse_algorithm,
+    sse_algorithm: sse_algorithm.tag(),
     kms_key_id,
     bucket_key_enabled,
   })
@@ -537,7 +537,7 @@ pub fn render_encryption_xml(cfg: &BucketEncryptionConfig) -> String {
   let _ = write!(
     out,
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ServerSideEncryptionConfiguration xmlns=\"{S3_XMLNS}\"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>{}</SSEAlgorithm>",
-    escape_xml(cfg.sse_algorithm.as_header()),
+    escape_xml(cfg.alg().as_header()),
   );
   if !cfg.kms_key_id.is_empty() {
     let _ = write!(

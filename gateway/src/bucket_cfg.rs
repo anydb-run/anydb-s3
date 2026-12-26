@@ -6,6 +6,7 @@ use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::AuthSession;
 use hio::srv::{Response, StatusCode};
 use icode::{Decode, Encode};
+use sha2::{Digest, Sha256};
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
@@ -44,6 +45,50 @@ pub enum BucketVersioningState {
   Suspended = 2,
 }
 
+/// `CorsRule::allowed_methods` bitmask flag for HTTP `GET`.
+pub const CORS_METHOD_GET: u8 = 1 << 0;
+/// `CorsRule::allowed_methods` bitmask flag for HTTP `PUT`.
+pub const CORS_METHOD_PUT: u8 = 1 << 1;
+/// `CorsRule::allowed_methods` bitmask flag for HTTP `POST`.
+pub const CORS_METHOD_POST: u8 = 1 << 2;
+/// `CorsRule::allowed_methods` bitmask flag for HTTP `DELETE`.
+pub const CORS_METHOD_DELETE: u8 = 1 << 3;
+/// `CorsRule::allowed_methods` bitmask flag for HTTP `HEAD`.
+pub const CORS_METHOD_HEAD: u8 = 1 << 4;
+
+const CORS_METHOD_BITS: [(u8, &str); 5] = [
+  (CORS_METHOD_GET, "GET"),
+  (CORS_METHOD_PUT, "PUT"),
+  (CORS_METHOD_POST, "POST"),
+  (CORS_METHOD_DELETE, "DELETE"),
+  (CORS_METHOD_HEAD, "HEAD"),
+];
+
+/// Maps an HTTP method string (case-insensitive) to its `CorsRule::allowed_methods` bit.
+#[must_use]
+pub fn cors_method_bit(method: &str) -> Option<u8> {
+  CORS_METHOD_BITS
+    .iter()
+    .find(|(_, name)| name.eq_ignore_ascii_case(method))
+    .map(|(bit, _)| *bit)
+}
+
+/// Lists the allowed HTTP method strings encoded in a `CorsRule::allowed_methods` bitmask.
+#[must_use]
+pub fn cors_methods_slice(mask: u8) -> Vec<&'static str> {
+  CORS_METHOD_BITS
+    .iter()
+    .filter(|(bit, _)| (mask & *bit) != 0)
+    .map(|(_, name)| *name)
+    .collect()
+}
+
+/// Formats `Access-Control-Allow-Methods` from a `CorsRule::allowed_methods` bitmask.
+#[must_use]
+pub fn cors_methods_header(mask: u8) -> String {
+  cors_methods_slice(mask).join(", ")
+}
+
 /// One CORS rule inside `CORSConfiguration`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct CorsRule {
@@ -51,8 +96,8 @@ pub struct CorsRule {
   pub id: String,
   /// Allowed origin patterns (exact or `*`).
   pub allowed_origins: Vec<String>,
-  /// Allowed HTTP methods (`GET`, `PUT`, `POST`, `DELETE`, `HEAD`).
-  pub allowed_methods: Vec<String>,
+  /// Allowed HTTP methods bitmask (`CORS_METHOD_GET..CORS_METHOD_HEAD`).
+  pub allowed_methods: u8,
   /// Allowed request headers (exact or `*`).
   pub allowed_headers: Vec<String>,
   /// Headers exposed to browser clients.
@@ -60,6 +105,14 @@ pub struct CorsRule {
   /// Preflight cache max-age in seconds.
   #[icode(default)]
   pub max_age_seconds: Option<u32>,
+}
+
+impl CorsRule {
+  /// Returns `true` when `method` (case-insensitive) is enabled in `allowed_methods`.
+  #[must_use]
+  pub fn has_method(&self, method: &str) -> bool {
+    cors_method_bit(method).is_some_and(|bit| (self.allowed_methods & bit) != 0)
+  }
 }
 
 /// Persisted bucket CORS configuration.
@@ -87,11 +140,25 @@ pub struct PublicAccessBlockConfig {
 /// Persisted bucket policy document and public-status flag.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct BucketPolicyRecord {
+  /// Compact 128-bit fingerprint of `policy_json` for O(1) cache verification.
+  pub policy_hash: u128,
   /// Raw JSON policy text.
   pub policy_json: String,
   /// Whether the policy allows public (`"*"`) principal access.
   #[icode(default)]
   pub is_public: bool,
+}
+
+impl BucketPolicyRecord {
+  /// Computes a deterministic 128-bit SHA-256 prefix fingerprint for `policy_json`.
+  #[must_use]
+  pub fn compute_policy_hash(policy_json: &str) -> u128 {
+    let digest = Sha256::digest(policy_json.as_bytes());
+    u128::from_be_bytes([
+      digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+      digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15],
+    ])
+  }
 }
 
 /// One lifecycle rule inside `LifecycleConfiguration`.
@@ -105,8 +172,8 @@ pub struct LifecycleRule {
   pub enabled: bool,
   /// Current-version expiration days.
   pub expiration_days: Option<u32>,
-  /// Current-version expiration ISO date.
-  pub expiration_date: String,
+  /// Current-version expiration timestamp in epoch milliseconds.
+  pub expiration_date: Option<u64>,
   /// Expired object delete marker cleanup flag.
   pub expired_object_delete_marker: bool,
   /// Noncurrent-version expiration days.
@@ -130,13 +197,25 @@ pub struct LifecycleConfig {
 /// Persisted bucket default server-side encryption configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct BucketEncryptionConfig {
-  /// `SseAlg::Aes256` or `SseAlg::AwsKms`.
-  pub sse_algorithm: SseAlg,
+  /// Encoded [`SseAlg`] wire tag (`1` = `AES256`, `2` = `aws:kms`).
+  pub sse_algorithm: u8,
   /// Optional KMS key identifier.
   pub kms_key_id: String,
   /// Whether bucket key optimization is enabled.
   #[icode(default)]
   pub bucket_key_enabled: bool,
+}
+
+impl BucketEncryptionConfig {
+  /// Decodes the compact `u8` tag into [`SseAlg`].
+  #[must_use]
+  pub const fn alg(&self) -> SseAlg {
+    match self.sse_algorithm {
+      1 => SseAlg::Aes256,
+      2 => SseAlg::AwsKms,
+      _ => SseAlg::None,
+    }
+  }
 }
 
 /// Persisted bucket object lock configuration.
@@ -600,7 +679,7 @@ impl<
     self
       .sse_provider
       .borrow()
-      .ensure_supported(cfg.sse_algorithm, &cfg.kms_key_id)?;
+      .ensure_supported(cfg.alg(), &cfg.kms_key_id)?;
     self
       .save_bucket_cfg(res.resource_id, CFG_ENCRYPTION, &cfg)
       .await?;

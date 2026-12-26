@@ -16,7 +16,7 @@ use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, S3Store, bind_s3_gateway,
   checksum::{SseKeyProvider, base64_encode},
-  meta::{ObjectExtraMeta, extra_meta_key, mp_part_range},
+  meta::{ObjectExtraMeta, extra_meta_key, mp_part_range, parse_upload_id},
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{
@@ -338,7 +338,8 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   assert_eq!(got.body.len(), 80 * 1024);
 
   // Part records and blobs remained pending due to fail_delete=true; recover via sweep_pending_cleanups.
-  let (ps, pe) = mp_part_range(bucket_id, &uid);
+  let uid_num = parse_upload_id(&uid).expect("uid");
+  let (ps, pe) = mp_part_range(bucket_id, uid_num);
   let leftover_parts = kv
     .scan(&KeyRange::forward(ps.clone(), pe.clone(), 64), None, None)
     .await

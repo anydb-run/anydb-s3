@@ -123,7 +123,7 @@ pub(crate) fn extract_put_headers<G>(
       "KMS key id requires x-amz-server-side-encryption: aws:kms",
     ));
   } else if let Some(def) = enc_cfg {
-    (def.sse_algorithm, def.kms_key_id.clone())
+    (def.alg(), def.kms_key_id.clone())
   } else {
     (SseAlg::None, String::new())
   };

@@ -17,9 +17,10 @@ use crate::{
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BLOB_KIND_PART, DEFAULT_BUCKET_NS, MultipartPartRecord, MultipartUploadRecord, S3Store,
-    ScopedBlobCoord, SseAlg, SseCAlg, bucket_lifecycle_lock_key, cleanup_upload_key,
-    format_etag_bytes, mp_part_key, mp_upload_index_key, mp_upload_key, push_unique_fence,
+    BLOB_KIND_PART, DEFAULT_BUCKET_NS, HttpStdHeaders, MultipartPartRecord, MultipartUploadRecord,
+    ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, S3Store, ScopedBlobCoord, SseAlg, SseCAlg,
+    SseMeta, bucket_lifecycle_lock_key, cleanup_upload_key, format_etag_bytes, format_upload_id,
+    mp_part_key, mp_upload_index_key, mp_upload_key, parse_upload_id, push_unique_fence,
   },
   object::validate_object_key,
   object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget},
@@ -80,7 +81,7 @@ impl<
   pub(crate) async fn load_upload(
     &self,
     bucket_id: u64,
-    upload_id: &str,
+    upload_id: u64,
     expected_key: &str,
   ) -> S3Result<MultipartUploadRecord> {
     let ukey = mp_upload_key(bucket_id, upload_id);
@@ -106,13 +107,14 @@ impl<
     &self,
     tenant_id: TenantId,
     bucket_id: u64,
-    upload_id: &str,
+    upload_id: u64,
     part_number: u32,
     cipher_key: Option<&[u8; 32]>,
     data: &[u8],
   ) -> S3Result<(Vec<u8>, Option<ScopedBlobCoord>, Option<ObjKey>, u32, u64)> {
+    let uid_str = format_upload_id(upload_id);
     if let Some(enc_key) = cipher_key {
-      let aad = ssec_part_aad(bucket_id, upload_id, part_number);
+      let aad = ssec_part_aad(bucket_id, &uid_str, part_number);
       let est_len = chunked_sealed_total_len(data.len() as u64, SSEC_CHUNK_BYTE as u32)?;
       if est_len <= INLINE_MAX_BYTE {
         let sealed = seal_sse_c_chunked(enc_key, &aad, data)?;
@@ -125,7 +127,7 @@ impl<
         tenant_id,
         bucket_id,
         BLOB_KIND_PART,
-        &format!("{upload_id}/{part_number}"),
+        &format!("{uid_str}/{part_number}"),
         part_seq,
       );
       let ok = coord.to_obj_key()?;
@@ -155,7 +157,7 @@ impl<
       tenant_id,
       bucket_id,
       BLOB_KIND_PART,
-      &format!("{upload_id}/{part_number}"),
+      &format!("{uid_str}/{part_number}"),
       part_seq,
     );
     let ok = coord.to_obj_key()?;
@@ -179,7 +181,7 @@ impl<
   pub(crate) async fn commit_part_record(
     &self,
     bucket_id: u64,
-    upload_id: &str,
+    upload_id: u64,
     part_number: u32,
     part_rec: &MultipartPartRecord,
   ) -> S3Result<Option<ObjKey>> {
@@ -279,34 +281,41 @@ impl<
       &hdrs.sse_kms_key_id,
     )?;
 
-    let id = self.plane.alloc_global(b"s3_upload").await?;
-    let upload_id = format!("{id:016x}");
+    let upload_id = self.plane.alloc_global(b"s3_upload").await?;
     let rec = MultipartUploadRecord {
-      bucket_id: res.resource_id,
-      upload_id: upload_id.clone(),
       key: key.to_owned(),
       content_type: hdrs.content_type,
-      user_meta: hdrs.user_meta,
-      cache_control: hdrs.cache_control,
-      content_disposition: hdrs.content_disposition,
-      content_encoding: hdrs.content_encoding,
-      content_language: hdrs.content_language,
-      expires: hdrs.expires,
       checksum_alg,
-      sse_alg: hdrs.sse_alg,
-      sse_kms_key_id: eff_kms_key_id.clone(),
-      sse_c_alg,
-      sse_c_key_md5,
-      retention_mode: hdrs.retention_mode,
-      retain_until_ms: hdrs.retain_until_ms,
-      legal_hold: hdrs.legal_hold,
-      tags: hdrs.tags,
+      sse: SseMeta::from_parts_with_env(
+        hdrs.sse_alg,
+        eff_kms_key_id.clone(),
+        sse_env,
+        sse_c_alg,
+        sse_c_key_md5,
+      ),
+      opt: ObjectExtraMeta::build_opt(
+        ObjectUserAttrs {
+          user_meta: hdrs.user_meta,
+          tags: hdrs.tags,
+        },
+        HttpStdHeaders {
+          cache_control: hdrs.cache_control,
+          content_disposition: hdrs.content_disposition,
+          content_encoding: hdrs.content_encoding,
+          content_language: hdrs.content_language,
+          expires: hdrs.expires,
+        },
+        ObjectLockMeta {
+          retention_mode: hdrs.retention_mode,
+          retain_until_ms: hdrs.retain_until_ms,
+          legal_hold: hdrs.legal_hold,
+        },
+      ),
       created_ms: now,
-      sse_env,
     };
     let kv = self.plane.store();
-    let ukey = mp_upload_key(res.resource_id, &upload_id);
-    let idx_key = mp_upload_index_key(res.resource_id, key, &upload_id);
+    let ukey = mp_upload_key(res.resource_id, upload_id);
+    let idx_key = mp_upload_index_key(res.resource_id, key, upload_id);
     let lock_key = bucket_lifecycle_lock_key(res.resource_id);
     let raw_rec = icode::encode(&rec);
     let idx_val = now.to_be_bytes().to_vec();
@@ -353,7 +362,8 @@ impl<
       }
     }
 
-    let xml = render_create_multipart(bucket, key, &upload_id);
+    let upload_id_str = format_upload_id(upload_id);
+    let xml = render_create_multipart(bucket, key, &upload_id_str);
     let resp = Response::new(StatusCode::OK)
       .header("content-type", "application/xml")
       .body(xml.into_bytes());
@@ -396,7 +406,7 @@ impl<
       bucket,
       key,
       part_number,
-      upload_id,
+      upload_id: upload_id_raw,
     } = target;
     validate_object_key(key)?;
     if !(1..=MAX_PART_NUMBER).contains(&part_number) {
@@ -405,6 +415,7 @@ impl<
         "partNumber must be between 1 and 10000",
       ));
     }
+    let upload_id = parse_upload_id(upload_id_raw)?;
     let res = self
       .authorize_object(
         session,
@@ -418,7 +429,7 @@ impl<
     let up = self.load_upload(bucket_id, upload_id, key).await?;
 
     let req_ssec = parse_sse_c_headers(ctx, false)?;
-    let part_enc_key: Option<[u8; 32]> = if !up.sse_c_alg.is_none() {
+    let part_enc_key: Option<[u8; 32]> = if !up.sse.sse_c_alg().is_none() {
       let ssec = req_ssec.as_ref().ok_or_else(|| {
         S3Error::new(
           S3ErrCode::InvalidRequest,
@@ -426,7 +437,8 @@ impl<
         )
       })?;
       let matches = up
-        .sse_c_key_md5
+        .sse
+        .sse_c_key_md5()
         .is_some_and(|exp| ct_eq(&ssec.key_md5_raw, &exp));
       if !matches {
         return Err(S3Error::new(
@@ -442,13 +454,13 @@ impl<
           "SSE-C headers cannot be added to an unencrypted multipart upload",
         ));
       }
-      if !up.sse_alg.is_none() {
+      if !up.sse.sse_alg().is_none() {
         let dek = self.sse_provider.borrow().unwrap_dek(
           bucket_id,
           key,
-          up.sse_alg,
-          &up.sse_kms_key_id,
-          &up.sse_env,
+          up.sse.sse_alg(),
+          up.sse.kms_key_id(),
+          up.sse.envelope_bytes().unwrap_or(&[]),
         )?;
         Some(*dek.as_bytes())
       } else {
@@ -456,9 +468,10 @@ impl<
       }
     };
 
+    let uid_str = format_upload_id(upload_id);
     let part_aad = part_enc_key
       .as_ref()
-      .map(|_| ssec_part_aad(bucket_id, upload_id, part_number));
+      .map(|_| ssec_part_aad(bucket_id, &uid_str, part_number));
     let cipher_arg = part_enc_key
       .as_ref()
       .zip(part_aad.as_ref())
@@ -547,10 +560,10 @@ impl<
         resp = apply_checksum_header(resp, checksum);
         Ok(apply_sse_headers(
           resp,
-          up.sse_alg,
-          &up.sse_kms_key_id,
-          up.sse_c_alg,
-          up.sse_c_key_md5,
+          up.sse.sse_alg(),
+          up.sse.kms_key_id(),
+          up.sse.sse_c_alg(),
+          up.sse.sse_c_key_md5(),
         ))
       }
       Err(err) => {
@@ -568,9 +581,10 @@ impl<
     session: &AuthSession,
     bucket: &str,
     key: &str,
-    upload_id: &str,
+    upload_id_raw: &str,
   ) -> S3Result<Response> {
     validate_object_key(key)?;
+    let upload_id = parse_upload_id(upload_id_raw)?;
     let res = self
       .authorize_object(
         session,

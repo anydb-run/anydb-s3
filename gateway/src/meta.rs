@@ -211,53 +211,22 @@ impl VersionListEntry {
   }
 }
 
-/// Active multipart upload metadata row.
+/// Active multipart upload metadata row (bucket_id and u64 upload_id live in the KV key).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct MultipartUploadRecord {
-  /// Owning bucket id.
-  pub bucket_id: u64,
-  /// Multipart upload identifier.
-  pub upload_id: String,
   /// Target logical object key.
   pub key: String,
   /// Content-Type supplied at initiation.
   pub content_type: String,
-  /// Custom `x-amz-meta-*` user headers supplied at initiation.
-  pub user_meta: Vec<(String, String)>,
-  /// Standard `Cache-Control` header supplied at initiation.
-  pub cache_control: String,
-  /// Standard `Content-Disposition` header supplied at initiation.
-  pub content_disposition: String,
-  /// Standard `Content-Encoding` header supplied at initiation.
-  pub content_encoding: String,
-  /// Standard `Content-Language` header supplied at initiation.
-  pub content_language: String,
-  /// Standard `Expires` header supplied at initiation.
-  pub expires: String,
   /// Requested checksum algorithm (`0` = none).
   pub checksum_alg: u8,
-  /// Server-side encryption algorithm discriminator.
-  pub sse_alg: SseAlg,
-  /// KMS key identifier.
-  pub sse_kms_key_id: String,
-  /// SSE-C customer algorithm discriminator.
-  pub sse_c_alg: SseCAlg,
-  /// Raw 128-bit MD5 of SSE-C customer key.
-  pub sse_c_key_md5: Option<[u8; 16]>,
-  /// Initial object lock retention mode.
-  pub retention_mode: u8,
-  /// Initial object lock retain-until epoch ms.
-  pub retain_until_ms: u64,
-  /// Initial legal hold state.
-  pub legal_hold: bool,
-  /// Tags supplied at initiation via `x-amz-tagging`.
-  pub tags: Vec<(String, String)>,
+  /// Unified SSE-S3/SSE-KMS/SSE-C metadata.
+  pub sse: SseMeta,
+  /// Sparse optional attributes (`user_meta`, tags, HTTP standard headers, object lock).
+  pub opt: Option<ObjectOptMeta>,
   /// Creation timestamp in epoch ms.
   #[icode(default)]
   pub created_ms: u64,
-  /// Serialized `chunk_aead::EnvelopeHeader` for multipart SSE-S3/SSE-KMS uploads.
-  #[icode(default)]
-  pub sse_env: Vec<u8>,
 }
 
 /// Uploaded multipart part metadata row.
