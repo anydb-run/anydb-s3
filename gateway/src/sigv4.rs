@@ -5,7 +5,7 @@ use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi, TriggerCtx};
 use anydb_spi_type::{EngineId, PrincipalId};
 use anydb_tenant::TenantPlane;
 use aws_sigv4::{
-  CanonicalInput, HeaderLookup, STREAMING_SIGNED, STREAMING_SIGNED_TRAILER,
+  CanonicalInput, EMPTY_SHA256_HEX, HeaderLookup, STREAMING_SIGNED, STREAMING_SIGNED_TRAILER,
   STREAMING_UNSIGNED_TRAILER, UNSIGNED_PAYLOAD, ct_eq, derive_signing_key, parse_request,
   parse_sha256_hex, sha256_hex as sigv4_sha256_hex, verify_request,
 };
@@ -19,7 +19,6 @@ use crate::{
   auth::{QueryParams, now_secs, resolve_s3_credential},
   error::{S3ErrCode, S3Error, S3Result},
   sigv4_chunked::{AwsChunkedCfg, ReqPayloadStream, StreamingKind},
-  sigv4_sign::EMPTY_SHA256_HEX,
 };
 
 struct CtxHeaderLookup<'a, G>(&'a Ctx<G>);
@@ -54,6 +53,20 @@ pub fn parse_amz_date(raw: &str) -> S3Result<i64> {
   aws_sigv4::parse_amz_date(raw).map_err(map_sigv4_err)
 }
 
+/// Phase-1 fail-closed boundary for temporary session tokens (`X-Amz-Security-Token`).
+///
+/// Phase-2 will resolve and enforce scoped STS session constraints backed by
+/// `anydb/tenant` and `anydb/rel/sys` credential session tables.
+fn validate_security_token_phase1(token: Option<&str>) -> S3Result<()> {
+  if token.is_some() {
+    return Err(S3Error::new(
+      S3ErrCode::AccessDenied,
+      "invalid or unissued temporary security token",
+    ));
+  }
+  Ok(())
+}
+
 async fn verify_hdr_payload_sha256<G>(
   ctx: &Ctx<G>,
   hdr_hash: &str,
@@ -61,7 +74,8 @@ async fn verify_hdr_payload_sha256<G>(
   stream_sha256: &mut Option<[u8; 32]>,
   prebuffered_body: &mut Option<Vec<u8>>,
 ) -> S3Result<String> {
-  if hdr_hash == UNSIGNED_PAYLOAD {
+  let hdr_hash = hdr_hash.trim();
+  if hdr_hash.eq_ignore_ascii_case(UNSIGNED_PAYLOAD) {
     return Ok(String::from(UNSIGNED_PAYLOAD));
   }
   if hdr_hash == STREAMING_SIGNED {
@@ -194,12 +208,7 @@ pub(crate) async fn authenticate_sigv4_stream<G, S: KvStore + CdcSource + Clone>
   let seed_sig = verify_request(&parsed, &canon_input, &secret, now_secs(), max_skew_secs)
     .map_err(map_sigv4_err)?;
 
-  if parsed.security_token().is_some() {
-    return Err(S3Error::new(
-      S3ErrCode::AccessDenied,
-      "invalid or unissued temporary security token",
-    ));
-  }
+  validate_security_token_phase1(parsed.security_token())?;
 
   let payload_stream = if let Some(buf) = prebuffered_body {
     ReqPayloadStream::with_prebuffered(buf)

@@ -572,6 +572,88 @@ fn presign_special_keys_and_security_token_canonical_rules() {
     assert_eq!(get_special.status, 200);
     assert_eq!(get_special.body, b"utf8-percent-2f-payload");
 
+    let enable_ver = send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/tok-bkt?versioning",
+      (&ak, &sk),
+      &[],
+      b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+    )
+    .await;
+    assert_eq!(enable_ver.status, 200);
+
+    let double_pct2f_path = format!("/tok-bkt/{}", uri_encode("x%2Fy", true));
+    let put_pct2f = send_signed(
+      addr,
+      &host,
+      "PUT",
+      &double_pct2f_path,
+      (&ak, &sk),
+      &[],
+      b"literal-pct2f",
+    )
+    .await;
+    assert_eq!(put_pct2f.status, 200);
+    let pct2f_qs = ok_or_fail(
+      presign_sigv4_query(
+        &SigV4SignReq {
+          method: "GET",
+          host: &host,
+          path: &double_pct2f_path,
+          raw_query: "",
+          access_key: &ak,
+          secret: &sk,
+          region: "us-east-1",
+          body: b"",
+        },
+        120,
+      ),
+      "presign double-encoded %252F key",
+    );
+    let get_pct2f =
+      send_presigned(addr, &host, "GET", &double_pct2f_path, &pct2f_qs, &[], b"").await;
+    assert_eq!(get_pct2f.status, 200);
+    assert_eq!(get_pct2f.body, b"literal-pct2f");
+
+    let ver_id = ok_or_fail(
+      put_pct2f
+        .header("x-amz-version-id")
+        .ok_or("missing x-amz-version-id"),
+      "put_pct2f version id",
+    )
+    .to_owned();
+    let ver_qs = ok_or_fail(
+      presign_sigv4_query(
+        &SigV4SignReq {
+          method: "GET",
+          host: &host,
+          path: &double_pct2f_path,
+          raw_query: &format!("versionId={ver_id}"),
+          access_key: &ak,
+          secret: &sk,
+          region: "us-east-1",
+          body: b"",
+        },
+        120,
+      ),
+      "presign versionId query",
+    );
+    let get_ver =
+      send_presigned(addr, &host, "GET", &double_pct2f_path, &ver_qs, &[], b"").await;
+    assert_eq!(get_ver.status, 200);
+    assert_eq!(get_ver.body, b"literal-pct2f");
+    let bad_ver_qs = ver_qs.replacen(&format!("versionId={ver_id}"), "versionId=tampered", 1);
+    let bad_ver =
+      send_presigned(addr, &host, "GET", &double_pct2f_path, &bad_ver_qs, &[], b"").await;
+    assert_s3_err(
+      &bad_ver,
+      403,
+      "SignatureDoesNotMatch",
+      "tampered versionId query",
+    );
+
     let unsigned_hdr_tok = send_signed(
       addr,
       &host,
