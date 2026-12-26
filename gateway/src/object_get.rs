@@ -21,11 +21,11 @@ use hio::{
 use crate::{
   auth::{CAP_S3_READ, QueryParams, now_ms},
   checksum::{
-    open_chunked_stored_checked, parse_byte_range, parse_sse_c_headers, ssec_part_aad,
-    verify_ssec_object_headers,
+    ChunkedOpenReq, open_chunked_stored_checked, parse_byte_range, parse_sse_c_headers,
+    sse_part_aad, verify_ssec_object_headers,
   },
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{S3Store, SseCAlg, format_etag_bytes},
+  meta::{S3Store, SseAlg, SseCAlg, format_etag_bytes},
   object::{apply_object_headers, check_read_preconditions, validate_object_key},
   ssec_mp::{
     SsecChunkSpanReq, SsecObjLayout, read_range_checked_with, read_ssec_chunk_span,
@@ -46,6 +46,9 @@ struct SsecMpRangeReq<'a> {
 
 struct SsecMpServeSpec {
   obj_key: ObjKey,
+  key: String,
+  sse_alg: SseAlg,
+  kms_key_id: String,
   upload_id: String,
   spans: Vec<PartSpan>,
   bucket_id: u64,
@@ -117,6 +120,9 @@ impl<
   async fn serve_ssec_multipart_object(&self, spec: SsecMpServeSpec) -> S3Result<Response> {
     let SsecMpServeSpec {
       obj_key,
+      key,
+      sse_alg,
+      kms_key_id,
       upload_id,
       spans,
       bucket_id,
@@ -147,7 +153,14 @@ impl<
         let hdr = self.load_part_chunk_header(&obj_key, span).await?;
         let p_start = start.saturating_sub(span.plain_off);
         let p_end = end.saturating_sub(span.plain_off).min(span.plain_len - 1);
-        let part_aad = ssec_part_aad(bucket_id, &upload_id, span.part_num);
+        let part_aad = sse_part_aad(
+          bucket_id,
+          &key,
+          sse_alg,
+          &kms_key_id,
+          &upload_id,
+          span.part_num,
+        );
         Self::read_ssec_mp_part_buf(
           &self.obj,
           &SsecMpRangeReq {
@@ -178,7 +191,14 @@ impl<
       for (span, hdr) in &span_hdrs {
         let p_start = start.saturating_sub(span.plain_off);
         let p_end = end.saturating_sub(span.plain_off).min(span.plain_len - 1);
-        let part_aad = ssec_part_aad(bucket_id, &upload_id, span.part_num);
+        let part_aad = sse_part_aad(
+          bucket_id,
+          &key,
+          sse_alg,
+          &kms_key_id,
+          &upload_id,
+          span.part_num,
+        );
         match Self::stream_ssec_mp_part(
           &obj,
           &SsecMpRangeReq {
@@ -269,7 +289,8 @@ impl<
       ex.as_ref().and_then(|e| e.sse.sse_c_key_md5()),
       false,
     )?;
-    let cipher = self.resolve_read_cipher(res.resource_id, key, ex.as_ref(), req_ssec.as_ref())?;
+    let cipher =
+      self.resolve_read_cipher(res.resource_id, key, &cur, ex.as_ref(), req_ssec.as_ref())?;
 
     let etag = format_etag_bytes(&cur.etag, cur.multipart_parts);
 
@@ -317,13 +338,20 @@ impl<
     }
 
     if let Some((dec_key, base_aad)) = cipher {
+      let sse_alg = ex.as_ref().map_or(SseAlg::None, |e| e.sse.sse_alg());
+      let kms_key_id = ex.as_ref().map_or("", |e| e.sse.kms_key_id()).to_owned();
       let mut resp = if cur.placement == Placement::Inline {
         let plain = open_chunked_stored_checked(
-          &dec_key,
-          res.resource_id,
-          &base_aad,
-          cur.multipart_parts,
-          Some(cur.size_byte),
+          &ChunkedOpenReq {
+            key: &dec_key,
+            bucket_id: res.resource_id,
+            obj_key: key,
+            sse_alg,
+            kms_key_id: &kms_key_id,
+            aad: &base_aad,
+            multipart_parts: cur.multipart_parts,
+            expected_plain_len: Some(cur.size_byte),
+          },
           &cur.inline_data,
         )?;
         let payload = match range_bounds {
@@ -405,6 +433,9 @@ impl<
             self
               .serve_ssec_multipart_object(SsecMpServeSpec {
                 obj_key,
+                key: key.to_owned(),
+                sse_alg,
+                kms_key_id,
                 upload_id,
                 spans,
                 bucket_id: res.resource_id,

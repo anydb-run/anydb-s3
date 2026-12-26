@@ -54,18 +54,6 @@ pub fn parse_amz_date(raw: &str) -> S3Result<i64> {
   aws_sigv4::parse_amz_date(raw).map_err(map_sigv4_err)
 }
 
-/// Authenticates an incoming `hio::srv::Ctx` via AWS SigV4 headers or presigned query params.
-pub async fn authenticate_sigv4<G, S: KvStore + CdcSource + Clone>(
-  ctx: &Ctx<G>,
-  query: &QueryParams,
-  plane: &TenantPlane<S>,
-  max_skew_secs: Option<u64>,
-  trace_id: u64,
-) -> S3Result<AuthSession> {
-  let (session, _) = authenticate_sigv4_stream(ctx, query, plane, max_skew_secs, trace_id).await?;
-  Ok(session)
-}
-
 async fn verify_hdr_payload_sha256<G>(
   ctx: &Ctx<G>,
   hdr_hash: &str,

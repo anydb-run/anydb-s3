@@ -1,26 +1,24 @@
 //! S3 multipart upload lifecycle (`?uploads`, `?partNumber=&uploadId=`, abort).
 
 use anydb_base::crypto::ct_eq;
-use anydb_obj_s3::INLINE_MAX_BYTE;
 use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
-use anydb_spi_obj::{MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore};
+use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
-use anydb_spi_type::{EngineId, TenantId};
-use crc32c_simd::crc32c;
+use anydb_spi_type::EngineId;
 use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_WRITE, now_ms},
   checksum::{
-    S3ChecksumAlg, SSEC_CHUNK_BYTE, apply_checksum_header, base64_encode, chunked_sealed_total_len,
-    parse_sse_c_headers, seal_sse_c_chunked, ssec_part_aad,
+    S3ChecksumAlg, SseEnvScope, apply_checksum_header, base64_encode, parse_sse_c_headers,
+    sse_part_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BLOB_KIND_PART, DEFAULT_BUCKET_NS, HttpStdHeaders, MultipartPartRecord, MultipartUploadRecord,
-    ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, S3Store, ScopedBlobCoord, SseAlg, SseCAlg,
-    SseMeta, bucket_lifecycle_lock_key, cleanup_upload_key, format_etag_bytes, format_upload_id,
-    mp_part_key, mp_upload_index_key, mp_upload_key, parse_upload_id, push_unique_fence,
+    DEFAULT_BUCKET_NS, HttpStdHeaders, MultipartPartRecord, MultipartUploadRecord, ObjectExtraMeta,
+    ObjectLockMeta, ObjectUserAttrs, S3Store, SseAlg, SseCAlg, SseMeta, bucket_lifecycle_lock_key,
+    cleanup_upload_key, format_etag_bytes, format_upload_id, mp_part_key, mp_upload_index_key,
+    mp_upload_key, parse_upload_id, push_unique_fence,
   },
   object::validate_object_key,
   object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget},
@@ -100,81 +98,6 @@ impl<
       ));
     }
     Ok(rec)
-  }
-
-  /// Stores a single multipart part payload inline or into `ObjStore`, applying chunked AEAD when `cipher_key` is set.
-  pub(crate) async fn store_part_payload(
-    &self,
-    tenant_id: TenantId,
-    bucket_id: u64,
-    upload_id: u64,
-    part_number: u32,
-    cipher_key: Option<&[u8; 32]>,
-    data: &[u8],
-  ) -> S3Result<(Vec<u8>, Option<ScopedBlobCoord>, Option<ObjKey>, u32, u64)> {
-    let uid_str = format_upload_id(upload_id);
-    if let Some(enc_key) = cipher_key {
-      let aad = ssec_part_aad(bucket_id, &uid_str, part_number);
-      let est_len = chunked_sealed_total_len(data.len() as u64, SSEC_CHUNK_BYTE as u32)?;
-      if est_len <= INLINE_MAX_BYTE {
-        let sealed = seal_sse_c_chunked(enc_key, &aad, data)?;
-        let crc = crc32c(&sealed);
-        let stored_len = sealed.len() as u64;
-        return Ok((sealed, None, None, crc, stored_len));
-      }
-      let part_seq = self.plane.alloc_global(b"s3_blob").await?;
-      let coord = ScopedBlobCoord::new(
-        tenant_id,
-        bucket_id,
-        BLOB_KIND_PART,
-        &format!("{uid_str}/{part_number}"),
-        part_seq,
-      );
-      let ok = coord.to_obj_key()?;
-      let res = if est_len <= MAX_SMALL_OBJ_BYTE as u64 {
-        let sealed = seal_sse_c_chunked(enc_key, &aad, data)?;
-        let vcrc = self.store_large_payload(&ok, &sealed).await?;
-        Ok((vcrc, sealed.len() as u64))
-      } else {
-        self.store_sse_c_stream(&ok, enc_key, &aad, data).await
-      };
-      return match res {
-        Ok((crc, stored_len)) => Ok((Vec::new(), Some(coord), Some(ok), crc, stored_len)),
-        Err(err) => {
-          self.delete_orphan_blobs(vec![ok]).await;
-          Err(err)
-        }
-      };
-    }
-
-    let crc = crc32c(data);
-    let stored_len = data.len() as u64;
-    if stored_len <= INLINE_MAX_BYTE {
-      return Ok((data.to_vec(), None, None, crc, stored_len));
-    }
-    let part_seq = self.plane.alloc_global(b"s3_blob").await?;
-    let coord = ScopedBlobCoord::new(
-      tenant_id,
-      bucket_id,
-      BLOB_KIND_PART,
-      &format!("{uid_str}/{part_number}"),
-      part_seq,
-    );
-    let ok = coord.to_obj_key()?;
-    match self.store_large_payload(&ok, data).await {
-      Ok(verified) if verified == crc => Ok((Vec::new(), Some(coord), Some(ok), crc, stored_len)),
-      Ok(_) => {
-        self.delete_orphan_blobs(vec![ok]).await;
-        Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "part CRC32C verification mismatch",
-        ))
-      }
-      Err(err) => {
-        self.delete_orphan_blobs(vec![ok]).await;
-        Err(err)
-      }
-    }
   }
 
   /// Commits a `MultipartPartRecord` under a shared upload lock so abort/complete never races part writes.
@@ -273,15 +196,22 @@ impl<
       Some(ssec) => (SseCAlg::Aes256, Some(ssec.key_md5_raw)),
       None => (SseCAlg::None, None),
     };
-    let (_, eff_kms_key_id, sse_env) = self.prepare_write_sse(
-      res.resource_id,
-      key,
-      hdrs.sse_c.as_ref(),
-      hdrs.sse_alg,
-      &hdrs.sse_kms_key_id,
-    )?;
-
+    self
+      .sse_provider
+      .borrow()
+      .ensure_supported(hdrs.sse_alg, &hdrs.sse_kms_key_id)?;
     let upload_id = self.plane.alloc_global(b"s3_upload").await?;
+    let (eff_kms_key_id, sse_env) = if !hdrs.sse_alg.is_none() {
+      let (_, eff_id, env) = self.sse_provider.borrow().generate_and_wrap_dek(
+        res.resource_id,
+        hdrs.sse_alg,
+        &hdrs.sse_kms_key_id,
+        SseEnvScope::MultipartUpload { key, upload_id },
+      )?;
+      (eff_id, env)
+    } else {
+      (String::new(), Vec::new())
+    };
     let rec = MultipartUploadRecord {
       key: key.to_owned(),
       content_type: hdrs.content_type,
@@ -457,9 +387,9 @@ impl<
       if !up.sse.sse_alg().is_none() {
         let dek = self.sse_provider.borrow().unwrap_dek(
           bucket_id,
-          key,
           up.sse.sse_alg(),
           up.sse.kms_key_id(),
+          SseEnvScope::MultipartUpload { key, upload_id },
           up.sse.envelope_bytes().unwrap_or(&[]),
         )?;
         Some(*dek.as_bytes())
@@ -469,9 +399,16 @@ impl<
     };
 
     let uid_str = format_upload_id(upload_id);
-    let part_aad = part_enc_key
-      .as_ref()
-      .map(|_| ssec_part_aad(bucket_id, &uid_str, part_number));
+    let part_aad = part_enc_key.as_ref().map(|_| {
+      sse_part_aad(
+        bucket_id,
+        key,
+        up.sse.sse_alg(),
+        up.sse.kms_key_id(),
+        &uid_str,
+        part_number,
+      )
+    });
     let cipher_arg = part_enc_key
       .as_ref()
       .zip(part_aad.as_ref())

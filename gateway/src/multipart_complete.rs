@@ -22,7 +22,7 @@ use hio::srv::{Response, StatusCode};
 use crate::{
   auth::{CAP_S3_WRITE, now_ms},
   bucket_cfg::BucketVersioningState,
-  checksum::{decode_and_check_chunk_header, map_chunk_err},
+  checksum::{SseEnvScope, decode_and_check_chunk_header, map_chunk_err},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BLOB_KIND_OBJECT, BlobEntry, DEFAULT_BUCKET_NS, MultipartPartRecord, ObjectExtraMeta, S3Store,
@@ -415,6 +415,19 @@ impl<
       (Vec::new(), Vec::new(), total_size)
     };
 
+    let sse_dek = if !upload.sse.sse_alg().is_none() {
+      let dek = self.sse_provider.borrow().unwrap_dek(
+        bucket_id,
+        upload.sse.sse_alg(),
+        upload.sse.kms_key_id(),
+        SseEnvScope::MultipartUpload { key, upload_id },
+        upload.sse.envelope_bytes().unwrap_or(&[]),
+      )?;
+      Some(*dek.as_bytes())
+    } else {
+      None
+    };
+
     let mut new_obj_key: Option<ObjKey> = None;
     let kv = self.plane.store();
     let cur_key = object_current_key(bucket_id, key);
@@ -556,6 +569,7 @@ impl<
               blob_ref: blob_ref.clone(),
               new_blob_entry: blob_entry.clone(),
               extra_rec: extra_rec.clone(),
+              sse_dek,
               prev_cur: prev_cur.as_ref(),
               write_cur_cond: WriteCond::None,
               session,

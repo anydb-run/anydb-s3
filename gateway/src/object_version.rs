@@ -16,15 +16,18 @@ use crate::{
     BucketEncryptionConfig, BucketVersioningState, CFG_ENCRYPTION, CFG_OBJECT_LOCK,
     ObjectLockConfig,
   },
-  checksum::{SseCustomerKey, apply_checksum_header, parse_http_or_iso_secs, parse_sse_c_headers},
+  checksum::{
+    SseCustomerKey, SseEnvScope, apply_checksum_header, parse_http_or_iso_secs, parse_sse_c_headers,
+  },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BlobEntry, ChecksumDigest, GatewayTxnSink, ObjectExtraMeta, ObjectVersionMeta,
-    RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, SseAlg, SseCAlg,
+    RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, SseAlg, SseCAlg, SseMeta,
     StoredVersionId, VersionListEntry, blob_entry_key, decode_version_list_parts, extra_meta_key,
     object_version_range, push_unique_fence, version_list_key, version_list_object_range,
     version_meta_key,
   },
+  multipart::apply_sse_headers,
   object::build_event_payload,
   usage_ops::UsageDeltaSummary,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -50,51 +53,83 @@ pub(crate) struct ExtractedHeaders {
   pub legal_hold: bool,
 }
 
-pub(crate) fn extract_put_headers<G>(
-  ctx: &Ctx<G>,
+pub(crate) trait AttrSource {
+  fn attr(&self, lower_name: &str) -> Option<&str>;
+  fn collect_user_meta(&self, out: &mut Vec<(String, String)>) -> S3Result<()>;
+}
+
+pub(crate) fn push_user_meta(
+  out: &mut Vec<(String, String)>,
+  meta_bytes: &mut usize,
+  suffix: &str,
+  val: &str,
+) -> S3Result<()> {
+  if suffix.is_empty() {
+    return Ok(());
+  }
+  *meta_bytes = meta_bytes.saturating_add(suffix.len() + val.len());
+  if *meta_bytes > MAX_USER_META_BYTES {
+    return Err(S3Error::new(
+      S3ErrCode::MetadataTooLarge,
+      "user metadata exceeds 2 KiB limit",
+    ));
+  }
+  out.push((suffix.to_owned(), val.to_owned()));
+  Ok(())
+}
+
+struct CtxAttrSource<'a, G>(&'a Ctx<G>);
+
+impl<G> AttrSource for CtxAttrSource<'_, G> {
+  fn attr(&self, lower_name: &str) -> Option<&str> {
+    self.0.header(lower_name)
+  }
+
+  fn collect_user_meta(&self, out: &mut Vec<(String, String)>) -> S3Result<()> {
+    let mut meta_bytes = 0usize;
+    for (name, val) in self.0.head().field_li() {
+      let lower = name.to_ascii_lowercase();
+      if let Some(suffix) = lower.strip_prefix("x-amz-meta-") {
+        push_user_meta(out, &mut meta_bytes, suffix, val)?;
+      }
+    }
+    Ok(())
+  }
+}
+
+pub(crate) fn extract_object_attrs<A: AttrSource>(
+  src: &A,
+  content_type_fallback: Option<&str>,
+  filter_aws_chunked: bool,
+  sse_c: Option<SseCustomerKey>,
   lock_cfg: Option<&ObjectLockConfig>,
   enc_cfg: Option<&BucketEncryptionConfig>,
   now: u64,
 ) -> S3Result<ExtractedHeaders> {
-  let content_type = ctx
-    .header("content-type")
+  let content_type = src
+    .attr("content-type")
+    .or(content_type_fallback)
     .filter(|s| !s.is_empty())
     .unwrap_or("application/octet-stream")
     .to_owned();
   let mut user_meta = Vec::new();
-  let mut meta_bytes = 0usize;
-  for (name, val) in ctx.head().field_li() {
-    let lower = name.to_ascii_lowercase();
-    if let Some(suffix) = lower.strip_prefix("x-amz-meta-")
-      && !suffix.is_empty()
-    {
-      meta_bytes = meta_bytes.saturating_add(suffix.len() + val.len());
-      if meta_bytes > MAX_USER_META_BYTES {
-        return Err(S3Error::new(
-          S3ErrCode::MetadataTooLarge,
-          "user metadata exceeds 2 KiB limit",
-        ));
-      }
-      user_meta.push((suffix.to_owned(), val.to_owned()));
-    }
-  }
-  let cache_control = ctx.header("cache-control").unwrap_or("").to_owned();
-  let content_disposition = ctx.header("content-disposition").unwrap_or("").to_owned();
-  let content_encoding = ctx
-    .header("content-encoding")
-    .filter(|v| !v.eq_ignore_ascii_case("aws-chunked"))
+  src.collect_user_meta(&mut user_meta)?;
+  let cache_control = src.attr("cache-control").unwrap_or("").to_owned();
+  let content_disposition = src.attr("content-disposition").unwrap_or("").to_owned();
+  let content_encoding = src
+    .attr("content-encoding")
+    .filter(|v| !filter_aws_chunked || !v.eq_ignore_ascii_case("aws-chunked"))
     .unwrap_or("")
     .to_owned();
-  let content_language = ctx.header("content-language").unwrap_or("").to_owned();
-  let expires = ctx.header("expires").unwrap_or("").to_owned();
-  let tags = match ctx.header("x-amz-tagging") {
+  let content_language = src.attr("content-language").unwrap_or("").to_owned();
+  let expires = src.attr("expires").unwrap_or("").to_owned();
+  let tags = match src.attr("x-amz-tagging") {
     Some(raw) => parse_tagging_header(raw)?,
     None => Vec::new(),
   };
 
-  let sse_c = parse_sse_c_headers(ctx, false)?;
-  let req_sse = ctx.header("x-amz-server-side-encryption");
-  let req_kms_key = ctx.header("x-amz-server-side-encryption-aws-kms-key-id");
+  let req_sse = src.attr("x-amz-server-side-encryption");
+  let req_kms_key = src.attr("x-amz-server-side-encryption-aws-kms-key-id");
   if sse_c.is_some() && (req_sse.is_some() || req_kms_key.is_some()) {
     return Err(S3Error::new(
       S3ErrCode::InvalidArgument,
@@ -128,9 +163,9 @@ pub(crate) fn extract_put_headers<G>(
     (SseAlg::None, String::new())
   };
 
-  let hdr_mode = ctx.header("x-amz-object-lock-mode");
-  let hdr_until = ctx.header("x-amz-object-lock-retain-until-date");
-  let hdr_lh = ctx.header("x-amz-object-lock-legal-hold");
+  let hdr_mode = src.attr("x-amz-object-lock-mode");
+  let hdr_until = src.attr("x-amz-object-lock-retain-until-date");
+  let hdr_lh = src.attr("x-amz-object-lock-legal-hold");
   let lock_enabled = lock_cfg.is_some_and(|c| c.enabled);
   if (hdr_mode.is_some() || hdr_until.is_some() || hdr_lh.is_some()) && !lock_enabled {
     return Err(S3Error::new(
@@ -218,6 +253,24 @@ pub(crate) fn extract_put_headers<G>(
   })
 }
 
+pub(crate) fn extract_put_headers<G>(
+  ctx: &Ctx<G>,
+  lock_cfg: Option<&ObjectLockConfig>,
+  enc_cfg: Option<&BucketEncryptionConfig>,
+  now: u64,
+) -> S3Result<ExtractedHeaders> {
+  let sse_c = parse_sse_c_headers(ctx, false)?;
+  extract_object_attrs(
+    &CtxAttrSource(ctx),
+    None,
+    true,
+    sse_c,
+    lock_cfg,
+    enc_cfg,
+    now,
+  )
+}
+
 pub(crate) fn enforce_delete_lock(
   bypass_governance: bool,
   extra: Option<&ObjectExtraMeta>,
@@ -262,6 +315,7 @@ pub(crate) struct WriteObjectSpec<'a> {
   pub blob_ref: Option<BlobRef>,
   pub new_blob_entry: Option<BlobEntry>,
   pub extra_rec: ObjectExtraMeta,
+  pub sse_dek: Option<[u8; 32]>,
   pub prev_cur: Option<&'a ObjectCurrentRecord>,
   pub write_cur_cond: anydb_spi_kv::WriteCond,
   pub session: &'a AuthSession,
@@ -318,6 +372,12 @@ impl<
       };
       let mut vm: ObjectVersionMeta = icode::decode(&vm_raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
+      if vm.stored_version().format_http().as_deref() != Some(vid) {
+        return Err(S3Error::new(
+          S3ErrCode::AccessDenied,
+          "ObjectVersionMeta version identity mismatch",
+        ));
+      }
       if vm.is_delete_marker() {
         let mut extra = ObjectExtraMeta::default();
         extra.set_version_kind(vm.stored_version());
@@ -435,7 +495,8 @@ impl<
       inline_data,
       blob_ref,
       new_blob_entry,
-      mut extra_rec,
+      extra_rec,
+      sse_dek,
       prev_cur,
       write_cur_cond,
       session,
@@ -555,7 +616,30 @@ impl<
       },
     };
 
+    let mut extra_rec = extra_rec;
     extra_rec.set_version_kind(stored_version);
+    if let Some(dek_bytes) = sse_dek {
+      let sse_alg = extra_rec.sse.sse_alg();
+      let kms_key_id = extra_rec.sse.kms_key_id().to_owned();
+      let wrapped = self.sse_provider.borrow().wrap_dek(
+        bucket_id,
+        sse_alg,
+        &kms_key_id,
+        SseEnvScope::Object {
+          key,
+          hlc_ms,
+          ver_seq: next_seq,
+        },
+        &dek_bytes,
+      )?;
+      extra_rec.sse = SseMeta::from_parts_with_env(
+        sse_alg,
+        kms_key_id,
+        wrapped,
+        extra_rec.sse.sse_c_alg(),
+        extra_rec.sse.sse_c_key_md5(),
+      );
+    }
     let cur_rec = ObjectCurrentRecord {
       version_seq: next_seq,
       size_byte,
@@ -663,7 +747,7 @@ pub(crate) struct PutWriteOutcome {
   pub sse_alg: SseAlg,
   pub eff_kms_key_id: String,
   pub sse_c_alg: SseCAlg,
-  pub sse_c_key_md5_b64: Option<String>,
+  pub sse_c_key_md5: Option<[u8; 16]>,
   pub checksum: Option<ChecksumDigest>,
 }
 
@@ -671,27 +755,12 @@ pub(crate) fn apply_put_write_headers(mut resp: Response, out: &PutWriteOutcome)
   if let Some(vid) = &out.version_id {
     resp = resp.header("x-amz-version-id", vid.clone());
   }
-  if !out.sse_alg.is_none() {
-    resp = resp.header("x-amz-server-side-encryption", out.sse_alg.as_header());
-    if !out.eff_kms_key_id.is_empty() {
-      resp = resp.header(
-        "x-amz-server-side-encryption-aws-kms-key-id",
-        out.eff_kms_key_id.clone(),
-      );
-    }
-  }
-  if !out.sse_c_alg.is_none()
-    && let Some(md5_b64) = &out.sse_c_key_md5_b64
-  {
-    resp = resp
-      .header(
-        "x-amz-server-side-encryption-customer-algorithm",
-        out.sse_c_alg.as_header(),
-      )
-      .header(
-        "x-amz-server-side-encryption-customer-key-md5",
-        md5_b64.clone(),
-      );
-  }
+  resp = apply_sse_headers(
+    resp,
+    out.sse_alg,
+    &out.eff_kms_key_id,
+    out.sse_c_alg,
+    out.sse_c_key_md5,
+  );
   apply_checksum_header(resp, out.checksum)
 }

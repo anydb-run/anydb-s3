@@ -2,8 +2,6 @@
 
 use anydb_obj_s3::key::{OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_UPPER};
 use anydb_spi_kv::{KvStore, ShardFence};
-use anydb_spi_obj::ObjKey;
-use anydb_spi_type::TenantId;
 use ordkey::{KeyCursor, KeyEncoder, bytes_prefix_bounds, prefix_end};
 
 use crate::error::{S3ErrCode, S3Error, S3Result};
@@ -332,16 +330,6 @@ pub fn decode_version_list_parts(raw: &[u8]) -> Option<(u64, String, u64, u32, u
   Some((bucket_id, key, hlc_ms, hlc_logical, seq))
 }
 
-/// Half-open bounds covering all `ObjectVersionRecord` rows of `bucket_id`.
-#[must_use]
-pub fn bucket_version_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
-  let start = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_OBJECT_VERSION])
-    .u64(bucket_id)
-    .finish();
-  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
-  (start, end)
-}
-
 /// Half-open bounds covering all `ObjectVersionRecord` rows for `(bucket_id, key)`, latest first.
 #[must_use]
 pub fn object_version_range(bucket_id: u64, key: &str) -> (Vec<u8>, Vec<u8>) {
@@ -471,22 +459,6 @@ pub fn decode_cors_route_tenant(raw: &[u8]) -> Option<u64> {
   let tid = cur.u64().ok()?;
   cur.finish().ok()?;
   Some(tid)
-}
-
-/// Builds a strictly tenant- and bucket-scoped `ObjKey`.
-pub fn scoped_obj_key(
-  tenant_id: TenantId,
-  bucket_id: u64,
-  kind: &str,
-  logical_key: &str,
-  ver: u64,
-) -> S3Result<ObjKey> {
-  let key_hash = ihash::hash128(logical_key.as_bytes());
-  let raw = format!(
-    "tenant/{}/bucket/{bucket_id}/{kind}/{key_hash:032x}/{ver}",
-    tenant_id.get()
-  );
-  ObjKey::parse(&raw).map_err(S3Error::from)
 }
 
 /// Appends a unique `ShardFence` for `key` into `fence_li`.

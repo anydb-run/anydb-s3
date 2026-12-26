@@ -20,9 +20,10 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, bind_s3_gateway,
-  checksum::{base64_encode, open_sse_c_stored, ssec_object_aad, ssec_part_aad},
+  checksum::{base64_encode, open_sse_c_stored, sse_part_aad, ssec_object_aad},
   meta::{
-    DEFAULT_BUCKET_NS, MultipartPartRecord, mp_part_range, parse_upload_id, push_unique_fence,
+    DEFAULT_BUCKET_NS, MultipartPartRecord, SseAlg, mp_part_range, parse_upload_id,
+    push_unique_fence,
   },
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
@@ -44,6 +45,7 @@ struct IntegrityFaultObjStore {
   inner: MemObjStore,
   short_peek_4_bytes: Rc<Cell<bool>>,
   short_read_by_one: Rc<Cell<bool>>,
+  corrupt_plain_byte: Rc<Cell<bool>>,
   tamper_ssec_plain_len: Rc<Cell<Option<u64>>>,
   put_stream_chunk_lens: Rc<RefCell<Vec<usize>>>,
 }
@@ -54,6 +56,7 @@ impl IntegrityFaultObjStore {
       inner: MemObjStore::new(),
       short_peek_4_bytes: Rc::new(Cell::new(false)),
       short_read_by_one: Rc::new(Cell::new(false)),
+      corrupt_plain_byte: Rc::new(Cell::new(false)),
       tamper_ssec_plain_len: Rc::new(Cell::new(None)),
       put_stream_chunk_lens: Rc::new(RefCell::new(Vec::new())),
     }
@@ -78,6 +81,9 @@ impl ObjStore for IntegrityFaultObjStore {
     if self.short_read_by_one.get() && !bytes.is_empty() {
       bytes.pop();
       return Ok(bytes);
+    }
+    if self.corrupt_plain_byte.get() && !bytes.is_empty() {
+      bytes[0] ^= 0xff;
     }
     if let Some(fake_len) = self.tamper_ssec_plain_len.get()
       && range.off == 0
@@ -272,7 +278,7 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   let mut part_rec: MultipartPartRecord = icode_decode(&part_pairs[0].val).expect("decode part");
   let chunk_32k = 32 * 1024_u32;
   let mut repacked = Vec::new();
-  let part_aad = ssec_part_aad(bucket_id, &uid_ssec, 1);
+  let part_aad = sse_part_aad(bucket_id, "ssec-mp.bin", SseAlg::None, "", &uid_ssec, 1);
   seal_chunked_into(
     AeadAlg::Aes256Gcm,
     chunk_32k,
@@ -338,61 +344,24 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
 
   // AR52_03: tampered SSECCK01 part header `plain_len != size_byte` fails with 500 without commit.
   obj.tamper_ssec_plain_len.set(Some(64 * 1024));
-  let bad_part_hdr_resp = send_signed(
-    addr,
-    &host,
-    "POST",
-    &format!("/ar42-bkt/ssec-mp.bin?uploadId={uid_ssec}"),
-    creds,
-    &[],
-    comp_ssec_xml.as_bytes(),
-  )
-  .await;
+  let u_ssec = format!("/ar42-bkt/ssec-mp.bin?uploadId={uid_ssec}");
+  macro_rules! req_a {
+    ($m:expr, $p:expr, $h:expr, $b:expr) => {
+      send_signed(addr, &host, $m, $p, creds, $h, $b).await
+    };
+  }
+  let bad_hdr = req_a!("POST", &u_ssec, &[], comp_ssec_xml.as_bytes());
   obj.tamper_ssec_plain_len.set(None);
-  assert_eq!(bad_part_hdr_resp.status, 500);
-  assert!(
-    bad_part_hdr_resp
-      .body_str()
-      .contains("<Code>InternalError</Code>")
-  );
-  assert_eq!(
-    send_signed(
-      addr,
-      &host,
-      "GET",
-      "/ar42-bkt/ssec-mp.bin",
-      creds,
-      &ssec_hdrs,
-      b"",
-    )
-    .await
-    .status,
-    404
-  );
+  assert_eq!(bad_hdr.status, 500);
+  assert!(bad_hdr.body_str().contains("<Code>InternalError</Code>"));
+  let r404 = req_a!("GET", "/ar42-bkt/ssec-mp.bin", &ssec_hdrs, b"");
+  assert_eq!(r404.status, 404);
 
-  let comp_ssec_ok = send_signed(
-    addr,
-    &host,
-    "POST",
-    &format!("/ar42-bkt/ssec-mp.bin?uploadId={uid_ssec}"),
-    creds,
-    &[],
-    comp_ssec_xml.as_bytes(),
-  )
-  .await;
-  assert_eq!(comp_ssec_ok.status, 200);
-  let get_ssec_ok = send_signed(
-    addr,
-    &host,
-    "GET",
-    "/ar42-bkt/ssec-mp.bin",
-    creds,
-    &ssec_hdrs,
-    b"",
-  )
-  .await;
-  assert_eq!(get_ssec_ok.status, 200);
-  assert_eq!(get_ssec_ok.body, part_payload);
+  let ok_comp = req_a!("POST", &u_ssec, &[], comp_ssec_xml.as_bytes());
+  assert_eq!(ok_comp.status, 200);
+  let ok_get = req_a!("GET", "/ar42-bkt/ssec-mp.bin", &ssec_hdrs, b"");
+  assert_eq!(ok_get.status, 200);
+  assert_eq!(ok_get.body, part_payload);
 
   // (b) 1-byte short read in `assemble_multipart_stream` returns 500 InternalError.
   let init_plain = send_signed(
@@ -649,7 +618,7 @@ async fn ar42_03_copy_rejects_unexpected_source_ssec_and_mismatched_md5() {
 }
 
 #[hio::test]
-async fn ar52_02_coalescer_bounded_4mib_and_store_sse_c_stream_coalesced() {
+async fn ar52_02_coalescer_bounded_4mib_and_stream_reencrypt_coalesced() {
   // 1. Feed a single 4 MiB slice into `ChunkCoalescer` and verify exact 256 KiB output capacities.
   let plain_4m: Vec<u8> = (0..(4 * 1024 * 1024_usize))
     .map(|i| ((i * 17 + 9) & 0xff) as u8)
@@ -690,7 +659,7 @@ async fn ar52_02_coalescer_bounded_4mib_and_store_sse_c_stream_coalesced() {
     plain_4m
   );
 
-  // 2. UploadPartCopy > MAX_SMALL_OBJ_BYTE (5 MiB) triggers `store_sse_c_stream` coalescing.
+  // 2. UploadPartCopy > INLINE_MAX_BYTE streams through `stream_reencrypt_to_obj` coalescing.
   let (_kv, obj, _plane, _tid, bound, ak, sk, stop) =
     setup_fault_gateway("ar52-02", "ar5202", b"ar52-02-secret").await;
   let addr = bound.local_addr().expect("local_addr");
@@ -700,99 +669,117 @@ async fn ar52_02_coalescer_bounded_4mib_and_store_sse_c_stream_coalesced() {
   let host = format!("127.0.0.1:{}", addr.port());
   let creds = (ak.as_str(), sk.as_slice());
 
-  assert_eq!(
-    send_signed(addr, &host, "PUT", "/ar52-bkt", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
+  macro_rules! req {
+    ($m:expr, $p:expr, $h:expr, $b:expr) => {
+      send_signed(addr, &host, $m, $p, creds, $h, $b).await
+    };
+  }
+
+  assert_eq!(req!("PUT", "/ar52-bkt", &[], b"").status, 200);
   let src_5m: Vec<u8> = (0..(5 * 1024 * 1024_usize))
     .map(|i| ((i * 31 + 3) & 0xff) as u8)
     .collect();
-  assert_eq!(
-    send_signed(
-      addr,
-      &host,
-      "PUT",
-      "/ar52-bkt/src-5m.bin",
-      creds,
-      &[],
-      &src_5m
-    )
-    .await
-    .status,
-    200
-  );
+  let put_src = req!("PUT", "/ar52-bkt/src-5m.bin", &[], &src_5m);
+  assert_eq!(put_src.status, 200);
 
   let ssec_b64 = base64_encode(&key);
   let ssec_md5 = base64_encode(&md5(&key));
   let ssec_hdrs = ssec_dst_hdrs(&ssec_b64, &ssec_md5);
-  let init = send_signed(
-    addr,
-    &host,
-    "POST",
-    "/ar52-bkt/dst-5m.bin?uploads",
-    creds,
-    &ssec_hdrs,
-    b"",
-  )
-  .await;
+  let init = req!("POST", "/ar52-bkt/dst-5m.bin?uploads", &ssec_hdrs, b"");
   assert_eq!(init.status, 200);
-  let uid = xml_tag(init.body_str(), "UploadId").expect("uid");
+  let Some(uid) = xml_tag(init.body_str(), "UploadId") else {
+    assert_eq!(init.body_str(), "missing UploadId");
+    return;
+  };
   let copy_hdrs = [
     ("x-amz-copy-source", "/ar52-bkt/src-5m.bin"),
     ssec_hdrs[0],
     ssec_hdrs[1],
     ssec_hdrs[2],
   ];
-  let copy_resp = send_signed(
-    addr,
-    &host,
-    "PUT",
-    &format!("/ar52-bkt/dst-5m.bin?partNumber=1&uploadId={uid}"),
-    creds,
-    &copy_hdrs,
-    b"",
-  )
-  .await;
+  let dst_p1 = format!("/ar52-bkt/dst-5m.bin?partNumber=1&uploadId={uid}");
+  let copy_resp = req!("PUT", &dst_p1, &copy_hdrs, b"");
   assert_eq!(copy_resp.status, 200);
   let chunk_lens = obj.put_stream_chunk_lens.borrow().clone();
-  assert!(
-    chunk_lens.len() <= 22,
-    "expected 256 KiB coalesced put_stream chunks <= 22, got {:?}",
-    chunk_lens
-  );
+  assert!(chunk_lens.len() <= 22, "chunks <= 22: {chunk_lens:?}");
   assert_eq!(chunk_lens[0], DEFAULT_CHUNK_BYTE);
-  let etag = xml_tag(copy_resp.body_str(), "ETag").expect("etag");
+  let Some(etag) = xml_tag(copy_resp.body_str(), "ETag") else {
+    assert_eq!(copy_resp.body_str(), "missing ETag");
+    return;
+  };
   let comp_xml = format!(
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
   );
-  assert_eq!(
-    send_signed(
-      addr,
-      &host,
-      "POST",
-      &format!("/ar52-bkt/dst-5m.bin?uploadId={uid}"),
-      creds,
-      &[],
-      comp_xml.as_bytes(),
-    )
-    .await
-    .status,
-    200
-  );
-  let got = send_signed(
-    addr,
-    &host,
-    "GET",
-    "/ar52-bkt/dst-5m.bin",
-    creds,
-    &ssec_hdrs,
-    b"",
-  )
-  .await;
+  let comp_path = format!("/ar52-bkt/dst-5m.bin?uploadId={uid}");
+  let comp_dst = req!("POST", &comp_path, &[], comp_xml.as_bytes());
+  assert_eq!(comp_dst.status, 200);
+  let got = req!("GET", "/ar52-bkt/dst-5m.bin", &ssec_hdrs, b"");
   assert_eq!(got.status, 200);
   assert_eq!(got.body, src_5m);
+
+  // 3. UploadPartCopy range slice from 5 MiB CHKMP001 streams through `stream_reencrypt_to_obj`.
+  let rng_init = req!("POST", "/ar52-bkt/rng.bin?uploads", &[], b"");
+  assert_eq!(rng_init.status, 200);
+  let Some(rng_uid) = xml_tag(rng_init.body_str(), "UploadId") else {
+    assert_eq!(rng_init.body_str(), "missing range UploadId");
+    return;
+  };
+  let rng_base = ssec_copy_src_hdrs("/ar52-bkt/dst-5m.bin", &ssec_b64, &ssec_md5);
+  let rng_hdrs = [
+    rng_base[0],
+    rng_base[1],
+    rng_base[2],
+    rng_base[3],
+    ("x-amz-copy-source-range", "bytes=131072-2752511"),
+  ];
+  let rng_p1 = format!("/ar52-bkt/rng.bin?partNumber=1&uploadId={rng_uid}");
+  let rng_copy = req!("PUT", &rng_p1, &rng_hdrs, b"");
+  assert_eq!(rng_copy.status, 200);
+  let Some(rng_etag) = xml_tag(rng_copy.body_str(), "ETag") else {
+    assert_eq!(rng_copy.body_str(), "missing range ETag");
+    return;
+  };
+  let rng_comp = format!(
+    "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{rng_etag}</ETag></Part></CompleteMultipartUpload>"
+  );
+  let rng_fin = format!("/ar52-bkt/rng.bin?uploadId={rng_uid}");
+  let rng_done = req!("POST", &rng_fin, &[], rng_comp.as_bytes());
+  assert_eq!(rng_done.status, 200);
+  let rng_got = req!("GET", "/ar52-bkt/rng.bin", &[], b"");
+  assert_eq!(rng_got.status, 200);
+  assert_eq!(rng_got.body, src_5m[131072..=2752511]);
+
+  // 4. Invalid CopyObject tagging header fails before any blob write; corrupt plain copy returns 500.
+  let Ok(before) = obj.inner.list_page(&ListPageReq::prefix("", 1024)).await else {
+    assert_eq!("list_page", "ok");
+    return;
+  };
+  let bad_tag_hdrs = [
+    ("x-amz-copy-source", "/ar52-bkt/src-5m.bin"),
+    ("x-amz-tagging-directive", "REPLACE"),
+    ("x-amz-tagging", "=bad"),
+  ];
+  let bad_tag = req!("PUT", "/ar52-bkt/bad-tag.bin", &bad_tag_hdrs, b"");
+  assert_eq!(bad_tag.status, 400);
+  assert!(bad_tag.body_str().contains("<Code>InvalidTag</Code>"));
+
+  let rng_p2_init = req!("POST", "/ar52-bkt/rng2.bin?uploads", &[], b"");
+  assert_eq!(rng_p2_init.status, 200);
+  let Some(rng2_uid) = xml_tag(rng_p2_init.body_str(), "UploadId") else {
+    assert_eq!(rng_p2_init.body_str(), "missing rng2 UploadId");
+    return;
+  };
+  obj.corrupt_plain_byte.set(true);
+  let rng_p2 = format!("/ar52-bkt/rng2.bin?partNumber=1&uploadId={rng2_uid}");
+  let plain_src = [("x-amz-copy-source", "/ar52-bkt/src-5m.bin")];
+  let bad_crc = req!("PUT", &rng_p2, &plain_src, b"");
+  obj.corrupt_plain_byte.set(false);
+  assert_eq!(bad_crc.status, 500);
+  let Ok(after) = obj.inner.list_page(&ListPageReq::prefix("", 1024)).await else {
+    assert_eq!("list_page", "ok");
+    return;
+  };
+  assert_eq!(after.item_li.len(), before.item_li.len());
 
   stop.trigger();
   let _ = srv.await;

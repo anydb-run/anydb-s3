@@ -18,8 +18,8 @@ use crate::{
   auth::refresh_tenant_state,
   bucket_cfg::BucketVersioningState,
   checksum::{
-    SSEC_CHUNK_BYTE, SseCustomerKey, chunked_sealed_total_len, map_chunk_err, seal_sse_c_chunked,
-    sse_object_aad, ssec_object_aad,
+    SSEC_CHUNK_BYTE, SseCustomerKey, SseEnvScope, chunked_sealed_total_len, map_chunk_err,
+    seal_sse_c_chunked, sse_object_aad, ssec_object_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
@@ -32,7 +32,7 @@ use crate::{
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
 };
 
-pub(crate) type PreparedSseWrite = (Option<([u8; 32], Vec<u8>)>, String, Vec<u8>);
+pub(crate) type PreparedSseWrite = (Option<([u8; 32], Vec<u8>)>, String);
 
 pub(crate) enum StreamBlobTarget<'a> {
   Object { key: &'a str },
@@ -107,38 +107,42 @@ impl<
       return Ok((
         Some((sk.key, ssec_object_aad(bucket_id, key))),
         String::new(),
-        Vec::new(),
       ));
     }
     if !sse_alg.is_none() {
-      let (dek, eff_kms_id, env) = self.sse_provider.borrow().generate_and_wrap_dek(
-        bucket_id,
-        key,
-        sse_alg,
-        requested_kms_id,
-      )?;
+      let (dek, eff_kms_id) = self
+        .sse_provider
+        .borrow()
+        .generate_dek(sse_alg, requested_kms_id)?;
       let aad = sse_object_aad(bucket_id, key, sse_alg, &eff_kms_id);
-      return Ok((Some((*dek.as_bytes(), aad)), eff_kms_id, env));
+      return Ok((Some((*dek.as_bytes(), aad)), eff_kms_id));
     }
-    Ok((None, String::new(), Vec::new()))
+    Ok((None, String::new()))
   }
 
   pub(crate) fn resolve_read_cipher(
     &self,
     bucket_id: u64,
     key: &str,
+    cur: &ObjectCurrentRecord,
     ex: Option<&ObjectExtraMeta>,
     req_ssec: Option<&SseCustomerKey>,
   ) -> S3Result<Option<([u8; 32], Vec<u8>)>> {
     if let Some(sk) = req_ssec {
       return Ok(Some((sk.key, ssec_object_aad(bucket_id, key))));
     }
+    let scope = SseEnvScope::Object {
+      key,
+      hlc_ms: cur.updated_ms,
+      ver_seq: cur.version_seq,
+    };
     match ex.map(|e| &e.sse) {
       Some(SseMeta::Aes256 { env }) => {
-        let dek = self
-          .sse_provider
-          .borrow()
-          .unwrap_dek(bucket_id, key, SseAlg::Aes256, "", env)?;
+        let dek =
+          self
+            .sse_provider
+            .borrow()
+            .unwrap_dek(bucket_id, SseAlg::Aes256, "", scope, env)?;
         let aad = sse_object_aad(bucket_id, key, SseAlg::Aes256, "");
         Ok(Some((*dek.as_bytes(), aad)))
       }
@@ -147,7 +151,7 @@ impl<
           self
             .sse_provider
             .borrow()
-            .unwrap_dek(bucket_id, key, SseAlg::AwsKms, key_id, env)?;
+            .unwrap_dek(bucket_id, SseAlg::AwsKms, key_id, scope, env)?;
         let aad = sse_object_aad(bucket_id, key, SseAlg::AwsKms, key_id);
         Ok(Some((*dek.as_bytes(), aad)))
       }
@@ -546,70 +550,6 @@ impl<
       ));
     }
     verify_stream_meta_and_digest(&meta, stats.crc32c, plain_len, expected_stored, digest_cell)
-  }
-
-  /// Encrypts `plain` as chunked `CHKAEAD1` directly into `ObjStreamStore::put_stream` with O(chunk) memory.
-  pub(crate) async fn store_sse_c_stream(
-    &self,
-    obj_key: &ObjKey,
-    ssec_key: &[u8; 32],
-    aad: &[u8],
-    plain: &[u8],
-  ) -> S3Result<(u32, u64)> {
-    let total_len = chunked_sealed_total_len(plain.len() as u64, SSEC_CHUNK_BYTE as u32)?;
-    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
-    let init = StreamPutInit::new(obj_key.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
-    let coalescer = RefCell::new(
-      ChunkCoalescer::new(
-        ChunkCfg::default(),
-        Some((ssec_key, aad)),
-        plain.len() as u64,
-      )
-      .map_err(map_chunk_err)?,
-    );
-    let plain_off = RefCell::new(0usize);
-
-    let meta = self
-      .obj
-      .put_stream(init, || async {
-        loop {
-          if let Some(chunk) = coalescer.borrow_mut().pop_ready_chunk() {
-            return Ok(Some(chunk));
-          }
-          if coalescer.borrow().is_eof() {
-            return Ok(None);
-          }
-          let pos = *plain_off.borrow();
-          if pos >= plain.len() {
-            coalescer
-              .borrow_mut()
-              .finish()
-              .map_err(|e| ObjErr::Backend(map_chunk_err(e).message().into()))?;
-          } else {
-            let n = coalescer
-              .borrow_mut()
-              .push_plain_step(&plain[pos..])
-              .map_err(|e| ObjErr::Backend(map_chunk_err(e).message().into()))?;
-            *plain_off.borrow_mut() = pos + n;
-          }
-        }
-      })
-      .await?;
-
-    let stats = coalescer.into_inner().into_stats();
-    if meta.size_byte != total_len {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "encrypted streamed object size mismatch after write",
-      ));
-    }
-    if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != stats.crc32c {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "encrypted streamed object CRC32C mismatch after write",
-      ));
-    }
-    Ok((stats.crc32c, total_len))
   }
 }
 

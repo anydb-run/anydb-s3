@@ -12,9 +12,9 @@ use chunk_aead::{
 use hio::{buf::LocalBuf, srv::ChunkTx};
 
 use crate::{
-  checksum::{map_chunk_err, ssec_part_aad},
+  checksum::{map_chunk_err, sse_part_aad},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::S3Store,
+  meta::{S3Store, SseAlg},
   multipart::MAX_PART_NUMBER,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -39,17 +39,24 @@ pub(crate) fn decode_and_check_chunk_header(
   Ok(hdr)
 }
 
+pub(crate) struct ChunkedOpenReq<'a> {
+  pub key: &'a [u8; 32],
+  pub bucket_id: u64,
+  pub obj_key: &'a str,
+  pub sse_alg: SseAlg,
+  pub kms_key_id: &'a str,
+  pub aad: &'a [u8],
+  pub multipart_parts: u32,
+  pub expected_plain_len: Option<u64>,
+}
+
 pub(crate) fn open_chunked_stored_checked(
-  key: &[u8; 32],
-  bucket_id: u64,
-  aad: &[u8],
-  multipart_parts: u32,
-  expected_plain_len: Option<u64>,
+  req: &ChunkedOpenReq<'_>,
   raw: &[u8],
 ) -> S3Result<Vec<u8>> {
   let plain = if raw.starts_with(CHUNK_MAGIC) {
     let hdr = ChunkHeader::decode(raw).map_err(map_chunk_err)?;
-    if let Some(exp) = expected_plain_len
+    if let Some(exp) = req.expected_plain_len
       && hdr.plain_len != exp
     {
       return Err(S3Error::new(
@@ -58,17 +65,17 @@ pub(crate) fn open_chunked_stored_checked(
       ));
     }
     let mut out = Vec::new();
-    open_chunked_all(key, aad, raw, &mut out).map_err(map_chunk_err)?;
+    open_chunked_all(req.key, req.aad, raw, &mut out).map_err(map_chunk_err)?;
     out
-  } else if multipart_parts > 0 && raw.starts_with(MP_MAGIC) {
-    open_ssec_mp_inline(key, bucket_id, expected_plain_len, raw)?
+  } else if req.multipart_parts > 0 && raw.starts_with(MP_MAGIC) {
+    open_ssec_mp_inline(req, raw)?
   } else {
     return Err(S3Error::new(
       S3ErrCode::InternalError,
       "corrupt or unrecognized encrypted container",
     ));
   };
-  if let Some(exp) = expected_plain_len
+  if let Some(exp) = req.expected_plain_len
     && plain.len() as u64 != exp
   {
     return Err(S3Error::new(
@@ -79,12 +86,7 @@ pub(crate) fn open_chunked_stored_checked(
   Ok(plain)
 }
 
-pub(crate) fn open_ssec_mp_inline(
-  key: &[u8; 32],
-  bucket_id: u64,
-  expected_plain_len: Option<u64>,
-  raw: &[u8],
-) -> S3Result<Vec<u8>> {
+pub(crate) fn open_ssec_mp_inline(req: &ChunkedOpenReq<'_>, raw: &[u8]) -> S3Result<Vec<u8>> {
   let (tag, hdr_cnt, hdr_len) = decode_mp_header(raw).map_err(map_chunk_err)?;
   let upload_id = from_utf8(tag)
     .map_err(|_| S3Error::new(S3ErrCode::InternalError, "invalid UTF-8 CHKMP001 upload_id"))?;
@@ -116,7 +118,7 @@ pub(crate) fn open_ssec_mp_inline(
   let idx_plain_len = entries
     .last()
     .map_or(0, |s| s.plain_off.saturating_add(s.plain_len));
-  if let Some(exp) = expected_plain_len
+  if let Some(exp) = req.expected_plain_len
     && idx_plain_len != exp
   {
     return Err(S3Error::new(
@@ -143,8 +145,15 @@ pub(crate) fn open_ssec_mp_inline(
         "inline CHKMP001 part stored length mismatch against CHKIDX01",
       ));
     }
-    let part_aad = ssec_part_aad(bucket_id, upload_id, entry.part_num);
-    open_chunked_all(key, &part_aad, part_slice, &mut plain).map_err(map_chunk_err)?;
+    let part_aad = sse_part_aad(
+      req.bucket_id,
+      req.obj_key,
+      req.sse_alg,
+      req.kms_key_id,
+      upload_id,
+      entry.part_num,
+    );
+    open_chunked_all(req.key, &part_aad, part_slice, &mut plain).map_err(map_chunk_err)?;
   }
   Ok(plain)
 }

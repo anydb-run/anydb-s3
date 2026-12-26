@@ -8,14 +8,14 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{
   ObjectCurrentRecord, Placement,
-  key::{OBJ_PREFIX, object_current_key},
+  key::{OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_UPPER, object_current_key},
 };
 use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
   meta::{
-    MultipartPartRecord, MultipartUploadRecord, OBJ_MP_PART, bucket_version_range,
-    etag_bytes_from_halves, mp_part_key, mp_upload_bucket_range, mp_upload_index_bucket_range,
-    mp_upload_index_key, mp_upload_key, parse_upload_id, version_meta_key,
+    MultipartPartRecord, MultipartUploadRecord, OBJ_MP_PART, etag_bytes_from_halves, mp_part_key,
+    mp_upload_bucket_range, mp_upload_index_bucket_range, mp_upload_index_key, mp_upload_key,
+    parse_upload_id, version_meta_key,
   },
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
@@ -24,6 +24,7 @@ use anydb_spi_type::{EngineId, EngineMask};
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner, xml_tag};
 use hio::spawn_local;
+use ordkey::{KeyEncoder, prefix_end};
 
 #[hio::test]
 async fn os2_01_02_subresource_merge_strict_decode_monotonic_hlc_and_honest_placement() {
@@ -497,7 +498,10 @@ async fn os2_04_zero_get_list_version_paging_part_pushdown_and_delete_bucket_toc
   let b_vid = pb.header("x-amz-version-id").expect("bvid").to_owned();
 
   // Remove ObjectVersionRecord & ObjectVersionMeta rows; ListObjectVersions must succeed solely via VersionListEntry.
-  let (vs, ve) = bucket_version_range(vp_bid);
+  let vs = KeyEncoder::from_sink(vec![OBJ_PREFIX, OBJ_OBJECT_VERSION])
+    .u64(vp_bid)
+    .finish();
+  let ve = prefix_end(&vs).unwrap_or_else(|| vec![OBJ_UPPER]);
   for pair in kv
     .scan(&KeyRange::forward(vs, ve, 100), None, None)
     .await

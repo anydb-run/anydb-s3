@@ -1,12 +1,12 @@
 //! Bucket configuration models (`CORS`, `Tagging`, `Policy`, `PublicAccessBlock`,
 //! `Versioning`, `Lifecycle`, `Encryption`, `ObjectLock`) and handlers.
 
+use anydb_base::crypto::sha256;
 use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::AuthSession;
 use hio::srv::{Response, StatusCode};
 use icode::{Decode, Encode};
-use sha2::{Digest, Sha256};
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
@@ -140,20 +140,21 @@ pub struct PublicAccessBlockConfig {
 /// Persisted bucket policy document and public-status flag.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct BucketPolicyRecord {
-  /// Compact 128-bit fingerprint of `policy_json` for O(1) cache verification.
-  pub policy_hash: u128,
   /// Raw JSON policy text.
   pub policy_json: String,
   /// Whether the policy allows public (`"*"`) principal access.
   #[icode(default)]
   pub is_public: bool,
+  /// Compact 128-bit fingerprint of `policy_json` for O(1) cache verification.
+  #[icode(default)]
+  pub policy_hash: u128,
 }
 
 impl BucketPolicyRecord {
   /// Computes a deterministic 128-bit SHA-256 prefix fingerprint for `policy_json`.
   #[must_use]
   pub fn compute_policy_hash(policy_json: &str) -> u128 {
-    let digest = Sha256::digest(policy_json.as_bytes());
+    let digest = sha256(policy_json.as_bytes());
     u128::from_be_bytes([
       digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
       digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15],

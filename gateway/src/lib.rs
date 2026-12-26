@@ -34,6 +34,7 @@ mod sha256_stream;
 pub mod sigv4;
 mod sigv4_chunked;
 mod sigv4_sign;
+mod sse_crypto;
 mod ssec_copy;
 mod ssec_mp;
 mod usage_acc;

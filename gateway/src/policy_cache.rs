@@ -50,16 +50,11 @@ impl PolicyCache {
     policy_hash: u128,
     policy_json: &str,
   ) -> S3Result<Rc<CompiledPolicy>> {
-    let eff_hash = if policy_hash == 0 {
-      BucketPolicyRecord::compute_policy_hash(policy_json)
-    } else {
-      policy_hash
-    };
     let len = policy_json.len();
     if let Some(compiled) = self
       .entries
       .with_mut(&bucket_id, |entry| {
-        (entry.len == len && entry.policy_hash == eff_hash).then(|| Rc::clone(&entry.compiled))
+        (entry.len == len && entry.policy_hash == policy_hash).then(|| Rc::clone(&entry.compiled))
       })
       .flatten()
     {
@@ -71,7 +66,7 @@ impl PolicyCache {
         let _ = self.entries.insert(
           bucket_id,
           CachedPolicy {
-            policy_hash: eff_hash,
+            policy_hash,
             len,
             compiled: Rc::clone(&next),
           },

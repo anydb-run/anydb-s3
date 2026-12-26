@@ -14,11 +14,17 @@ use anydb_base::crypto::sha256;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
+use anydb_obj_s3::{
+  ObjectCurrentRecord, ObjectVersionRecord,
+  key::{object_current_key, object_version_key},
+};
 use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
   checksum::SseKeyProvider,
-  meta::{DEFAULT_BUCKET_NS, ObjectExtraMeta, SseMeta, extra_meta_key, push_unique_fence},
+  meta::{
+    DEFAULT_BUCKET_NS, ObjectExtraMeta, ObjectVersionMeta, SseMeta, extra_meta_key,
+    push_unique_fence, version_meta_key,
+  },
 };
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_spi_obj::{ListPageReq, ObjStore, PutCond};
@@ -28,6 +34,86 @@ use common::{send_signed, setup_tenant_owner, xml_tag};
 use gw::{assert_s3_err, init_plane, ok_or_fail, start_gateway};
 use hio::{Runtime, spawn_local};
 use icode::{decode as icode_decode, encode as icode_encode};
+
+struct SwapVerCheck<'a> {
+  kv: &'a MemKvStore,
+  addr: SocketAddr,
+  host: &'a str,
+  creds: (&'a str, &'a [u8]),
+  bucket_id: u64,
+  key: &'a str,
+  vid1: &'a str,
+  vid2: &'a str,
+}
+
+async fn swap_v1_into_v2_and_assert_rejected(req: &SwapVerCheck<'_>) {
+  let SwapVerCheck {
+    kv,
+    addr,
+    host,
+    creds,
+    bucket_id,
+    key,
+    vid1,
+    vid2,
+  } = *req;
+  let vm1: ObjectVersionMeta = ok_or_fail(
+    icode_decode(
+      &ok_or_fail(
+        kv.get(&version_meta_key(bucket_id, key, vid1), None, None)
+          .await,
+        "get vm1",
+      )
+      .unwrap_or_default(),
+    ),
+    "dec vm1",
+  );
+  let vm2_key = version_meta_key(bucket_id, key, vid2);
+  let mut vm2: ObjectVersionMeta = ok_or_fail(
+    icode_decode(&ok_or_fail(kv.get(&vm2_key, None, None).await, "get vm2").unwrap_or_default()),
+    "dec vm2",
+  );
+  let vk1 = object_version_key(bucket_id, key, vm1.hlc_ms, vm1.hlc_logical, vm1.seq);
+  let vk2 = object_version_key(bucket_id, key, vm2.hlc_ms, vm2.hlc_logical, vm2.seq);
+  let ver1: ObjectVersionRecord = ok_or_fail(
+    icode_decode(&ok_or_fail(kv.get(&vk1, None, None).await, "get ver1").unwrap_or_default()),
+    "dec ver1",
+  );
+  let mut ver2: ObjectVersionRecord = ok_or_fail(
+    icode_decode(&ok_or_fail(kv.get(&vk2, None, None).await, "get ver2").unwrap_or_default()),
+    "dec ver2",
+  );
+  ver2.inline_data = ver1.inline_data;
+  ver2.blob_ref = ver1.blob_ref;
+  ver2.size_byte = ver1.size_byte;
+  ver2.etag = ver1.etag;
+  if let (Some(ex1), Some(ex2)) = (vm1.extra.as_ref(), vm2.extra.as_mut()) {
+    ex2.blob_coord = ex1.blob_coord;
+    ex2.crc32c = ex1.crc32c;
+    ex2.sse = ex1.sse.clone();
+  }
+  let mut f = Vec::new();
+  ok_or_fail(push_unique_fence(kv, &mut f, &vk2), "f vk2");
+  ok_or_fail(push_unique_fence(kv, &mut f, &vm2_key), "f vm2");
+  let mut t = ok_or_fail(kv.begin(None).await, "txn swap");
+  ok_or_fail(t.put(vk2, icode_encode(&ver2)), "put ver2");
+  ok_or_fail(t.put(vm2_key, icode_encode(&vm2)), "put vm2");
+  ok_or_fail(t.commit(&f, None).await, "commit swap");
+
+  for method in ["GET", "HEAD"] {
+    let resp = send_signed(
+      addr,
+      host,
+      method,
+      &format!("/ver-bkt/{key}?versionId={vid2}"),
+      creds,
+      &[],
+      b"",
+    )
+    .await;
+    assert!(resp.status >= 400);
+  }
+}
 
 async fn start_sse_gateway(
   kv: MemKvStore,
@@ -539,6 +625,110 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
 
     let list_res = ok_or_fail(obj.list_page(&ListPageReq::prefix("", 64)).await, "list obj");
     assert!(!list_res.item_li.is_empty());
+
+    // 5. UR2_12: Cross-version ciphertext + envelope swap must fail GET and HEAD (>= 400).
+    assert_eq!(
+      send_signed(addr, &host, "PUT", "/ver-bkt", creds, &[], b"")
+        .await
+        .status,
+      200
+    );
+    assert_eq!(
+      send_signed(
+        addr,
+        &host,
+        "PUT",
+        "/ver-bkt?versioning",
+        creds,
+        &[],
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+      )
+      .await
+      .status,
+      200
+    );
+    let ver_bkt_id = ok_or_fail(
+      plane
+        .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "ver-bkt")
+        .await,
+      "lookup ver-bkt",
+    )
+    .map_or(0, |r| r.resource_id);
+    assert_ne!(ver_bkt_id, 0);
+
+    // 5a) Versioned SSE-S3 (AES256) inline cross-version swap rejected on GET & HEAD.
+    let sse_aes = [("x-amz-server-side-encryption", "AES256")];
+    let v1_aes_plain = b"aes-v1-secret-payload";
+    let mut aes_vids = Vec::new();
+    for body in [v1_aes_plain.as_slice(), b"aes-v2-secret-payload".as_slice()] {
+      let r = send_signed(addr, &host, "PUT", "/ver-bkt/aes.bin", creds, &sse_aes, body).await;
+      assert_eq!(r.status, 200);
+      aes_vids.push(r.header("x-amz-version-id").unwrap_or("").to_owned());
+    }
+    assert_ne!(aes_vids[0], aes_vids[1]);
+    swap_v1_into_v2_and_assert_rejected(&SwapVerCheck {
+      kv: &kv,
+      addr,
+      host: &host,
+      creds,
+      bucket_id: ver_bkt_id,
+      key: "aes.bin",
+      vid1: &aes_vids[0],
+      vid2: &aes_vids[1],
+    })
+    .await;
+    let get_aes_v1 = send_signed(addr, &host, "GET", &format!("/ver-bkt/aes.bin?versionId={}", aes_vids[0]), creds, &[], b"").await;
+    assert_eq!(get_aes_v1.status, 200);
+    assert_eq!(get_aes_v1.body, v1_aes_plain);
+
+    // 5b) Versioned SSE-KMS (same kms_key) out-of-line blob + env swap rejected on GET & HEAD.
+    let sse_kms = [
+      ("x-amz-server-side-encryption", "aws:kms"),
+      ("x-amz-server-side-encryption-aws-kms-key-id", kms_key),
+    ];
+    let mut kms_vids = Vec::new();
+    for fill in [0x31_u8, 0x42_u8] {
+      let r = send_signed(addr, &host, "PUT", "/ver-bkt/kms.bin", creds, &sse_kms, &vec![fill; 192 * 1024]).await;
+      assert_eq!(r.status, 200);
+      kms_vids.push(r.header("x-amz-version-id").unwrap_or("").to_owned());
+    }
+    swap_v1_into_v2_and_assert_rejected(&SwapVerCheck {
+      kv: &kv,
+      addr,
+      host: &host,
+      creds,
+      bucket_id: ver_bkt_id,
+      key: "kms.bin",
+      vid1: &kms_vids[0],
+      vid2: &kms_vids[1],
+    })
+    .await;
+
+    // 5c) Versioned SSE-KMS multipart (`CHKMP001`) cross-version swap rejected on GET & HEAD.
+    let mut mp_vids = Vec::new();
+    for fill in [0x51_u8, 0x62_u8] {
+      let mp_init = send_signed(addr, &host, "POST", "/ver-bkt/mp.bin?uploads", creds, &sse_kms, b"").await;
+      assert_eq!(mp_init.status, 200);
+      let mp_uid = xml_tag(mp_init.body_str(), "UploadId").unwrap_or_default();
+      let part_resp = send_signed(addr, &host, "PUT", &format!("/ver-bkt/mp.bin?partNumber=1&uploadId={mp_uid}"), creds, &[], &vec![fill; 64 * 1024]).await;
+      assert_eq!(part_resp.status, 200);
+      let part_et = part_resp.header("etag").unwrap_or_default().to_owned();
+      let comp_body = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_et}</ETag></Part></CompleteMultipartUpload>");
+      let mp_comp = send_signed(addr, &host, "POST", &format!("/ver-bkt/mp.bin?uploadId={mp_uid}"), creds, &[], comp_body.as_bytes()).await;
+      assert_eq!(mp_comp.status, 200);
+      mp_vids.push(mp_comp.header("x-amz-version-id").unwrap_or("").to_owned());
+    }
+    swap_v1_into_v2_and_assert_rejected(&SwapVerCheck {
+      kv: &kv,
+      addr,
+      host: &host,
+      creds,
+      bucket_id: ver_bkt_id,
+      key: "mp.bin",
+      vid1: &mp_vids[0],
+      vid2: &mp_vids[1],
+    })
+    .await;
 
     stop.trigger();
     ok_or_fail(srv.await, "srv shutdown");

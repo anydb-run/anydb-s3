@@ -7,6 +7,7 @@ use itoa::Buffer;
 use crate::{
   auth::uri_encode,
   error::{S3ErrCode, S3Error, S3Result},
+  post_policy::parse_iso8601_utc_secs,
 };
 
 pub(crate) const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
@@ -607,7 +608,7 @@ pub fn parse_http_or_iso_secs(raw: &str) -> Option<i64> {
   if s.is_empty() {
     return None;
   }
-  if let Some(iso) = parse_iso8601_utc_secs(s) {
+  if let Ok(iso) = parse_iso8601_utc_secs(s) {
     return Some(iso);
   }
   if let Some((_, rest)) = s.split_once(',') {
@@ -644,38 +645,6 @@ pub fn parse_http_or_iso_secs(raw: &str) -> Option<i64> {
     return unix_secs_from_utc(year, month, day, h, m, sec);
   }
   None
-}
-
-fn parse_ascii_u8_pair(b: &[u8]) -> Option<u8> {
-  if b.len() != 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
-    return None;
-  }
-  Some((b[0] - b'0') * 10 + (b[1] - b'0'))
-}
-
-fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
-  let b = s.as_bytes();
-  if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[b.len() - 1] != b'Z' {
-    return None;
-  }
-  if !b[0..4].iter().all(u8::is_ascii_digit) {
-    return None;
-  }
-  let mut year = 0_i64;
-  for &ch in &b[0..4] {
-    year = year * 10 + i64::from(ch - b'0');
-  }
-  let month = parse_ascii_u8_pair(&b[5..7])?;
-  let day = parse_ascii_u8_pair(&b[8..10])?;
-  let time_bytes = &b[11..b.len() - 1];
-  let hms_bytes = time_bytes.split(|&ch| ch == b'.').next()?;
-  if hms_bytes.len() != 8 || hms_bytes[2] != b':' || hms_bytes[5] != b':' {
-    return None;
-  }
-  let h = parse_ascii_u8_pair(&hms_bytes[0..2])?;
-  let m = parse_ascii_u8_pair(&hms_bytes[3..5])?;
-  let sec = parse_ascii_u8_pair(&hms_bytes[6..8])?;
-  unix_secs_from_utc(year, month, day, h, m, sec)
 }
 
 fn parse_hms(raw: &str) -> Option<(u8, u8, u8)> {

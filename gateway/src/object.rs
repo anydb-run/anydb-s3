@@ -19,13 +19,14 @@ use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_WRITE, QueryParams, now_ms, refresh_tenant_state},
-  checksum::{apply_checksum_header, base64_encode, parse_http_or_iso_secs},
+  checksum::{apply_checksum_header, parse_http_or_iso_secs},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BlobEntry, DEFAULT_BUCKET_NS, HttpStdHeaders, ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs,
     RETENTION_COMPLIANCE, RETENTION_NONE, S3Store, SseCAlg, SseMeta, bucket_lifecycle_lock_key,
     etag_header_matches, extra_meta_key, format_etag_bytes,
   },
+  multipart::apply_sse_headers,
   object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget, StreamQuotaCtx},
   object_version::{
     PutWriteOutcome, PutWriteSpec, WriteObjectOutcome, WriteObjectSpec, apply_put_write_headers,
@@ -227,21 +228,20 @@ impl<
     } = spec;
     let bucket_id = res.resource_id;
 
-    let (sse_c_alg, sse_c_key_md5, sse_c_key_md5_b64) = match &hdrs.sse_c {
-      Some(ssec) => (
-        SseCAlg::Aes256,
-        Some(ssec.key_md5_raw),
-        Some(ssec.key_md5_b64.clone()),
-      ),
-      None => (SseCAlg::None, None, None),
+    let (sse_c_alg, sse_c_key_md5) = match &hdrs.sse_c {
+      Some(ssec) => (SseCAlg::Aes256, Some(ssec.key_md5_raw)),
+      None => (SseCAlg::None, None),
     };
-    let (write_cipher, eff_kms_key_id, sse_env) = self.prepare_write_sse(
+    let (write_cipher, eff_kms_key_id) = self.prepare_write_sse(
       bucket_id,
       key,
       hdrs.sse_c.as_ref(),
       hdrs.sse_alg,
       &hdrs.sse_kms_key_id,
     )?;
+    let sse_dek = (!hdrs.sse_alg.is_none())
+      .then(|| write_cipher.as_ref().map(|(k, _)| *k))
+      .flatten();
     let cipher_arg = write_cipher.as_ref().map(|(k, a)| (k, a.as_slice()));
     let known_prev = existing.as_ref().map(|opt| opt.as_ref().map(|(c, _)| c));
     let ingested = self
@@ -415,7 +415,7 @@ impl<
           sse: SseMeta::from_parts_with_env(
             hdrs.sse_alg,
             eff_kms_key_id.clone(),
-            sse_env.clone(),
+            Vec::new(),
             sse_c_alg,
             sse_c_key_md5,
           ),
@@ -454,6 +454,7 @@ impl<
               blob_ref,
               new_blob_entry: blob_entry.clone(),
               extra_rec,
+              sse_dek,
               prev_cur: prev_cur.as_ref(),
               write_cur_cond: cond,
               session,
@@ -523,7 +524,7 @@ impl<
           sse_alg: hdrs.sse_alg,
           eff_kms_key_id,
           sse_c_alg,
-          sse_c_key_md5_b64,
+          sse_c_key_md5,
           checksum,
         })
       }
@@ -602,27 +603,13 @@ pub(crate) fn apply_object_headers(
     if !ex.tags().is_empty() {
       resp = resp.header("x-amz-tagging-count", ex.tags().len().to_string());
     }
-    if !ex.sse.sse_alg().is_none() {
-      resp = resp.header("x-amz-server-side-encryption", ex.sse.sse_alg().as_header());
-      if !ex.sse.kms_key_id().is_empty() {
-        resp = resp.header(
-          "x-amz-server-side-encryption-aws-kms-key-id",
-          ex.sse.kms_key_id().to_owned(),
-        );
-      }
-    }
-    if !ex.sse.sse_c_alg().is_none() {
-      resp = resp.header(
-        "x-amz-server-side-encryption-customer-algorithm",
-        ex.sse.sse_c_alg().as_header(),
-      );
-      if let Some(md5_raw) = ex.sse.sse_c_key_md5() {
-        resp = resp.header(
-          "x-amz-server-side-encryption-customer-key-md5",
-          base64_encode(&md5_raw),
-        );
-      }
-    }
+    resp = apply_sse_headers(
+      resp,
+      ex.sse.sse_alg(),
+      ex.sse.kms_key_id(),
+      ex.sse.sse_c_alg(),
+      ex.sse.sse_c_key_md5(),
+    );
     if ex.retention_mode() != RETENTION_NONE {
       let m = if ex.retention_mode() == RETENTION_COMPLIANCE {
         "COMPLIANCE"

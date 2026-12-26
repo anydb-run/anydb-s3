@@ -8,6 +8,7 @@ use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi, TriggerCtx};
 use anydb_spi_type::{EngineId, PrincipalId, TenantId};
 use aws_sigv4::{parse_amz_date, verify_post_policy};
 use hio::srv::{Ctx, Response, StatusCode};
+use ihash::{HashSet, HashSetExt};
 use mime_stream::{
   FormEvent, FormFileMeta, MultipartFormCfg, MultipartFormParser, parse_multipart_form_boundary,
 };
@@ -16,19 +17,22 @@ use crate::{
   auth::{CAP_S3_WRITE, now_ms, now_secs, parse_s3_route, resolve_s3_credential, uri_encode},
   bucket_cfg::{BucketEncryptionConfig, ObjectLockConfig},
   bucket_cors::CorsRespHint,
-  checksum::{base64_decode, parse_http_or_iso_secs},
+  checksum::base64_decode,
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, SseAlg},
+  meta::S3Store,
   object::{check_write_preconditions, validate_object_key},
-  object_version::{ExtractedHeaders, PutWriteSpec, apply_put_write_headers},
+  object_version::{
+    AttrSource, ExtractedHeaders, PutWriteSpec, apply_put_write_headers, extract_object_attrs,
+    push_user_meta,
+  },
   post_policy::{MAX_POST_POLICY_BYTES, evaluate_post_policy, parse_post_policy},
   sigv4::map_sigv4_err,
   sigv4_chunked::{MultipartFileReader, RawBodySrc, ReqPayloadStream},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
-  xml_config::parse_tagging_header,
+  xml::escape_xml,
 };
 
-const MAX_USER_META_BYTES: usize = 2048;
+const MAX_POST_FORM_FIELDS: usize = 128;
 
 pub(crate) fn parse_single_multipart_content_type<G>(ctx: &Ctx<G>) -> S3Result<Option<String>> {
   let mut matched: Option<&str> = None;
@@ -74,6 +78,7 @@ async fn read_post_form_head<G>(ctx: &Ctx<G>, content_type: &str) -> S3Result<Pa
   let mut cur_buf = Vec::new();
   let mut pos = 0usize;
   let mut fields: Vec<(String, String)> = Vec::new();
+  let mut seen_fields: HashSet<String> = HashSet::new();
 
   loop {
     if pos < cur_buf.len() {
@@ -89,7 +94,13 @@ async fn read_post_form_head<G>(ctx: &Ctx<G>, content_type: &str) -> S3Result<Pa
               "file form field must carry a filename parameter",
             ));
           }
-          if fields.iter().any(|(k, _)| k == &lower) {
+          if fields.len() >= MAX_POST_FORM_FIELDS {
+            return Err(S3Error::new(
+              S3ErrCode::InvalidArgument,
+              "multipart POST form exceeds maximum field count",
+            ));
+          }
+          if !seen_fields.insert(lower.clone()) {
             return Err(S3Error::new(
               S3ErrCode::InvalidArgument,
               format!("duplicate multipart form field: {lower}"),
@@ -191,6 +202,24 @@ fn parse_credential_field(raw: &str) -> S3Result<(&str, &str, &str)> {
   Ok((ak, date, region))
 }
 
+struct PostAttrSource<'a>(&'a [(String, String)]);
+
+impl AttrSource for PostAttrSource<'_> {
+  fn attr(&self, lower_name: &str) -> Option<&str> {
+    form_field(self.0, lower_name)
+  }
+
+  fn collect_user_meta(&self, out: &mut Vec<(String, String)>) -> S3Result<()> {
+    let mut meta_bytes = 0usize;
+    for (name, val) in self.0 {
+      if let Some(suffix) = name.strip_prefix("x-amz-meta-") {
+        push_user_meta(out, &mut meta_bytes, suffix, val)?;
+      }
+    }
+    Ok(())
+  }
+}
+
 fn extract_post_headers(
   fields: &[(String, String)],
   file_content_type: Option<&str>,
@@ -198,177 +227,24 @@ fn extract_post_headers(
   enc_cfg: Option<&BucketEncryptionConfig>,
   now: u64,
 ) -> S3Result<ExtractedHeaders> {
-  let content_type = form_field(fields, "content-type")
-    .or(file_content_type)
-    .filter(|s| !s.is_empty())
-    .unwrap_or("application/octet-stream")
-    .to_owned();
-
-  let mut user_meta = Vec::new();
-  let mut meta_bytes = 0usize;
-  for (name, val) in fields {
-    if let Some(suffix) = name.strip_prefix("x-amz-meta-")
-      && !suffix.is_empty()
-    {
-      meta_bytes = meta_bytes.saturating_add(suffix.len() + val.len());
-      if meta_bytes > MAX_USER_META_BYTES {
-        return Err(S3Error::new(
-          S3ErrCode::MetadataTooLarge,
-          "user metadata exceeds 2 KiB limit",
-        ));
-      }
-      user_meta.push((suffix.to_owned(), val.clone()));
-    }
-  }
-
-  let tags = match form_field(fields, "x-amz-tagging") {
-    Some(raw) => parse_tagging_header(raw)?,
-    None => Vec::new(),
-  };
-
   if form_field(fields, "x-amz-server-side-encryption-customer-algorithm").is_some()
     || form_field(fields, "x-amz-server-side-encryption-customer-key").is_some()
+    || form_field(fields, "x-amz-server-side-encryption-customer-key-md5").is_some()
   {
     return Err(S3Error::new(
       S3ErrCode::InvalidArgument,
       "SSE-C headers are not supported on browser POST form uploads",
     ));
   }
-
-  let req_sse = form_field(fields, "x-amz-server-side-encryption");
-  let req_kms_key = form_field(fields, "x-amz-server-side-encryption-aws-kms-key-id");
-  let (sse_alg, sse_kms_key_id) = if let Some(alg_raw) = req_sse {
-    let Some(alg) = SseAlg::parse(alg_raw).filter(|a| !a.is_none()) else {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "unsupported x-amz-server-side-encryption",
-      ));
-    };
-    if alg == SseAlg::Aes256 && req_kms_key.is_some() {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "KMS key id is invalid with AES256",
-      ));
-    }
-    (alg, req_kms_key.unwrap_or("").to_owned())
-  } else if req_kms_key.is_some() {
-    return Err(S3Error::new(
-      S3ErrCode::InvalidArgument,
-      "KMS key id requires x-amz-server-side-encryption: aws:kms",
-    ));
-  } else if let Some(def) = enc_cfg {
-    (def.alg(), def.kms_key_id.clone())
-  } else {
-    (SseAlg::None, String::new())
-  };
-
-  let hdr_mode = form_field(fields, "x-amz-object-lock-mode");
-  let hdr_until = form_field(fields, "x-amz-object-lock-retain-until-date");
-  let hdr_lh = form_field(fields, "x-amz-object-lock-legal-hold");
-  let lock_enabled = lock_cfg.is_some_and(|c| c.enabled);
-  if (hdr_mode.is_some() || hdr_until.is_some() || hdr_lh.is_some()) && !lock_enabled {
-    return Err(S3Error::new(
-      S3ErrCode::InvalidRequest,
-      "Bucket is missing Object Lock configuration",
-    ));
-  }
-  let (retention_mode, retain_until_ms) = match (hdr_mode, hdr_until) {
-    (Some(m), Some(dt)) => {
-      let mode = match m {
-        "GOVERNANCE" => RETENTION_GOVERNANCE,
-        "COMPLIANCE" => RETENTION_COMPLIANCE,
-        _ => {
-          return Err(S3Error::new(
-            S3ErrCode::InvalidArgument,
-            "invalid x-amz-object-lock-mode",
-          ));
-        }
-      };
-      let secs = parse_http_or_iso_secs(dt)
-        .filter(|&s| s > 0)
-        .ok_or_else(|| {
-          S3Error::new(
-            S3ErrCode::InvalidArgument,
-            "invalid x-amz-object-lock-retain-until-date",
-          )
-        })?;
-      let ms = (secs as u64) * 1_000;
-      if ms <= now {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidArgument,
-          "retain-until date must be in the future",
-        ));
-      }
-      (mode, ms)
-    }
-    (None, None) => {
-      if let Some(cfg) = lock_cfg.filter(|c| c.enabled && c.default_mode != RETENTION_NONE) {
-        let days = cfg
-          .default_days
-          .map(u64::from)
-          .or_else(|| cfg.default_years.map(|y| u64::from(y) * 365))
-          .unwrap_or(0);
-        (
-          cfg.default_mode,
-          now.saturating_add(days.saturating_mul(86_400_000)),
-        )
-      } else {
-        (RETENTION_NONE, 0)
-      }
-    }
-    _ => {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "both x-amz-object-lock-mode and retain-until-date are required",
-      ));
-    }
-  };
-  let legal_hold = match hdr_lh {
-    Some("ON") => true,
-    Some("OFF") | None => false,
-    Some(_) => {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "invalid x-amz-object-lock-legal-hold",
-      ));
-    }
-  };
-
-  Ok(ExtractedHeaders {
-    content_type,
-    user_meta,
-    cache_control: form_field(fields, "cache-control").unwrap_or("").to_owned(),
-    content_disposition: form_field(fields, "content-disposition")
-      .unwrap_or("")
-      .to_owned(),
-    content_encoding: form_field(fields, "content-encoding")
-      .unwrap_or("")
-      .to_owned(),
-    content_language: form_field(fields, "content-language")
-      .unwrap_or("")
-      .to_owned(),
-    expires: form_field(fields, "expires").unwrap_or("").to_owned(),
-    tags,
-    sse_alg,
-    sse_kms_key_id,
-    sse_c: None,
-    retention_mode,
-    retain_until_ms,
-    legal_hold,
-  })
-}
-
-fn push_xml_escaped(out: &mut String, raw: &str) {
-  for ch in raw.chars() {
-    match ch {
-      '&' => out.push_str("&amp;"),
-      '<' => out.push_str("&lt;"),
-      '>' => out.push_str("&gt;"),
-      '"' => out.push_str("&quot;"),
-      '\'' => out.push_str("&apos;"),
-      c => out.push(c),
-    }
-  }
+  extract_object_attrs(
+    &PostAttrSource(fields),
+    file_content_type,
+    false,
+    None,
+    lock_cfg,
+    enc_cfg,
+    now,
+  )
 }
 
 fn build_post_location<G>(
@@ -402,15 +278,13 @@ fn build_post_location<G>(
 
 fn render_post_response_xml(location: &str, bucket: &str, key: &str, etag: &str) -> Vec<u8> {
   let mut xml = String::with_capacity(192 + location.len() + bucket.len() + key.len());
-  xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<PostResponse><Location>");
-  push_xml_escaped(&mut xml, location);
-  xml.push_str("</Location><Bucket>");
-  push_xml_escaped(&mut xml, bucket);
-  xml.push_str("</Bucket><Key>");
-  push_xml_escaped(&mut xml, key);
-  xml.push_str("</Key><ETag>");
-  let _ = write!(xml, "&quot;{etag}&quot;");
-  xml.push_str("</ETag></PostResponse>");
+  let _ = write!(
+    xml,
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<PostResponse><Location>{}</Location><Bucket>{}</Bucket><Key>{}</Key><ETag>&quot;{etag}&quot;</ETag></PostResponse>",
+    escape_xml(location),
+    escape_xml(bucket),
+    escape_xml(key),
+  );
   xml.into_bytes()
 }
 
@@ -603,8 +477,8 @@ impl<
       .await?;
     let bucket_id = res.resource_id;
 
-    let if_match = form_field(fields, "if-match").or_else(|| ctx.header("if-match"));
-    let if_none_match = form_field(fields, "if-none-match").or_else(|| ctx.header("if-none-match"));
+    let if_match = form_field(fields, "if-match");
+    let if_none_match = form_field(fields, "if-none-match");
     let existing = if if_match.is_some() || if_none_match.is_some() {
       let loaded = self.load_current_object(bucket_id, &final_key).await?;
       check_write_preconditions(loaded.as_ref(), if_match, if_none_match)?;

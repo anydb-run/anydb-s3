@@ -120,6 +120,15 @@ impl<
       self.load_bucket_write_cfgs(dst_res.resource_id).await?;
     let now = now_ms();
     let dst_hdrs = extract_put_headers(ctx, dst_lock_cfg.as_ref(), dst_enc_cfg.as_ref(), now)?;
+    let replaced_tags = if replace_tags {
+      let tags = match ctx.header("x-amz-tagging") {
+        Some(raw) => parse_tagging_header(raw)?,
+        None => Vec::new(),
+      };
+      Some(tags)
+    } else {
+      None
+    };
 
     let dst_existing = if dst_ver_state != BucketVersioningState::Enabled
       || dst_if_match.is_some()
@@ -146,16 +155,20 @@ impl<
     let src_cipher = self.resolve_read_cipher(
       src_res.resource_id,
       &src_key,
+      &src_cur,
       src_ex_opt.as_ref(),
       src_ssec.as_ref(),
     )?;
-    let (dst_cipher, eff_dst_kms_id, dst_sse_env) = self.prepare_write_sse(
+    let (dst_cipher, eff_dst_kms_id) = self.prepare_write_sse(
       dst_res.resource_id,
       dst_key,
       dst_hdrs.sse_c.as_ref(),
       dst_hdrs.sse_alg,
       &dst_hdrs.sse_kms_key_id,
     )?;
+    let dst_sse_dek = (!dst_hdrs.sse_alg.is_none())
+      .then(|| dst_cipher.as_ref().map(|(k, _)| *k))
+      .flatten();
 
     let needs_reencrypt = src_cipher.is_some() || dst_cipher.is_some();
     let (dst_sse_c_alg, dst_sse_c_md5) = match &dst_hdrs.sse_c {
@@ -180,6 +193,7 @@ impl<
         let mut source = self
           .prepare_reencrypt_source(
             src_res.resource_id,
+            &src_key,
             &src_cur,
             src_ex_opt.as_ref(),
             src_cipher,
@@ -353,7 +367,7 @@ impl<
         dst_extra.sse = SseMeta::from_parts_with_env(
           dst_hdrs.sse_alg,
           eff_dst_kms_id.clone(),
-          dst_sse_env.clone(),
+          Vec::new(),
           sse_c_alg,
           sse_c_key_md5,
         );
@@ -362,12 +376,8 @@ impl<
           retain_until_ms: dst_hdrs.retain_until_ms,
           legal_hold: dst_hdrs.legal_hold,
         });
-        if replace_tags {
-          let new_tags = match ctx.header("x-amz-tagging") {
-            Some(raw) => parse_tagging_header(raw)?,
-            None => Vec::new(),
-          };
-          dst_extra.set_tags(new_tags);
+        if let Some(new_tags) = &replaced_tags {
+          dst_extra.set_tags(new_tags.clone());
         }
 
         let final_etag_str = format_etag_bytes(&final_etag, final_parts);
@@ -401,6 +411,7 @@ impl<
               blob_ref,
               new_blob_entry: new_blob_for_write,
               extra_rec: dst_extra,
+              sse_dek: dst_sse_dek,
               prev_cur: prev_dst.as_ref(),
               write_cur_cond: WriteCond::None,
               session,
