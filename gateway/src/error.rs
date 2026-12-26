@@ -82,6 +82,8 @@ pub enum S3ErrCode {
   MalformedPolicy,
   /// Multipart part is smaller than allowed minimum (`400`).
   EntityTooSmall,
+  /// Uploaded entity exceeds allowed maximum (`400`).
+  EntityTooLarge,
   /// Content digest header invalid (`400`).
   InvalidDigest,
   /// Computed payload MD5 did not match `Content-MD5` (`400`).
@@ -146,6 +148,7 @@ impl S3ErrCode {
       Self::InvalidTag => "InvalidTag",
       Self::MalformedPolicy => "MalformedPolicy",
       Self::EntityTooSmall => "EntityTooSmall",
+      Self::EntityTooLarge => "EntityTooLarge",
       Self::InvalidDigest => "InvalidDigest",
       Self::BadDigest => "BadDigest",
       Self::ContentSha256Mismatch => "XAmzContentSHA256Mismatch",
@@ -195,6 +198,7 @@ impl S3ErrCode {
       | Self::InvalidTag
       | Self::MalformedPolicy
       | Self::EntityTooSmall
+      | Self::EntityTooLarge
       | Self::InvalidDigest
       | Self::BadDigest
       | Self::ContentSha256Mismatch

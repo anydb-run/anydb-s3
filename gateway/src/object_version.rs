@@ -8,20 +8,22 @@ use anydb_obj_s3::{
 use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn, ShardFence};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::AuthSession;
-use hio::srv::Ctx;
+use anydb_tenant::ResourceRecord;
+use hio::srv::{Ctx, Response};
 
 use crate::{
   bucket_cfg::{
     BucketEncryptionConfig, BucketVersioningState, CFG_ENCRYPTION, CFG_OBJECT_LOCK,
     ObjectLockConfig,
   },
-  checksum::{SseCustomerKey, parse_http_or_iso_secs, parse_sse_c_headers},
+  checksum::{SseCustomerKey, apply_checksum_header, parse_http_or_iso_secs, parse_sse_c_headers},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BlobEntry, GatewayTxnSink, ObjectExtraMeta, ObjectVersionMeta, RETENTION_COMPLIANCE,
-    RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, SseAlg, StoredVersionId, VersionListEntry,
-    blob_entry_key, decode_version_list_parts, extra_meta_key, object_version_range,
-    push_unique_fence, version_list_key, version_list_object_range, version_meta_key,
+    BlobEntry, ChecksumDigest, GatewayTxnSink, ObjectExtraMeta, ObjectVersionMeta,
+    RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, SseAlg, SseCAlg,
+    StoredVersionId, VersionListEntry, blob_entry_key, decode_version_list_parts, extra_meta_key,
+    object_version_range, push_unique_fence, version_list_key, version_list_object_range,
+    version_meta_key,
   },
   object::build_event_payload,
   usage_ops::UsageDeltaSummary,
@@ -641,4 +643,55 @@ impl<
       },
     })
   }
+}
+
+pub(crate) struct PutWriteSpec<'a> {
+  pub res: &'a ResourceRecord,
+  pub bucket: &'a str,
+  pub key: &'a str,
+  pub versioning: BucketVersioningState,
+  pub hdrs: ExtractedHeaders,
+  pub existing: Option<Option<(ObjectCurrentRecord, Option<ObjectExtraMeta>)>>,
+  pub if_match: Option<&'a str>,
+  pub if_none_match: Option<&'a str>,
+  pub now: u64,
+}
+
+pub(crate) struct PutWriteOutcome {
+  pub etag_str: String,
+  pub version_id: Option<String>,
+  pub sse_alg: SseAlg,
+  pub eff_kms_key_id: String,
+  pub sse_c_alg: SseCAlg,
+  pub sse_c_key_md5_b64: Option<String>,
+  pub checksum: Option<ChecksumDigest>,
+}
+
+pub(crate) fn apply_put_write_headers(mut resp: Response, out: &PutWriteOutcome) -> Response {
+  if let Some(vid) = &out.version_id {
+    resp = resp.header("x-amz-version-id", vid.clone());
+  }
+  if !out.sse_alg.is_none() {
+    resp = resp.header("x-amz-server-side-encryption", out.sse_alg.as_header());
+    if !out.eff_kms_key_id.is_empty() {
+      resp = resp.header(
+        "x-amz-server-side-encryption-aws-kms-key-id",
+        out.eff_kms_key_id.clone(),
+      );
+    }
+  }
+  if !out.sse_c_alg.is_none()
+    && let Some(md5_b64) = &out.sse_c_key_md5_b64
+  {
+    resp = resp
+      .header(
+        "x-amz-server-side-encryption-customer-algorithm",
+        out.sse_c_alg.as_header(),
+      )
+      .header(
+        "x-amz-server-side-encryption-customer-key-md5",
+        md5_b64.clone(),
+      );
+  }
+  apply_checksum_header(resp, out.checksum)
 }

@@ -34,6 +34,7 @@ iam_policy = { path = "../../alg/text/iam_policy", version = "0.1.0" }
 icode = { path = "../../alg/codec/icode", version = "0.4.0" }
 ordkey = { path = "../../alg/codec/ordkey", version = "0.1.0" }
 ihash = { path = "../../alg/hash/ihash", version = "0.3.1" }
+mime_stream = { path = "../../alg/net/mime_stream", version = "0.1.1" }
 pg_bytea = { path = "../../alg/codec/pg_bytea", version = "0.1.1" }
 hio = { path = "../../hio", version = "0.2.4" }
 hio_trait = { path = "../../hio/core/trait", version = "0.2.2" }

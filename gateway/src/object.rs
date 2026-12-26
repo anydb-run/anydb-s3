@@ -9,21 +9,17 @@ use anydb_spi_kv::{
   CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
 };
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjStore,
-  ObjStreamStore, PutCond, StreamPutInit,
+  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore,
+  PutCond, StreamPutInit,
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::EngineId;
-use chunk_aead::{ChunkCfg, ChunkCoalescer};
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_WRITE, QueryParams, now_ms, refresh_tenant_state},
-  checksum::{
-    SSEC_CHUNK_BYTE, apply_checksum_header, base64_encode, chunked_sealed_total_len, map_chunk_err,
-    parse_http_or_iso_secs,
-  },
+  checksum::{apply_checksum_header, base64_encode, parse_http_or_iso_secs},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BlobEntry, DEFAULT_BUCKET_NS, HttpStdHeaders, ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs,
@@ -31,7 +27,10 @@ use crate::{
     etag_header_matches, extra_meta_key, format_etag_bytes,
   },
   object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget, StreamQuotaCtx},
-  object_version::{WriteObjectOutcome, WriteObjectSpec, extract_put_headers},
+  object_version::{
+    PutWriteOutcome, PutWriteSpec, WriteObjectOutcome, WriteObjectSpec, apply_put_write_headers,
+    extract_put_headers,
+  },
   sigv4_chunked::ReqPayloadStream,
   usage_ops::WriteUsageCommit,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -130,70 +129,6 @@ impl<
     Ok(crc)
   }
 
-  /// Encrypts `plain` as chunked `CHKAEAD1` directly into `ObjStreamStore::put_stream` with O(chunk) memory.
-  pub(crate) async fn store_sse_c_stream(
-    &self,
-    obj_key: &ObjKey,
-    ssec_key: &[u8; 32],
-    aad: &[u8],
-    plain: &[u8],
-  ) -> S3Result<(u32, u64)> {
-    let total_len = chunked_sealed_total_len(plain.len() as u64, SSEC_CHUNK_BYTE as u32)?;
-    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
-    let init = StreamPutInit::new(obj_key.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
-    let coalescer = RefCell::new(
-      ChunkCoalescer::new(
-        ChunkCfg::default(),
-        Some((ssec_key, aad)),
-        plain.len() as u64,
-      )
-      .map_err(map_chunk_err)?,
-    );
-    let plain_off = RefCell::new(0usize);
-
-    let meta = self
-      .obj
-      .put_stream(init, || async {
-        loop {
-          if let Some(chunk) = coalescer.borrow_mut().pop_ready_chunk() {
-            return Ok(Some(chunk));
-          }
-          if coalescer.borrow().is_eof() {
-            return Ok(None);
-          }
-          let pos = *plain_off.borrow();
-          if pos >= plain.len() {
-            coalescer
-              .borrow_mut()
-              .finish()
-              .map_err(|e| ObjErr::Backend(map_chunk_err(e).message().into()))?;
-          } else {
-            let n = coalescer
-              .borrow_mut()
-              .push_plain_step(&plain[pos..])
-              .map_err(|e| ObjErr::Backend(map_chunk_err(e).message().into()))?;
-            *plain_off.borrow_mut() = pos + n;
-          }
-        }
-      })
-      .await?;
-
-    let stats = coalescer.into_inner().into_stats();
-    if meta.size_byte != total_len {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "encrypted streamed object size mismatch after write",
-      ));
-    }
-    if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != stats.crc32c {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "encrypted streamed object CRC32C mismatch after write",
-      ));
-    }
-    Ok((stats.crc32c, total_len))
-  }
-
   /// `PUT /{bucket}/{key}` — writes inline (`<= 16 KiB`) or via `ObjStore` (`> 16 KiB`).
   pub async fn put_object<G>(
     &self,
@@ -248,6 +183,49 @@ impl<
     let (versioning, lock_cfg, enc_cfg) = self.load_bucket_write_cfgs(bucket_id).await?;
     let now = now_ms();
     let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
+    let out = self
+      .execute_put_write(
+        ctx,
+        session,
+        PutWriteSpec {
+          res: &res,
+          bucket,
+          key,
+          versioning,
+          hdrs,
+          existing,
+          if_match,
+          if_none_match,
+          now,
+        },
+        payload,
+      )
+      .await?;
+    Ok(apply_put_write_headers(
+      Response::new(StatusCode::OK).header("etag", format!("\"{}\"", out.etag_str)),
+      &out,
+    ))
+  }
+
+  pub(crate) async fn execute_put_write<G>(
+    &self,
+    ctx: &Ctx<G>,
+    session: &AuthSession,
+    spec: PutWriteSpec<'_>,
+    payload: ReqPayloadStream,
+  ) -> S3Result<PutWriteOutcome> {
+    let PutWriteSpec {
+      res,
+      bucket,
+      key,
+      versioning,
+      hdrs,
+      existing,
+      if_match,
+      if_none_match,
+      now,
+    } = spec;
+    let bucket_id = res.resource_id;
 
     let (sse_c_alg, sse_c_key_md5, sse_c_key_md5_b64) = match &hdrs.sse_c {
       Some(ssec) => (
@@ -276,7 +254,7 @@ impl<
           cipher: cipher_arg,
           quota: Some(StreamQuotaCtx {
             session,
-            res: &res,
+            res,
             versioning,
             key,
             known_prev,
@@ -529,7 +507,7 @@ impl<
         }
         self.record_write_usage(WriteUsageCommit {
           tenant_id: session.tenant_id,
-          res: &res,
+          res,
           commit_ts,
           delta: outcome.delta,
           ingress_bytes: size_byte,
@@ -539,31 +517,15 @@ impl<
         if !outcome.orphan_blobs.is_empty() {
           self.delete_orphan_blobs(outcome.orphan_blobs).await;
         }
-        let mut resp = Response::new(StatusCode::OK).header("etag", format!("\"{etag_str}\""));
-        if let Some(vid) = outcome.version_id {
-          resp = resp.header("x-amz-version-id", vid);
-        }
-        if !hdrs.sse_alg.is_none() {
-          resp = resp.header("x-amz-server-side-encryption", hdrs.sse_alg.as_header());
-          if !eff_kms_key_id.is_empty() {
-            resp = resp.header(
-              "x-amz-server-side-encryption-aws-kms-key-id",
-              eff_kms_key_id,
-            );
-          }
-        }
-        if !sse_c_alg.is_none()
-          && let Some(md5_b64) = sse_c_key_md5_b64
-        {
-          resp = resp
-            .header(
-              "x-amz-server-side-encryption-customer-algorithm",
-              sse_c_alg.as_header(),
-            )
-            .header("x-amz-server-side-encryption-customer-key-md5", md5_b64);
-        }
-        resp = apply_checksum_header(resp, checksum);
-        Ok(resp)
+        Ok(PutWriteOutcome {
+          etag_str,
+          version_id: outcome.version_id,
+          sse_alg: hdrs.sse_alg,
+          eff_kms_key_id,
+          sse_c_alg,
+          sse_c_key_md5_b64,
+          checksum,
+        })
       }
       Err(err) => {
         if let Some(new_ok) = new_obj_key {

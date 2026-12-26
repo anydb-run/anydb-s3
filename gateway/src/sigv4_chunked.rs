@@ -3,6 +3,7 @@
 use anydb_base::crypto::ct_eq;
 use aws_sigv4::{ChunkedConfig, ChunkedDecoder};
 use hio::srv::{Ctx, ReqBody};
+use mime_stream::{FormEvent, MultipartFormParser};
 
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
@@ -60,13 +61,23 @@ impl AwsChunkedCfg {
   }
 }
 
-enum PayloadSource {
+pub(crate) enum RawBodySrc {
   Buf { data: Vec<u8>, off: usize },
   Stream(ReqBody),
 }
 
-impl PayloadSource {
-  async fn pull_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
+impl RawBodySrc {
+  pub(crate) fn from_ctx<G>(ctx: &Ctx<G>) -> Self {
+    match ctx.take_stream_body() {
+      Some(body) => Self::Stream(body),
+      None => Self::Buf {
+        data: ctx.body().to_vec(),
+        off: 0,
+      },
+    }
+  }
+
+  pub(crate) async fn pull_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
     match self {
       Self::Buf { data, off } => {
         if *off >= data.len() {
@@ -93,6 +104,167 @@ impl PayloadSource {
   }
 }
 
+pub(crate) struct MultipartFileReader {
+  pub(crate) parser: MultipartFormParser,
+  pub(crate) raw: RawBodySrc,
+  pub(crate) cur_buf: Vec<u8>,
+  pub(crate) pos: usize,
+  pub(crate) file_bytes: u64,
+  pub(crate) len_range: Option<(u64, u64)>,
+  pub(crate) seen_file_end: bool,
+  pub(crate) eof_reached: bool,
+}
+
+impl MultipartFileReader {
+  async fn pull_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
+    if self.eof_reached {
+      return Ok(None);
+    }
+    loop {
+      if self.pos < self.cur_buf.len() {
+        let ev = self
+          .parser
+          .next_event(&self.cur_buf, &mut self.pos)
+          .map_err(|err| S3Error::new(S3ErrCode::InvalidArgument, err.to_string()))?;
+        match ev {
+          FormEvent::FileData(slice) => {
+            if self.seen_file_end {
+              return Err(S3Error::new(
+                S3ErrCode::InvalidArgument,
+                "unexpected file data after closing boundary",
+              ));
+            }
+            if slice.is_empty() {
+              continue;
+            }
+            let new_total = self
+              .file_bytes
+              .checked_add(slice.len() as u64)
+              .ok_or_else(|| {
+                S3Error::new(
+                  S3ErrCode::EntityTooLarge,
+                  "Your proposed upload exceeds the maximum allowed size",
+                )
+              })?;
+            if let Some((_, max_len)) = self.len_range
+              && new_total > max_len
+            {
+              return Err(S3Error::new(
+                S3ErrCode::EntityTooLarge,
+                "Your proposed upload exceeds the maximum allowed size",
+              ));
+            }
+            self.file_bytes = new_total;
+            return Ok(Some(slice.to_vec()));
+          }
+          FormEvent::FileEnd => {
+            self.seen_file_end = true;
+            if let Some((min_len, _)) = self.len_range
+              && self.file_bytes < min_len
+            {
+              return Err(S3Error::new(
+                S3ErrCode::EntityTooSmall,
+                "Your proposed upload is smaller than the minimum allowed size",
+              ));
+            }
+          }
+          FormEvent::TextField { .. } | FormEvent::FileStart(_) => {
+            return Err(S3Error::new(
+              S3ErrCode::InvalidArgument,
+              "form fields after file part are not allowed",
+            ));
+          }
+          FormEvent::Finished => {
+            self.eof_reached = true;
+            if !self.seen_file_end {
+              return Err(S3Error::new(
+                S3ErrCode::InvalidArgument,
+                "unclosed multipart file part",
+              ));
+            }
+            if let Some((min_len, _)) = self.len_range
+              && self.file_bytes < min_len
+            {
+              return Err(S3Error::new(
+                S3ErrCode::EntityTooSmall,
+                "Your proposed upload is smaller than the minimum allowed size",
+              ));
+            }
+            return Ok(None);
+          }
+          FormEvent::NeedMore => {}
+        }
+      }
+
+      match self.raw.pull_chunk().await? {
+        Some(next) => {
+          self.cur_buf = next;
+          self.pos = 0;
+        }
+        None => {
+          self.eof_reached = true;
+          loop {
+            let ev = self
+              .parser
+              .finish_events()
+              .map_err(|err| S3Error::new(S3ErrCode::InvalidArgument, err.to_string()))?;
+            match ev {
+              FormEvent::FileEnd => {
+                self.seen_file_end = true;
+                if let Some((min_len, _)) = self.len_range
+                  && self.file_bytes < min_len
+                {
+                  return Err(S3Error::new(
+                    S3ErrCode::EntityTooSmall,
+                    "Your proposed upload is smaller than the minimum allowed size",
+                  ));
+                }
+              }
+              FormEvent::Finished => {
+                if !self.seen_file_end {
+                  return Err(S3Error::new(
+                    S3ErrCode::InvalidArgument,
+                    "unclosed multipart file part",
+                  ));
+                }
+                if let Some((min_len, _)) = self.len_range
+                  && self.file_bytes < min_len
+                {
+                  return Err(S3Error::new(
+                    S3ErrCode::EntityTooSmall,
+                    "Your proposed upload is smaller than the minimum allowed size",
+                  ));
+                }
+                return Ok(None);
+              }
+              _ => {
+                return Err(S3Error::new(
+                  S3ErrCode::InvalidArgument,
+                  "unexpected multipart trailing event after file part",
+                ));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+enum PayloadSource {
+  Raw(RawBodySrc),
+  MultipartFile(Box<MultipartFileReader>),
+}
+
+impl PayloadSource {
+  async fn pull_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
+    match self {
+      Self::Raw(raw) => raw.pull_chunk().await,
+      Self::MultipartFile(mp) => mp.pull_chunk().await,
+    }
+  }
+}
+
 /// Streaming request payload decoder verifying SHA-256 or `aws-chunked` signatures on the fly.
 pub(crate) struct ReqPayloadStream {
   src: PayloadSource,
@@ -107,8 +279,19 @@ impl ReqPayloadStream {
   pub(crate) fn from_slice(data: Vec<u8>) -> Self {
     let len = data.len() as u64;
     Self {
-      src: PayloadSource::Buf { data, off: 0 },
+      src: PayloadSource::Raw(RawBodySrc::Buf { data, off: 0 }),
       declared_len: Some(len),
+      expected_sha256: None,
+      plain_sha256: None,
+      decoder: None,
+      done: false,
+    }
+  }
+
+  pub(crate) fn from_multipart_file(reader: MultipartFileReader) -> Self {
+    Self {
+      src: PayloadSource::MultipartFile(Box::new(reader)),
+      declared_len: None,
       expected_sha256: None,
       plain_sha256: None,
       decoder: None,
@@ -135,13 +318,7 @@ impl ReqPayloadStream {
       ctx.body_len_hint()
     };
 
-    let src = match ctx.take_stream_body() {
-      Some(body) => PayloadSource::Stream(body),
-      None => PayloadSource::Buf {
-        data: ctx.body().to_vec(),
-        off: 0,
-      },
-    };
+    let src = PayloadSource::Raw(RawBodySrc::from_ctx(ctx));
     let decoder = match chunked_cfg {
       Some(cfg) => Some(ChunkedDecoder::new(cfg.into_config()?).map_err(map_sigv4_err)?),
       None => None,

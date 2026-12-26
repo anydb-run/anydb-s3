@@ -549,6 +549,70 @@ impl<
     }
     verify_stream_meta_and_digest(&meta, stats.crc32c, plain_len, expected_stored, digest_cell)
   }
+
+  /// Encrypts `plain` as chunked `CHKAEAD1` directly into `ObjStreamStore::put_stream` with O(chunk) memory.
+  pub(crate) async fn store_sse_c_stream(
+    &self,
+    obj_key: &ObjKey,
+    ssec_key: &[u8; 32],
+    aad: &[u8],
+    plain: &[u8],
+  ) -> S3Result<(u32, u64)> {
+    let total_len = chunked_sealed_total_len(plain.len() as u64, SSEC_CHUNK_BYTE as u32)?;
+    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
+    let init = StreamPutInit::new(obj_key.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
+    let coalescer = RefCell::new(
+      ChunkCoalescer::new(
+        ChunkCfg::default(),
+        Some((ssec_key, aad)),
+        plain.len() as u64,
+      )
+      .map_err(map_chunk_err)?,
+    );
+    let plain_off = RefCell::new(0usize);
+
+    let meta = self
+      .obj
+      .put_stream(init, || async {
+        loop {
+          if let Some(chunk) = coalescer.borrow_mut().pop_ready_chunk() {
+            return Ok(Some(chunk));
+          }
+          if coalescer.borrow().is_eof() {
+            return Ok(None);
+          }
+          let pos = *plain_off.borrow();
+          if pos >= plain.len() {
+            coalescer
+              .borrow_mut()
+              .finish()
+              .map_err(|e| ObjErr::Backend(map_chunk_err(e).message().into()))?;
+          } else {
+            let n = coalescer
+              .borrow_mut()
+              .push_plain_step(&plain[pos..])
+              .map_err(|e| ObjErr::Backend(map_chunk_err(e).message().into()))?;
+            *plain_off.borrow_mut() = pos + n;
+          }
+        }
+      })
+      .await?;
+
+    let stats = coalescer.into_inner().into_stats();
+    if meta.size_byte != total_len {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "encrypted streamed object size mismatch after write",
+      ));
+    }
+    if meta.checksum.alg == ChecksumAlg::Crc32c && meta.checksum.value != stats.crc32c {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "encrypted streamed object CRC32C mismatch after write",
+      ));
+    }
+    Ok((stats.crc32c, total_len))
+  }
 }
 
 fn push_ssec_chunk_step(

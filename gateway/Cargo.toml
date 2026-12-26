@@ -39,6 +39,7 @@ hio = { workspace = true, features = ["net", "http1", "srv", "tcp"] }
 hio_trait.workspace = true
 itoa.workspace = true
 log.workspace = true
+mime_stream.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 

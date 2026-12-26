@@ -23,6 +23,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{DEFAULT_STREAM_RANGE_WINDOW_BYTE, S3Store},
   multipart::PartTarget,
+  post_object::{PostObjectReq, parse_single_multipart_content_type},
   sigv4::authenticate_sigv4_stream,
   usage_quota::{
     NoopQuotaLease, NoopUsageSink, S3QuotaLeaseSpi, S3QuotaLedger, S3UsageAccumulator, S3UsageSink,
@@ -220,6 +221,48 @@ impl<
     }
 
     let query = QueryParams::parse(ctx.query())?;
+    if ctx.method() == Method::Post
+      && !query.has("delete")
+      && ctx.header("authorization").is_none()
+      && !query.has("x-amz-algorithm")
+      && let Some(ct) = parse_single_multipart_content_type(ctx)?
+    {
+      let route = parse_s3_route(
+        ctx.header("host"),
+        ctx.head().path(),
+        self.cfg.base_domain.as_deref(),
+      )?;
+      if let (Some(bucket), None) = (route.target.bucket.as_deref(), route.target.key.as_deref()) {
+        validate_query_params(Method::Post, false, &query)?;
+        let explicit_tid = match self
+          .store
+          .resolve_explicit_cors_tenant(ctx, route.tenant_slug.as_deref())
+          .await
+        {
+          Ok(tid) => tid,
+          Err(err) => {
+            *cors_hint = CorsRespHint::Suppress;
+            return Err(err);
+          }
+        };
+        return self
+          .store
+          .post_object_form(
+            ctx,
+            PostObjectReq {
+              content_type: &ct,
+              bucket,
+              explicit_tid,
+              base_domain: self.cfg.base_domain.as_deref(),
+              max_skew_secs: self.cfg.max_skew_secs,
+              trace_id,
+            },
+            cors_hint,
+          )
+          .await;
+      }
+    }
+
     let (session, payload_stream) = authenticate_sigv4_stream(
       ctx,
       &query,

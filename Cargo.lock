@@ -112,7 +112,6 @@ name = "anydb_expr"
 version = "0.1.2"
 dependencies = [
  "anydb_base",
- "anydb_fts_core",
  "anydb_int",
  "anydb_tuple",
  "byte_wild",
@@ -120,6 +119,7 @@ dependencies = [
  "fancy-regex",
  "fastrand",
  "fearless_simd",
+ "fts_kernel",
  "hio",
  "hio_trait",
  "ipnet",
@@ -136,20 +136,6 @@ dependencies = [
  "thiserror",
  "uuid",
  "zmij",
-]
-
-[[package]]
-name = "anydb_fts_core"
-version = "0.1.2"
-dependencies = [
- "anydb_base",
- "hipstr",
- "ihash",
- "itoa",
- "lexf",
- "mcut",
- "smallvec",
- "thiserror",
 ]
 
 [[package]]
@@ -284,6 +270,7 @@ dependencies = [
  "ihash",
  "itoa",
  "log",
+ "mime_stream",
  "ordkey",
  "pg_bytea",
  "sha2",
@@ -717,6 +704,19 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "fts_kernel"
+version = "0.1.0"
+dependencies = [
+ "hipstr",
+ "ihash",
+ "itoa",
+ "lexf",
+ "mcut",
+ "smallvec",
+ "thiserror",
+]
 
 [[package]]
 name = "futures-core"
@@ -1487,6 +1487,15 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "mime_stream"
+version = "0.1.1"
+dependencies = [
+ "base64",
+ "memchr",
+ "thiserror",
+]
 
 [[package]]
 name = "munge"

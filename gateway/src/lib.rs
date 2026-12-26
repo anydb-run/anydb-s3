@@ -27,6 +27,8 @@ mod object_version;
 mod policy;
 mod policy_cache;
 mod policy_eval;
+mod post_object;
+mod post_policy;
 pub mod server;
 mod sha256_stream;
 pub mod sigv4;
