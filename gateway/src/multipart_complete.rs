@@ -41,6 +41,16 @@ use crate::{
 
 const PART_SCAN_BATCH: usize = 256;
 
+struct MultipartStreamSpec<'a> {
+  final_ok: &'a ObjKey,
+  is_encrypted: bool,
+  content_type: &'a str,
+  global_hdr: Vec<u8>,
+  parts: &'a [(MultipartPartRecord, u64)],
+  trailer_bytes: Vec<u8>,
+  expected_len: u64,
+}
+
 struct PartStreamState {
   global_hdr: Vec<u8>,
   global_sent: bool,
@@ -220,16 +230,16 @@ impl<
     Ok(())
   }
 
-  async fn assemble_multipart_stream(
-    &self,
-    final_ok: &ObjKey,
-    is_encrypted: bool,
-    content_type: &str,
-    global_hdr: Vec<u8>,
-    parts: &[(MultipartPartRecord, u64)],
-    trailer_bytes: Vec<u8>,
-    expected_len: u64,
-  ) -> S3Result<u32> {
+  async fn assemble_multipart_stream(&self, spec: MultipartStreamSpec<'_>) -> S3Result<u32> {
+    let MultipartStreamSpec {
+      final_ok,
+      is_encrypted,
+      content_type,
+      global_hdr,
+      parts,
+      trailer_bytes,
+      expected_len,
+    } = spec;
     let cond = put_cond_for_payload(is_encrypted, content_type);
     let init = StreamPutInit::new(final_ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
     let state = RefCell::new(PartStreamState {
@@ -458,15 +468,15 @@ impl<
         let final_ok = coord.to_obj_key()?;
         new_obj_key = Some(final_ok.clone());
         let vcrc = self
-          .assemble_multipart_stream(
-            &final_ok,
+          .assemble_multipart_stream(MultipartStreamSpec {
+            final_ok: &final_ok,
             is_encrypted,
-            &upload.content_type,
+            content_type: &upload.content_type,
             global_hdr,
-            &selected_parts,
+            parts: &selected_parts,
             trailer_bytes,
-            expected_stored_len,
-          )
+            expected_len: expected_stored_len,
+          })
           .await?;
         let entry = BlobEntry {
           blob_id,

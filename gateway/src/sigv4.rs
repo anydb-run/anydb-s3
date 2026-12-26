@@ -1,7 +1,7 @@
 //! AWS SigV4 header and presigned query verification backed by `aws_sigv4`.
 
 use anydb_spi_kv::{CdcSource, KvStore};
-use anydb_spi_tenant::{AuthSession, CapMask, EngineAuthSpi, TriggerCtx};
+use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
 use anydb_spi_type::{EngineId, PrincipalId};
 use anydb_tenant::TenantPlane;
 use aws_sigv4::{
@@ -241,7 +241,10 @@ pub(crate) async fn authenticate_sigv4_stream<G, S: KvStore + CdcSource + Clone>
       "zero principal id is invalid",
     ));
   };
-  let gate = EngineAuthSpi::check_gate(plane, tenant_id);
+  if plane.gate_is_stale() {
+    plane.sync_gate_cdc().await?;
+  }
+  let gate = plane.check_gate_fresh(tenant_id)?;
   if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
     return Err(S3Error::new(
       S3ErrCode::AccessDenied,

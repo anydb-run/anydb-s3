@@ -26,7 +26,6 @@ anydb_store = { path = "../../engine/store", version = "0.1.2", default-features
 anydb_tenant = { path = "../../tenant/core", version = "0.1.0" }
 anydb_net = { path = "../../net", version = "0.1.4" }
 aws_sigv4 = { path = "../../alg/net/aws_sigv4", version = "0.1.0" }
-byte_wild = { path = "../../alg/text/byte_wild", version = "0.2.0" }
 chunk_aead = { path = "../../alg/codec/chunk_aead", version = "0.1.0" }
 civil_date = { path = "../../alg/codec/civil_date", version = "0.1.0" }
 crc32c_simd = { path = "../../alg/codec/crc32c_simd", version = "0.1.0" }

@@ -5,12 +5,12 @@
 //! - `sigv4.rs` deferred `Expect: 100-continue` guard for small (`<= 64 KiB`) literal-SHA256 requests
 
 mod common;
-#[path = "common/gw.rs"]
-mod gw;
 
 use core::{
   cell::{Cell, RefCell},
+  fmt::Debug,
   future::Future,
+  hint::{black_box, spin_loop},
   net::SocketAddr,
   str::from_utf8,
 };
@@ -29,23 +29,17 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
-  S3GatewayCfg, SigV4SignReq,
-  auth::provision_s3_credential,
-  bind_s3_gateway,
-  checksum::base64_encode,
-  error::S3Error,
-  sigv4::{sha256_hex, sign_sigv4_headers},
+  S3GatewayCfg, bind_s3_gateway, checksum::base64_encode, error::S3Error, sigv4::sha256_hex,
 };
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, DeleteCond, DirectBypassReason, DirectTransferProbe, ListPage,
   ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjReadSession, ObjResult, ObjStore,
   ObjStreamStore, PinnedDirectFile, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
-use anydb_spi_tenant::CapMask;
-use anydb_spi_type::Epoch;
+use anydb_spi_type::{EngineMask, Epoch};
 use anydb_tenant::TenantPlane;
-use common::{HttpResp, send_signed, setup_tenant_owner, write_all};
-use gw::{assert_s3_err, init_plane, ok_or_fail};
+use aws_sigv4::{SignReq, sign_headers};
+use common::{HttpResp, send_signed, setup_tenant_owner, write_all, xml_tag};
 use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream};
 use hio_trait::AsyncReadRent;
 
@@ -53,10 +47,47 @@ const SMALL_EXPECT_LEN: usize = 1024;
 const BIG_DIRECT_LEN: usize = 4_500_000;
 const DIRECT_FILE_PREFIX_PAD: u64 = 128;
 
-fn now_secs_test() -> u64 {
+fn ok_or_fail<T, E: Debug>(res: Result<T, E>, msg: &str) -> T {
+  match res {
+    Ok(val) => val,
+    Err(err) => {
+      assert!(black_box(false), "{msg}: {err:?}");
+      loop {
+        spin_loop();
+      }
+    }
+  }
+}
+
+async fn init_plane(kv: MemKvStore) -> TenantPlane<MemKvStore> {
+  let plane = ok_or_fail(TenantPlane::new(kv), "tenant plane");
+  ok_or_fail(
+    plane.bootstrap_root(EngineMask::ALL).await,
+    "bootstrap root",
+  );
+  plane
+}
+
+fn assert_s3_err(resp: &HttpResp, status: u16, code: &str, ctx: &str) {
+  assert_eq!(
+    resp.status,
+    status,
+    "{ctx}: expected {status} {code}, got {} body={}",
+    resp.status,
+    resp.body_str()
+  );
+  assert_eq!(
+    xml_tag(resp.body_str(), "Code").as_deref(),
+    Some(code),
+    "{ctx}: unexpected error XML {}",
+    resp.body_str()
+  );
+}
+
+fn now_secs_test() -> i64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_secs())
+    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or_default())
 }
 
 #[derive(Clone)]
@@ -171,14 +202,14 @@ impl ObjStore for DirectTestObjStore {
 }
 
 impl ObjStreamStore for DirectTestObjStore {
-  async fn put_stream<F, Fut>(&self, init: StreamPutInit, mut next_chunk: F) -> ObjResult<ObjMeta>
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
   where
     F: FnMut() -> Fut,
     Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
   {
     let cond = init.cond.clone();
     let key = init.key.clone();
-    let meta = self.inner.put_stream(init, || next_chunk()).await?;
+    let meta = self.inner.put_stream(init, next_chunk).await?;
     self.recorded_puts.borrow_mut().push((key, cond));
     Ok(meta)
   }
@@ -206,7 +237,7 @@ impl ObjStreamStore for DirectTestObjStore {
       .cloned();
     let Some(entry) = entry else {
       return Ok(DirectTransferProbe::StreamTransform {
-        reason: DirectBypassReason::Compressed,
+        reason: DirectBypassReason::CompressedCodec(CodecKind::Lz4Fast),
         len: 0,
         checksum: Checksum::new(ChecksumAlg::Crc32c, 0),
       });
@@ -261,12 +292,12 @@ async fn read_one_http_message(stream: &mut TcpStream, raw: &mut Vec<u8>) -> Htt
   raw.drain(..hdr_end + 4);
 
   let mut lines = head_str.split("\r\n");
-  let status_line = lines.next().unwrap_or("");
+  let status_line = lines.next().map_or("", |s| s);
   let status = status_line
     .split_whitespace()
     .nth(1)
     .and_then(|s| s.parse::<u16>().ok())
-    .unwrap_or(0);
+    .unwrap_or_default();
   let mut headers = Vec::new();
   let mut content_len: Option<usize> = None;
   for line in lines {
@@ -312,8 +343,8 @@ fn build_expect_head(
   payload_sha256: &str,
 ) -> Vec<u8> {
   let signed = ok_or_fail(
-    sign_sigv4_headers(
-      &SigV4SignReq {
+    sign_headers(
+      &SignReq {
         method: "PUT",
         host,
         path: target,
@@ -329,7 +360,7 @@ fn build_expect_head(
       },
       now_secs_test(),
     ),
-    "sign_sigv4_headers",
+    "sign_headers",
   );
   format!(
     "PUT {target} HTTP/1.1\r\nHost: {host}\r\nAuthorization: {}\r\nx-amz-date: {}\r\nx-amz-content-sha256: {}\r\nContent-Length: {content_len}\r\nExpect: 100-continue\r\n\r\n",
@@ -362,28 +393,20 @@ async fn start_direct_gateway(
 
 #[test]
 fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
+  let rt = ok_or_fail(Runtime::new(), "os5_15 test runtime");
   ok_or_fail(
-    Runtime::new().block_on(async {
+    rt.block_on(async {
       let kv = MemKvStore::new();
       let obj = DirectTestObjStore::new();
       let plane = init_plane(kv.clone()).await;
-      let session = setup_tenant_owner(&plane, "zc-tenant", 31, CapMask::ALL).await;
-      let cred = ok_or_fail(
-        provision_s3_credential(
-          &plane,
-          session.tenant_id,
-          session.principal_id.get(),
-          "AKIAOS515ZC00001",
-          b"os515-secret-key-0123456789abcdef",
-          None,
-        )
-        .await,
-        "provision cred",
-      );
-      let creds = (
-        cred.access_key.as_str(),
-        b"os515-secret-key-0123456789abcdef".as_slice(),
-      );
+      let (_tid, _session, ak, sk) = setup_tenant_owner(
+        &plane,
+        "zc-tenant",
+        "zctenant",
+        b"os515-secret-key-0123456789abcdef",
+      )
+      .await;
+      let creds = (ak.as_str(), sk.as_slice());
 
       let (addr, host, stop, srv) = start_direct_gateway(kv, obj.clone()).await;
       assert_eq!(
@@ -696,7 +719,7 @@ fn os5_15_zero_copy_direct_and_raw_codec_and_small_expect_guard() {
 
       let _ = remove_file(&backing_path);
       stop.trigger();
-      srv.await;
+      let _ = srv.await;
       Ok::<(), S3Error>(())
     }),
     "os5_15 test runtime",

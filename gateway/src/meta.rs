@@ -494,6 +494,12 @@ impl<
         "tenant storage quota exceeded",
       ));
     }
+    if gate.blocks_engine(EngineId::S3) {
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "tenant quota exceeded",
+      ));
+    }
     let rbac_ok = if session.is_system {
       true
     } else if !session.cap_mask.contains(cap) {

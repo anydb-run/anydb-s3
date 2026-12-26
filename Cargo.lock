@@ -54,12 +54,14 @@ dependencies = [
  "hio_trait",
  "hipstr",
  "hmac",
+ "icode",
  "ihash",
  "ipnet",
  "itoa",
  "jiff",
  "ordkey",
  "pg_bytea",
+ "sha1",
  "sha2",
  "sonic-rs",
  "thiserror",
@@ -74,14 +76,12 @@ dependencies = [
  "anydb_base",
  "anydb_cdc",
  "anydb_spi_kv",
- "anydb_spi_type",
  "anydb_tuple",
- "crc32c_simd",
  "hio",
  "hio_exec",
  "hio_sync",
  "hipstr",
- "hlc_clock",
+ "icode",
  "ihash",
  "ordkey",
  "strum",
@@ -95,7 +95,6 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_spi_kv",
- "anydb_spi_sql",
  "anydb_spi_type",
  "hio",
  "hio_chan",
@@ -121,7 +120,6 @@ dependencies = [
  "fearless_simd",
  "fts_kernel",
  "hio",
- "hio_trait",
  "ipnet",
  "itoa",
  "jiff",
@@ -149,7 +147,6 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_type",
  "anydb_tuple",
- "hio_exec",
  "hipstr",
  "hlc_clock",
  "icode",
@@ -160,6 +157,7 @@ dependencies = [
  "thiserror",
  "uuid",
  "vec_dist",
+ "zerocopy",
 ]
 
 [[package]]
@@ -206,7 +204,6 @@ dependencies = [
  "hio_slab",
  "hio_sync",
  "hio_trait",
- "hipstr",
  "ihash",
  "log",
  "thiserror",
@@ -216,13 +213,11 @@ dependencies = [
 name = "anydb_obj_s3"
 version = "0.1.0"
 dependencies = [
- "anydb_rel_sys",
  "anydb_spi_proto",
  "anydb_spi_rel",
  "anydb_spi_tenant",
  "anydb_spi_type",
  "icode",
- "ihash",
  "ordkey",
  "thiserror",
 ]
@@ -258,7 +253,6 @@ dependencies = [
  "anydb_tenant",
  "aws_sigv4",
  "base64",
- "byte_wild",
  "chunk_aead",
  "civil_date",
  "crc32c_simd",
@@ -309,7 +303,6 @@ dependencies = [
 name = "anydb_spi_proto"
 version = "0.1.0"
 dependencies = [
- "anydb_spi_rel",
  "anydb_spi_tenant",
  "anydb_spi_type",
  "thiserror",
@@ -321,14 +314,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_kv",
  "anydb_spi_type",
- "thiserror",
-]
-
-[[package]]
-name = "anydb_spi_sql"
-version = "0.1.0"
-dependencies = [
- "anydb_spi_type",
+ "ordkey",
  "thiserror",
 ]
 
@@ -384,8 +370,6 @@ dependencies = [
  "anydb_spi_type",
  "anydb_store",
  "hio_sync",
- "hlc_clock",
- "icode",
  "ihash",
  "ordkey",
 ]
@@ -421,6 +405,7 @@ dependencies = [
  "crc32fast",
  "hmac",
  "pg_bytea",
+ "sha1",
  "sha2",
  "subtle",
  "thiserror",
@@ -1254,7 +1239,6 @@ dependencies = [
  "hio_fsblock",
  "hio_linux_sys",
  "hio_posix",
- "hio_queue",
  "hio_slab",
  "hio_trait",
  "libc",
@@ -1936,6 +1920,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]

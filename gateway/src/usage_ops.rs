@@ -213,6 +213,9 @@ impl<
     &self,
     req: WriteQuotaReq<'_>,
   ) -> S3Result<Option<QuotaReservation<L>>> {
+    if self.plane.gate_is_stale() {
+      self.plane.sync_gate_cdc().await?;
+    }
     let gate = self.plane.check_gate_fresh(req.session.tenant_id)?;
     if gate.quota_exceeded {
       return Err(S3Error::new(

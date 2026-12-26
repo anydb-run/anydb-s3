@@ -5,7 +5,7 @@ mod common;
 #[path = "common/gw.rs"]
 mod gw;
 
-use core::{net::SocketAddr, str::from_utf8};
+use core::{mem::take, net::SocketAddr, str::from_utf8};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_mock_kv::MemKvStore;
@@ -28,10 +28,10 @@ use hio_trait::AsyncReadRent;
 const BIG_CONTENT_LEN: u64 = 104_857_600;
 const STREAM_PUT_LEN: usize = 70_000;
 
-fn now_secs_test() -> u64 {
+fn now_secs_test() -> i64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_secs())
+    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or_default())
 }
 
 fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -149,7 +149,7 @@ async fn read_one_http_message(stream: &mut TcpStream, raw: &mut Vec<u8>) -> Htt
         }
         raw.extend_from_slice(&buf[..n]);
       }
-      core::mem::take(raw)
+      take(raw)
     }
   };
   HttpResp {
@@ -236,7 +236,8 @@ fn os5_13_expect_100_rejected_without_continue_or_body_read() {
       "create reader principal",
     );
     let (reader_ak, _) = ok_or_fail(
-      provision_s3_credential(&plane, &owner_session, reader_p.principal_id, b"reader-secret"),
+      provision_s3_credential(&plane, &owner_session, reader_p.principal_id, b"reader-secret")
+        .await,
       "provision reader cred",
     );
 

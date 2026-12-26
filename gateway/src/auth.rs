@@ -380,6 +380,9 @@ pub(crate) async fn refresh_tenant_state<S: KvStore + CdcSource + Clone>(
 ) -> S3Result<()> {
   plane.sync_gate_cdc().await?;
   plane.prepare_tenant(tenant_id).await?;
+  if plane.gate_is_stale() {
+    plane.sync_gate_cdc().await?;
+  }
   if let Some(meta) = plane.cached_tenant(tenant_id) {
     let gate = plane.cached_gate(tenant_id);
     if gate.epoch.get() < meta.epoch
