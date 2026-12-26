@@ -28,8 +28,8 @@ use anydb_s3_gateway::{
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{
-  DEFAULT_CHUNK_BYTE, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
-  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  DEFAULT_CHUNK_BYTE, DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult,
+  ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{EngineId, EngineMask, Epoch, TenantId};
 use anydb_tenant::TenantPlane;
@@ -99,12 +99,8 @@ impl ObjStore for IntegrityFaultObjStore {
     self.inner.head(key).await
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    self.inner.delete_if_version(key, expected_version).await
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
@@ -293,7 +289,12 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
     .expect("part coord")
     .to_obj_key()
     .expect("part ok");
-  assert!(obj.delete(&part_ok).await.expect("del old part"));
+  assert!(
+    obj
+      .delete(&part_ok, DeleteCond::any())
+      .await
+      .expect("del old part")
+  );
   let _ = obj
     .put(&part_ok, &repacked, PutCond::if_absent())
     .await

@@ -27,7 +27,7 @@ use anydb_s3_gateway::{
   },
 };
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_obj::{ListPageReq, ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ListPageReq, ObjStore, PutCond};
 use anydb_spi_type::EngineId;
 use chunk_aead::{CHUNK_MAGIC, MP_MAGIC};
 use common::{send_signed, setup_tenant_owner, xml_tag};
@@ -615,7 +615,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     let mut bad_mp = mp_blob;
     let mp_ct_off = bad_mp.len() / 2;
     bad_mp[mp_ct_off] ^= 0xff;
-    assert!(ok_or_fail(obj.delete(&mp_ok).await, "del mp blob"));
+    assert!(ok_or_fail(obj.delete(&mp_ok, DeleteCond::any()).await, "del mp blob"));
     let _ = ok_or_fail(
       obj.put(&mp_ok, &bad_mp, PutCond::if_absent()).await,
       "put bad mp blob",

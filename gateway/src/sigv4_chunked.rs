@@ -2,7 +2,10 @@
 
 use anydb_base::crypto::ct_eq;
 use aws_sigv4::{ChunkedConfig, ChunkedDecoder};
-use hio::srv::{Ctx, ReqBody};
+use hio::{
+  buf::LocalBuf,
+  srv::{Ctx, ReqBody},
+};
 use mime_stream::{FormEvent, MultipartFormParser};
 
 use crate::{
@@ -61,8 +64,41 @@ impl AwsChunkedCfg {
   }
 }
 
+pub(crate) enum PayloadChunk {
+  Local(LocalBuf),
+  Owned(Vec<u8>),
+}
+
+impl PayloadChunk {
+  #[inline]
+  pub(crate) fn as_slice(&self) -> &[u8] {
+    match self {
+      Self::Local(buf) => buf.as_slice(),
+      Self::Owned(buf) => buf.as_slice(),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn len(&self) -> usize {
+    self.as_slice().len()
+  }
+
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
+
+  #[inline]
+  pub(crate) fn into_vec(self) -> Vec<u8> {
+    match self {
+      Self::Local(buf) => buf.as_slice().to_vec(),
+      Self::Owned(buf) => buf,
+    }
+  }
+}
+
 pub(crate) enum RawBodySrc {
-  Buf { data: Vec<u8>, off: usize },
+  Buf(LocalBuf),
   Stream(ReqBody),
 }
 
@@ -70,30 +106,21 @@ impl RawBodySrc {
   pub(crate) fn from_ctx<G>(ctx: &Ctx<G>) -> Self {
     match ctx.take_stream_body() {
       Some(body) => Self::Stream(body),
-      None => Self::Buf {
-        data: ctx.body().to_vec(),
-        off: 0,
-      },
+      None => Self::Buf(LocalBuf::copy_from_slice(ctx.body())),
     }
   }
 
-  pub(crate) async fn pull_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
+  pub(crate) async fn pull_local(&mut self) -> S3Result<Option<LocalBuf>> {
     match self {
-      Self::Buf { data, off } => {
-        if *off >= data.len() {
+      Self::Buf(buf) => {
+        if buf.is_empty() {
           return Ok(None);
         }
-        let end = (*off + STREAM_SLICE_MAX).min(data.len());
-        let out = data[*off..end].to_vec();
-        *off = end;
-        if *off >= data.len() {
-          data.clear();
-          *off = 0;
-        }
-        Ok(Some(out))
+        let take = buf.len().min(STREAM_SLICE_MAX);
+        Ok(Some(buf.split_to(take)))
       }
       Self::Stream(body) => match body.next_chunk().await {
-        Ok(Some(buf)) => Ok(Some(buf.as_slice().to_vec())),
+        Ok(Some(buf)) => Ok(Some(buf)),
         Ok(None) => Ok(None),
         Err(err) => Err(S3Error::new(
           S3ErrCode::InvalidArgument,
@@ -101,6 +128,10 @@ impl RawBodySrc {
         )),
       },
     }
+  }
+
+  pub(crate) async fn pull_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
+    Ok(self.pull_local().await?.map(|buf| buf.as_slice().to_vec()))
   }
 }
 
@@ -257,10 +288,10 @@ enum PayloadSource {
 }
 
 impl PayloadSource {
-  async fn pull_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
+  async fn pull_chunk(&mut self) -> S3Result<Option<PayloadChunk>> {
     match self {
-      Self::Raw(raw) => raw.pull_chunk().await,
-      Self::MultipartFile(mp) => mp.pull_chunk().await,
+      Self::Raw(raw) => Ok(raw.pull_local().await?.map(PayloadChunk::Local)),
+      Self::MultipartFile(mp) => Ok(mp.pull_chunk().await?.map(PayloadChunk::Owned)),
     }
   }
 }
@@ -279,7 +310,7 @@ impl ReqPayloadStream {
   pub(crate) fn from_slice(data: Vec<u8>) -> Self {
     let len = data.len() as u64;
     Self {
-      src: PayloadSource::Raw(RawBodySrc::Buf { data, off: 0 }),
+      src: PayloadSource::Raw(RawBodySrc::Buf(LocalBuf::from_vec(data))),
       declared_len: Some(len),
       expected_sha256: None,
       plain_sha256: None,
@@ -343,7 +374,7 @@ impl ReqPayloadStream {
   }
 
   /// Pulls the next plaintext slice, verifying signatures and trailers incrementally.
-  pub(crate) async fn next_plain_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
+  pub(crate) async fn next_plain_chunk(&mut self) -> S3Result<Option<PayloadChunk>> {
     if self.done {
       return Ok(None);
     }
@@ -351,7 +382,7 @@ impl ReqPayloadStream {
       return match self.src.pull_chunk().await? {
         Some(chunk) => {
           if let Some(h) = &mut self.plain_sha256 {
-            h.update(&chunk);
+            h.update(chunk.as_slice());
           }
           Ok(Some(chunk))
         }
@@ -379,7 +410,7 @@ impl ReqPayloadStream {
 
     loop {
       match self.src.pull_chunk().await {
-        Ok(Some(wire)) => match dec.push(&wire) {
+        Ok(Some(wire)) => match dec.push(wire.as_slice()) {
           Ok(step) => {
             if step.done {
               self.done = true;
@@ -387,11 +418,11 @@ impl ReqPayloadStream {
               if step.plain.is_empty() {
                 return Ok(None);
               }
-              return Ok(Some(step.plain));
+              return Ok(Some(PayloadChunk::Owned(step.plain)));
             }
             if !step.plain.is_empty() {
               self.decoder = Some(dec);
-              return Ok(Some(step.plain));
+              return Ok(Some(PayloadChunk::Owned(step.plain)));
             }
           }
           Err(err) => {
@@ -426,7 +457,7 @@ impl ReqPayloadStream {
           "request control payload exceeds maximum allowed size",
         ));
       }
-      out.extend_from_slice(&chunk);
+      out.extend_from_slice(chunk.as_slice());
     }
     Ok(out)
   }

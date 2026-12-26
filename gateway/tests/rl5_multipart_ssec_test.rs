@@ -20,8 +20,8 @@ use anydb_s3_gateway::{
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
-  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
@@ -74,17 +74,11 @@ impl ObjStore for InstrumentedObjStore {
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
     self.inner.head(key).await
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     if self.fail_delete.get() {
       return Err(ObjErr::InvalidArg("injected delete failure".into()));
     }
-    self.inner.delete(key).await
-  }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    if self.fail_delete.get() {
-      return Err(ObjErr::InvalidArg("injected delete failure".into()));
-    }
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
@@ -578,7 +572,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
   let mut bad_crc = orig.clone();
   let last = bad_crc.len() - 1;
   bad_crc[last] ^= 0xff;
-  assert!(obj.inner.delete(&ok).await.expect("del"));
+  assert!(obj.inner.delete(&ok, DeleteCond::any()).await.expect("del"));
   let off_bad = Cell::new(0usize);
   obj
     .inner
@@ -611,7 +605,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
   );
 
   // 2) Truncated < 38B CHKMP001 container (just magic + 4 bytes).
-  assert!(obj.inner.delete(&ok).await.expect("del"));
+  assert!(obj.inner.delete(&ok, DeleteCond::any()).await.expect("del"));
   obj
     .inner
     .put(&ok, b"CHKMP001\x01\x00\x00\x00", PutCond::if_absent())

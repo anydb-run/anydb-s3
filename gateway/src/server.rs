@@ -7,10 +7,10 @@ use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use hio::{
-  current_net_core,
+  PlatDriver, current_net_core,
   signal::ShutdownFlag,
   spawn_local,
-  srv::{Ctx, Layer, Method, Response, Router, Server, Service, SrvCfg, StatusCode},
+  srv::{Ctx, Layer, Method, RawServer, Response, Router, Server, Service, SrvCfg, StatusCode},
   tcp::TcpListener,
   time::sleep,
 };
@@ -305,12 +305,10 @@ impl<
       *cors_hint = CorsRespHint::TenantOnly(session.tenant_id);
     }
 
+    let store = &self.store;
+    let max_body = Some(self.cfg.max_body_len as u64);
     let is_streaming_upload = matches!(
-      (
-        ctx.method(),
-        target.bucket.as_deref(),
-        target.key.as_deref(),
-      ),
+      (ctx.method(), target.bucket.as_deref(), target.key.as_deref()),
       (Method::Put, Some(_), Some(_))
         if !query.has("tagging")
           && !query.has("retention")
@@ -332,7 +330,7 @@ impl<
       target.bucket.as_deref(),
       target.key.as_deref(),
     ) {
-      (Method::Get, None, None) => self.store.list_buckets(&session).await,
+      (Method::Get, None, None) => store.list_buckets(&session).await,
       (Method::Head, None, None) => Ok(Response::new(StatusCode::OK)),
       (_, None, _) => Err(S3Error::new(
         S3ErrCode::MethodNotAllowed,
@@ -340,22 +338,20 @@ impl<
       )),
       // Bucket-level subresources
       (Method::Get, Some(b), None) if query.has("notification") => {
-        self.store.get_notification(&session, b).await
+        store.get_notification(&session, b).await
       }
       (Method::Put, Some(b), None) if query.has("notification") => {
-        self.store.put_notification(&session, b, body_slice).await
+        store.put_notification(&session, b, body_slice).await
       }
       (Method::Get, Some(b), None) if query.has("location") => {
-        self.store.get_bucket_location(&session, b).await
+        store.get_bucket_location(&session, b).await
       }
-      (Method::Get, Some(b), None) if query.has("cors") => {
-        self.store.get_bucket_cors(&session, b).await
-      }
+      (Method::Get, Some(b), None) if query.has("cors") => store.get_bucket_cors(&session, b).await,
       (Method::Put, Some(b), None) if query.has("cors") => {
-        self.store.put_bucket_cors(&session, b, body_slice).await
+        store.put_bucket_cors(&session, b, body_slice).await
       }
       (Method::Delete, Some(b), None) if query.has("cors") => {
-        self.store.delete_bucket_cors(&session, b).await
+        store.delete_bucket_cors(&session, b).await
       }
       (Method::Get, Some(b), None) if query.has("tagging") => {
         self.store.get_bucket_tagging(&session, b).await
@@ -540,42 +536,35 @@ impl<
           upload_id,
         };
         if let Some(copy_src) = ctx.header("x-amz-copy-source") {
-          self
-            .store
+          store
             .upload_part_copy(ctx, &session, target_part, copy_src)
             .await
         } else {
           let stream = payload_opt.take().ok_or_else(|| {
             S3Error::new(S3ErrCode::InternalError, "missing streaming upload body")
           })?;
-          self
-            .store
-            .upload_part_stream(ctx, &session, target_part, stream)
+          store
+            .upload_part_stream(ctx, &session, target_part, max_body, stream)
             .await
         }
       }
       (Method::Get, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
-        self
-          .store
-          .list_parts(&session, b, k, upload_id, &query)
-          .await
+        store.list_parts(&session, b, k, upload_id, &query).await
       }
       (Method::Delete, Some(b), Some(k)) if let Some(upload_id) = query.get("uploadId") => {
-        self
-          .store
+        store
           .abort_multipart_upload(&session, b, k, upload_id)
           .await
       }
       (Method::Put, Some(b), Some(k)) if let Some(copy_src) = ctx.header("x-amz-copy-source") => {
-        self.store.copy_object(ctx, &session, b, k, copy_src).await
+        store.copy_object(ctx, &session, b, k, copy_src).await
       }
       (Method::Put, Some(b), Some(k)) => {
         let stream = payload_opt
           .take()
           .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing streaming upload body"))?;
-        self
-          .store
-          .put_object_stream(ctx, &session, b, k, stream)
+        store
+          .put_object_stream(ctx, &session, b, k, max_body, stream)
           .await
       }
       (Method::Get, Some(b), Some(k)) => {
@@ -630,7 +619,7 @@ where
 
 /// Bound S3 HTTP/1.1 listener ready to drive its accept loop.
 pub struct BoundS3Server<B, O, S = NoopUsageSink, L = NoopQuotaLease> {
-  server: Server,
+  server: RawServer<PlatDriver>,
   gateway: S3Gateway<B, O, S, L>,
   flag: ShutdownFlag,
   stop: Shutdown,
@@ -768,7 +757,9 @@ pub fn bind_s3_gateway_with_hooks<
     .map_err(|err| S3Error::new(S3ErrCode::InternalError, err.to_string()))?;
   let server = Server::with_listener(listener)
     .cfg(srv_cfg)
-    .with_shutdown_flag(flag.clone());
+    .with_shutdown_flag(flag.clone())
+    .into_inner()
+    .with_send_file();
   Ok(BoundS3Server {
     server,
     gateway,

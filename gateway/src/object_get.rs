@@ -6,8 +6,8 @@ use std::rc::Rc;
 use anydb_obj_s3::Placement;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{
-  ChecksumAlg, DEFAULT_CHUNK_BYTE, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
-  ObjStore, ObjStreamStore, RangeSpec, StreamGetReq,
+  ChecksumAlg, DEFAULT_CHUNK_BYTE, DirectTransferProbe, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE,
+  ObjErr, ObjKey, ObjStore, ObjStreamStore, RangeSpec, StreamGetReq,
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
 use chunk_aead::{ChunkHeader, PartSpan};
@@ -73,6 +73,46 @@ impl<
     len: u32,
   ) -> S3Result<Vec<u8>> {
     read_range_checked_with(&self.obj, obj_key, off, len, "short read from object store").await
+  }
+
+  async fn try_direct_file_response(
+    &self,
+    obj_key: &ObjKey,
+    range_bounds: Option<(u64, u64)>,
+    status: StatusCode,
+    slice_len: u64,
+  ) -> S3Result<Option<Response>> {
+    let probe_range = match range_bounds {
+      Some((start, _end)) => match u32::try_from(slice_len) {
+        Ok(len) => Some(RangeSpec { off: start, len }),
+        Err(_) => return Ok(None),
+      },
+      None => None,
+    };
+    let probe = match self.obj.probe_direct_transfer(obj_key, probe_range).await {
+      Ok(probe) => probe,
+      Err(err) => return Err(err.into()),
+    };
+    let DirectTransferProbe::Direct {
+      file,
+      file_offset,
+      len,
+      ..
+    } = probe
+    else {
+      return Ok(None);
+    };
+    if len != slice_len {
+      return Ok(None);
+    }
+    let Some(Ok(std_file)) = file.try_clone_std_file() else {
+      return Ok(None);
+    };
+    Ok(Some(Response::new(status).file_body(
+      Rc::new(std_file),
+      file_offset,
+      len,
+    )))
   }
 
   async fn read_ssec_mp_part_buf(
@@ -506,6 +546,26 @@ impl<
       )
     })?;
     let obj_key = coord.to_obj_key()?;
+    if let Some(mut resp) = self
+      .try_direct_file_response(&obj_key, range_bounds, status, slice_len)
+      .await?
+    {
+      if let Some((start, end)) = range_bounds {
+        resp = resp.header(
+          "content-range",
+          format!("bytes {start}-{end}/{}", cur.size_byte),
+        );
+      }
+      self.record_read_usage(session.tenant_id, &res, slice_len, now_ms());
+      return Ok(apply_object_headers(
+        resp,
+        query,
+        &etag,
+        cur.updated_ms,
+        cur.version_seq,
+        Some(extra),
+      ));
+    }
     if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
       let payload = match range_bounds {
         Some((start, _end)) => {

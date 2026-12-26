@@ -46,8 +46,9 @@ pub mod xml_version;
 
 pub use auth::{
   CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, decode_s3_access_key,
-  encode_s3_access_key, parse_s3_target, percent_decode, provision_s3_credential, uri_encode,
+  encode_s3_access_key, parse_s3_target, percent_decode, provision_s3_credential,
 };
+pub use aws_sigv4::uri_encode;
 pub use error::{S3ErrCode, S3Error, S3Result};
 pub use meta::{S3BucketAdapter, S3Hub, S3Store, is_valid_bucket_name, s3_hub};
 pub use server::{

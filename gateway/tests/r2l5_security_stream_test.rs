@@ -26,8 +26,8 @@ use anydb_s3_gateway::{
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{
-  DEFAULT_CHUNK_BYTE, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  DEFAULT_CHUNK_BYTE, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{EngineMask, Epoch, TenantId};
 use anydb_tenant::TenantPlane;
@@ -95,18 +95,11 @@ impl ObjStore for ProbeObjStore {
     Ok(meta)
   }
 
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     if self.fail_delete.get() {
       return Err(ObjErr::InvalidArg("injected delete failure".into()));
     }
-    self.inner.delete(key).await
-  }
-
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    if self.fail_delete.get() {
-      return Err(ObjErr::InvalidArg("injected delete failure".into()));
-    }
-    self.inner.delete_if_version(key, expected_version).await
+    self.inner.delete(key, cond).await
   }
 
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {

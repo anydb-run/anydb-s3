@@ -10,7 +10,7 @@ use anydb_obj_s3::Error as ObjS3Error;
 use anydb_spi_kv::KvErr;
 use anydb_spi_obj::ObjErr;
 use anydb_spi_rel::RelErr;
-use anydb_spi_tenant::Error as SpiTenantError;
+use anydb_spi_tenant::TenantErr as SpiTenantError;
 use anydb_tenant::Error as TenantError;
 use hio::srv::{Method, Response, StatusCode};
 use thiserror::Error;

@@ -24,7 +24,7 @@ use anydb_s3_gateway::{
   },
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
-use anydb_spi_obj::{ObjStore, PutCond};
+use anydb_spi_obj::{DeleteCond, ObjStore, PutCond};
 use anydb_spi_type::EngineId;
 use chunk_aead::{CHUNK_MAGIC, MP_MAGIC};
 use common::{send_signed, setup_tenant_owner, xml_tag};
@@ -532,7 +532,7 @@ fn ar62_04_complete_multipart_rejects_same_len_tampered_ssec_part_header() {
     let mut stored_blob = ok_or_fail(obj.get(&part_ok).await, "get ool part").data;
     assert!(stored_blob.starts_with(CHUNK_MAGIC));
     stored_blob[16..24].copy_from_slice(&(64 * 1024_u64).to_be_bytes());
-    assert!(ok_or_fail(obj.delete(&part_ok).await, "delete old ool part"));
+    assert!(ok_or_fail(obj.delete(&part_ok, DeleteCond::any()).await, "delete old ool part"));
     let _ = ok_or_fail(
       obj.put(&part_ok, &stored_blob, PutCond::if_absent()).await,
       "rewrite tampered ool part",

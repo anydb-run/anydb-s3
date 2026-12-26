@@ -7,7 +7,7 @@ use core::{
 };
 
 use anydb_spi_kv::{CdcSource, KeyRange, KvPair, KvStore, KvTxn};
-use anydb_spi_obj::{ObjErr, ObjStore, ObjStreamStore};
+use anydb_spi_obj::{DeleteCond, ObjErr, ObjStore, ObjStreamStore};
 
 use crate::{
   bucket_cfg::CFG_CORS_ROUTE,
@@ -472,7 +472,7 @@ impl<
             del_keys.push(p.key);
             continue;
           };
-          if let Err(err) = self.obj.delete(&ok).await
+          if let Err(err) = self.obj.delete(&ok, DeleteCond::any()).await
             && !matches!(err, ObjErr::NotFound)
           {
             return Err(err.into());

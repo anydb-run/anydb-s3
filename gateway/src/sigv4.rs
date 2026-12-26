@@ -1,7 +1,7 @@
 //! AWS SigV4 header and presigned query verification backed by `aws_sigv4`.
 
 use anydb_spi_kv::{CdcSource, KvStore};
-use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi, TriggerCtx};
+use anydb_spi_tenant::{AuthSession, CapMask, EngineAuthSpi, TriggerCtx};
 use anydb_spi_type::{EngineId, PrincipalId};
 use anydb_tenant::TenantPlane;
 use aws_sigv4::{
@@ -91,7 +91,11 @@ async fn verify_hdr_payload_sha256<G>(
     return Ok(String::from(STREAMING_UNSIGNED_TRAILER));
   }
   if ctx.has_stream_body() {
-    if ctx.body_len_hint().is_some_and(|n| n <= 64 * 1024) {
+    let expect_continue = ctx.header("expect").is_some_and(|v| {
+      v.split(',')
+        .any(|p| p.trim().eq_ignore_ascii_case("100-continue"))
+    });
+    if !expect_continue && ctx.body_len_hint().is_some_and(|n| n <= 64 * 1024) {
       let buf = ctx.read_body(64 * 1024).await.map_err(|err| {
         S3Error::new(
           S3ErrCode::InvalidRequest,
@@ -237,7 +241,7 @@ pub(crate) async fn authenticate_sigv4_stream<G, S: KvStore + CdcSource + Clone>
       "zero principal id is invalid",
     ));
   };
-  let gate = TenantAuthSpi::check_gate(plane, tenant_id);
+  let gate = EngineAuthSpi::check_gate(plane, tenant_id);
   if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
     return Err(S3Error::new(
       S3ErrCode::AccessDenied,

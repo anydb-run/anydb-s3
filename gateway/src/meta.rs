@@ -10,13 +10,13 @@ use anydb_obj_s3::{
 };
 use anydb_rel_sys::ResourceRow;
 use anydb_spi_kv::{CdcSource, KvStore, KvTxn, ShardFence};
-use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
+use anydb_spi_obj::{DeleteCond, ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_proto::{EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_rel::{RelRow, RelTxn};
 use anydb_spi_tenant::{
   AuthSession, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineEnd, EngineHub,
-  EngineLink, Error as SpiTenantError, ProvisionReq, ProvisionRes, Result as SpiTenantResult,
-  RetireReq, TenantAuthSpi,
+  EngineLink, ProvisionReq, ProvisionRes, RetireReq, TenantErr as SpiTenantError,
+  TenantResult as SpiTenantResult,
 };
 use anydb_spi_type::{DatabaseId, EngineId, ResourceId, SchemaId};
 use anydb_tenant::TenantPlane;
@@ -494,7 +494,17 @@ impl<
         "tenant storage quota exceeded",
       ));
     }
-    let rbac_ok = self.plane.authorize(session, rid, cap).await?;
+    let rbac_ok = if session.is_system {
+      true
+    } else if !session.cap_mask.contains(cap) {
+      false
+    } else {
+      self
+        .plane
+        .get_grant(session.tenant_id, rid.get(), session.principal_id.get())
+        .await?
+        .is_some_and(|grant| CapMask::from_raw(grant.cap_mask).contains(cap))
+    };
     let policy_ctx = self.load_policy_ctx(session, res.resource_id).await?;
     Ok(PreparedBucketAuth {
       res,
@@ -627,7 +637,7 @@ impl<
   /// Best-effort cleanup of unreferenced `ObjStore` keys after transaction commit/abort.
   pub(crate) async fn delete_orphan_blobs(&self, keys: Vec<ObjKey>) {
     for key in keys {
-      let _ = self.obj.delete(&key).await;
+      let _ = self.obj.delete(&key, DeleteCond::any()).await;
     }
   }
 

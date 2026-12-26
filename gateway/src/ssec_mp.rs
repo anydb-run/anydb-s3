@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
+  ChecksumAlg, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjReadSession, ObjStore, ObjStreamStore,
   RangeSpec, StreamPutInit,
 };
 use chunk_aead::{
@@ -21,7 +21,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{S3Store, SseAlg},
   multipart::MAX_PART_NUMBER,
-  object_stream::{StreamWriteParts, verify_stream_meta_and_digest},
+  object_stream::{StreamWriteParts, put_cond_for_payload, verify_stream_meta_and_digest},
   sha256_stream::PayloadDigestAcc,
   sigv4_chunked::ReqPayloadStream,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -207,6 +207,22 @@ pub(crate) async fn read_range_checked_with<O: ObjStore>(
   Ok(bytes)
 }
 
+pub(crate) async fn read_range_checked_with_session<O: ObjStore>(
+  obj: &O,
+  session: &ObjReadSession,
+  off: u64,
+  len: u32,
+  err_msg: &'static str,
+) -> S3Result<Vec<u8>> {
+  let bytes = obj
+    .range_read_with_session(session, RangeSpec { off, len })
+    .await?;
+  if bytes.len() != len as usize {
+    return Err(S3Error::new(S3ErrCode::InternalError, err_msg));
+  }
+  Ok(bytes)
+}
+
 pub(crate) async fn read_range_vec<O: ObjStore>(
   obj: &O,
   obj_key: &ObjKey,
@@ -217,6 +233,7 @@ pub(crate) async fn read_range_vec<O: ObjStore>(
   let cap = usize::try_from(total_len)
     .map_err(|_| S3Error::new(S3ErrCode::InternalError, "copy read length overflow"))?;
   let mut out = Vec::with_capacity(cap);
+  let session = obj.open_read_session(obj_key).await?;
   let mut cur = off;
   let end = off
     .checked_add(total_len)
@@ -225,7 +242,7 @@ pub(crate) async fn read_range_vec<O: ObjStore>(
     let step = (end - cur).min(DEFAULT_CHUNK_BYTE as u64);
     let len = u32::try_from(step)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "copy read chunk overflow"))?;
-    let chunk = read_range_checked_with(obj, obj_key, cur, len, err_msg).await?;
+    let chunk = read_range_checked_with_session(obj, &session, cur, len, err_msg).await?;
     out.extend_from_slice(&chunk);
     cur = cur
       .checked_add(u64::from(len))
@@ -284,6 +301,7 @@ async fn emit_ssec_chunk_span<O: ObjStore>(
     out_buf.reserve(cap);
   }
 
+  let session = obj.open_read_session(req.obj_key).await?;
   let mut chunk_idx = first_chunk;
   while chunk_idx <= last_chunk {
     let end_chunk = chunk_idx
@@ -307,9 +325,9 @@ async fn emit_ssec_chunk_span<O: ObjStore>(
           "chunked AEAD read offset overflow",
         )
       })?;
-      let sealed = read_range_checked_with(
+      let sealed = read_range_checked_with_session(
         obj,
-        req.obj_key,
+        &session,
         read_off,
         need,
         "short read for chunked AEAD window",
@@ -540,7 +558,7 @@ impl<
     let payload_cell = RefCell::new(Some(payload));
     let digest_cell = RefCell::new(Some(digest_acc));
     let err_cell: RefCell<Option<S3Error>> = RefCell::new(None);
-    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
+    let cond = put_cond_for_payload(true, "");
     let init = StreamPutInit::new(req.ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
 
     let put_res = self
@@ -560,10 +578,11 @@ impl<
             *payload_cell.borrow_mut() = Some(src);
             match next {
               Ok(Some(chunk)) if !chunk.is_empty() => {
+                let slice = chunk.as_slice();
                 if let Some(acc) = digest_cell.borrow_mut().as_mut() {
-                  acc.update(&chunk);
+                  acc.update(slice);
                 }
-                pump.borrow_mut().seg_buf.extend_from_slice(&chunk);
+                pump.borrow_mut().seg_buf.extend_from_slice(slice);
               }
               Ok(Some(_)) => {}
               Ok(None) => pump.borrow_mut().payload_eof = true,

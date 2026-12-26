@@ -472,7 +472,13 @@ impl<
     dst_cipher: Option<(&[u8; 32], &[u8])>,
     expected_plain_len: u64,
   ) -> S3Result<((u64, u64), u32, u64)> {
-    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
+    let cond = if dst_cipher.is_some() {
+      PutCond::if_absent()
+        .with_codec(CodecKind::Raw)
+        .with_high_entropy_hint(true)
+    } else {
+      PutCond::if_absent().with_codec(CodecKind::Lz4Fast)
+    };
     let init = StreamPutInit::new(dst_obj_key.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
     let coalescer = RefCell::new(
       ChunkCoalescer::new(ChunkCfg::default(), dst_cipher, expected_plain_len)

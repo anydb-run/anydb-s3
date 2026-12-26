@@ -4,9 +4,9 @@ use core::{fmt::Write as _, str::from_utf8};
 
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
-use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi, TriggerCtx};
+use anydb_spi_tenant::{AuthSession, CapMask, EngineAuthSpi, TriggerCtx};
 use anydb_spi_type::{EngineId, PrincipalId, TenantId};
-use aws_sigv4::{parse_amz_date, verify_post_policy};
+use aws_sigv4::{parse_amz_date, uri_encode, verify_post_policy};
 use hio::srv::{Ctx, Response, StatusCode};
 use ihash::{HashSet, HashSetExt};
 use mime_stream::{
@@ -14,7 +14,7 @@ use mime_stream::{
 };
 
 use crate::{
-  auth::{CAP_S3_WRITE, now_ms, now_secs, parse_s3_route, resolve_s3_credential, uri_encode},
+  auth::{CAP_S3_WRITE, now_ms, now_secs, parse_s3_route, resolve_s3_credential},
   bucket_cfg::{BucketEncryptionConfig, ObjectLockConfig},
   bucket_cors::CorsRespHint,
   checksum::base64_decode,
@@ -395,7 +395,7 @@ impl<
         "zero principal id is invalid",
       ));
     };
-    let gate = TenantAuthSpi::check_gate(self.plane(), tenant_id);
+    let gate = EngineAuthSpi::check_gate(self.plane(), tenant_id);
     if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
       return Err(S3Error::new(
         S3ErrCode::AccessDenied,

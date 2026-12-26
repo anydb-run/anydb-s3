@@ -10,8 +10,7 @@ use anydb_spi_kv::{
   CdcSource, KeyRange, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
 };
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
-  StreamPutInit,
+  ChecksumAlg, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, StreamPutInit,
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::EngineId;
@@ -32,6 +31,7 @@ use crate::{
   },
   multipart::{MAX_PART_NUMBER, apply_sse_headers},
   object::validate_object_key,
+  object_stream::put_cond_for_payload,
   object_version::{WriteObjectOutcome, WriteObjectSpec},
   ssec_mp::read_range_checked_with,
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
@@ -223,12 +223,14 @@ impl<
   async fn assemble_multipart_stream(
     &self,
     final_ok: &ObjKey,
+    is_encrypted: bool,
+    content_type: &str,
     global_hdr: Vec<u8>,
     parts: &[(MultipartPartRecord, u64)],
     trailer_bytes: Vec<u8>,
     expected_len: u64,
   ) -> S3Result<u32> {
-    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
+    let cond = put_cond_for_payload(is_encrypted, content_type);
     let init = StreamPutInit::new(final_ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
     let state = RefCell::new(PartStreamState {
       global_hdr,
@@ -458,6 +460,8 @@ impl<
         let vcrc = self
           .assemble_multipart_stream(
             &final_ok,
+            is_encrypted,
+            &upload.content_type,
             global_hdr,
             &selected_parts,
             trailer_bytes,

@@ -26,7 +26,6 @@ anydb_tenant.workspace = true
 anydb_net.workspace = true
 aws_sigv4.workspace = true
 base64.workspace = true
-byte_wild.workspace = true
 chunk_aead.workspace = true
 civil_date.workspace = true
 crc32c_simd.workspace = true

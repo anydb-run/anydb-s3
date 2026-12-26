@@ -9,8 +9,8 @@ use anydb_spi_kv::{
   CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
 };
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, DEFAULT_CHUNK_BYTE, MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore,
-  PutCond, StreamPutInit,
+  ChecksumAlg, DEFAULT_CHUNK_BYTE, MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore,
+  StreamPutInit,
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::EngineId;
@@ -27,7 +27,9 @@ use crate::{
     etag_header_matches, extra_meta_key, format_etag_bytes,
   },
   multipart::apply_sse_headers,
-  object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget, StreamQuotaCtx},
+  object_stream::{
+    IngestStreamReq, IngestedPayload, StreamBlobTarget, StreamQuotaCtx, put_cond_for_payload,
+  },
   object_version::{
     PutWriteOutcome, PutWriteSpec, WriteObjectOutcome, WriteObjectSpec, apply_put_write_headers,
     extract_put_headers,
@@ -93,7 +95,8 @@ impl<
 {
   pub(crate) async fn store_large_payload(&self, obj_key: &ObjKey, data: &[u8]) -> S3Result<u32> {
     let crc = crc32c(data);
-    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
+    // Out-of-line blobs written via store_large_payload carry already-sealed ciphertext.
+    let cond = put_cond_for_payload(true, "");
     let meta = if data.len() <= MAX_SMALL_OBJ_BYTE {
       self.obj.put(obj_key, data, cond).await?
     } else {
@@ -145,6 +148,7 @@ impl<
         session,
         bucket,
         key,
+        None,
         ReqPayloadStream::from_slice(data.to_vec()),
       )
       .await
@@ -157,6 +161,7 @@ impl<
     session: &AuthSession,
     bucket: &str,
     key: &str,
+    max_body_len: Option<u64>,
     payload: ReqPayloadStream,
   ) -> S3Result<Response> {
     validate_object_key(key)?;
@@ -185,7 +190,7 @@ impl<
     let now = now_ms();
     let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
     let out = self
-      .execute_put_write(
+      .execute_put_write_bounded(
         ctx,
         session,
         PutWriteSpec {
@@ -199,6 +204,7 @@ impl<
           if_none_match,
           now,
         },
+        max_body_len,
         payload,
       )
       .await?;
@@ -213,6 +219,19 @@ impl<
     ctx: &Ctx<G>,
     session: &AuthSession,
     spec: PutWriteSpec<'_>,
+    payload: ReqPayloadStream,
+  ) -> S3Result<PutWriteOutcome> {
+    self
+      .execute_put_write_bounded(ctx, session, spec, None, payload)
+      .await
+  }
+
+  pub(crate) async fn execute_put_write_bounded<G>(
+    &self,
+    ctx: &Ctx<G>,
+    session: &AuthSession,
+    spec: PutWriteSpec<'_>,
+    max_body_len: Option<u64>,
     payload: ReqPayloadStream,
   ) -> S3Result<PutWriteOutcome> {
     let PutWriteSpec {
@@ -254,6 +273,8 @@ impl<
           cipher: cipher_arg,
           sse_alg: hdrs.sse_alg,
           kms_key_id: &eff_kms_key_id,
+          content_type: &hdrs.content_type,
+          max_body_len,
           quota: Some(StreamQuotaCtx {
             session,
             res,

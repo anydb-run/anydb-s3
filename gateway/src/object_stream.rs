@@ -27,11 +27,45 @@ use crate::{
     SseAlg, SseMeta, format_upload_id,
   },
   sha256_stream::PayloadDigestAcc,
-  sigv4_chunked::ReqPayloadStream,
+  sigv4_chunked::{PayloadChunk, ReqPayloadStream},
   ssec_mp::StreamMpWriteReq,
   usage_ops::WriteQuotaReq,
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
 };
+
+pub(crate) fn is_incompressible_content_type(content_type: &str) -> bool {
+  let media = content_type
+    .split(';')
+    .next()
+    .map_or("", str::trim)
+    .to_ascii_lowercase();
+  media.starts_with("image/")
+    || media.starts_with("video/")
+    || media.starts_with("audio/")
+    || matches!(
+      media.as_str(),
+      "application/zip"
+        | "application/x-zip-compressed"
+        | "application/gzip"
+        | "application/x-gzip"
+        | "application/zstd"
+        | "application/x-zstd"
+        | "application/x-xz"
+        | "application/x-bzip2"
+        | "application/x-lz4"
+        | "application/x-compressed"
+    )
+}
+
+pub(crate) fn put_cond_for_payload(is_encrypted: bool, content_type: &str) -> PutCond {
+  if is_encrypted || is_incompressible_content_type(content_type) {
+    PutCond::if_absent()
+      .with_codec(CodecKind::Raw)
+      .with_high_entropy_hint(true)
+  } else {
+    PutCond::if_absent().with_codec(CodecKind::Lz4Fast)
+  }
+}
 
 pub(crate) type PreparedSseWrite = (Option<([u8; 32], Vec<u8>)>, String);
 
@@ -55,6 +89,8 @@ pub(crate) struct IngestStreamReq<'a> {
   pub cipher: Option<(&'a [u8; 32], &'a [u8])>,
   pub sse_alg: SseAlg,
   pub kms_key_id: &'a str,
+  pub content_type: &'a str,
+  pub max_body_len: Option<u64>,
   pub quota: Option<StreamQuotaCtx<'a>>,
 }
 
@@ -222,17 +258,39 @@ impl<
       cipher,
       sse_alg,
       kms_key_id,
+      content_type,
+      max_body_len,
       quota: quota_ctx,
     } = req;
     let mut digest_acc = PayloadDigestAcc::from_ctx(ctx)?;
     let declared_len = payload.declared_plain_len();
+    if let (Some(limit), Some(d)) = (max_body_len, declared_len)
+      && d > limit
+    {
+      return Err(S3Error::new(
+        S3ErrCode::EntityTooLarge,
+        "Your proposed upload exceeds the maximum allowed size",
+      ));
+    }
+    // Reserve declared-length quota before confirming `100 Continue` or reading body bytes.
+    let mut pre_quota_guard = match (&quota_ctx, declared_len) {
+      (Some(qctx), Some(d)) => self.reserve_stream_quota(qctx, d).await?,
+      _ => None,
+    };
+    ctx.send_continue().await.map_err(|err| {
+      S3Error::new(
+        S3ErrCode::InvalidRequest,
+        format!("failed sending 100-continue response: {err}"),
+      )
+    })?;
+
     let inline_cap = usize::try_from(INLINE_MAX_BYTE).unwrap_or(16 * 1024);
 
     let mut head_buf = Vec::new();
     let mut reached_eof = false;
     while head_buf.len() <= inline_cap {
       match payload.next_plain_chunk().await? {
-        Some(chunk) => head_buf.extend_from_slice(&chunk),
+        Some(chunk) => head_buf.extend_from_slice(chunk.as_slice()),
         None => {
           reached_eof = true;
           break;
@@ -252,7 +310,9 @@ impl<
       }
       digest_acc.update(&head_buf);
       let (etag, checksum) = digest_acc.finish()?;
-      let quota_guard = if let Some(qctx) = &quota_ctx {
+      let quota_guard = if pre_quota_guard.is_some() {
+        pre_quota_guard.take()
+      } else if let Some(qctx) = &quota_ctx {
         self.reserve_stream_quota(qctx, plain_size).await?
       } else {
         None
@@ -324,11 +384,6 @@ impl<
       ));
     }
 
-    let pre_quota_guard = match (&quota_ctx, declared_len) {
-      (Some(qctx), Some(d)) => self.reserve_stream_quota(qctx, d).await?,
-      _ => None,
-    };
-
     let (blob_id, coord, ok) = self
       .alloc_stream_obj_key(session, bucket_id, &target)
       .await?;
@@ -373,7 +428,14 @@ impl<
       }
     } else {
       self
-        .stream_plain_into_obj(&ok, declared_len, head_buf, payload, digest_acc)
+        .stream_plain_into_obj(
+          &ok,
+          declared_len,
+          content_type,
+          head_buf,
+          payload,
+          digest_acc,
+        )
         .await
     };
 
@@ -420,11 +482,12 @@ impl<
     &self,
     ok: &ObjKey,
     declared_len: Option<u64>,
+    content_type: &str,
     head_buf: Vec<u8>,
     payload: ReqPayloadStream,
     digest_acc: PayloadDigestAcc,
   ) -> S3Result<StreamWriteParts> {
-    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
+    let cond = put_cond_for_payload(false, content_type);
     let init = StreamPutInit::new(ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
     let payload_cell = RefCell::new(Some(payload));
     let head_cell = RefCell::new((head_buf, 0usize));
@@ -461,7 +524,8 @@ impl<
         *payload_cell.borrow_mut() = Some(src);
         match next {
           Ok(Some(chunk)) => {
-            let new_len = *len_cell.borrow() + chunk.len() as u64;
+            let slice = chunk.as_slice();
+            let new_len = *len_cell.borrow() + slice.len() as u64;
             if let Some(d) = declared_len
               && new_len > d
             {
@@ -473,10 +537,10 @@ impl<
             }
             *len_cell.borrow_mut() = new_len;
             if let Some(acc) = digest_cell.borrow_mut().as_mut() {
-              acc.update(&chunk);
+              acc.update(slice);
             }
-            crc_cell.borrow_mut().update(&chunk);
-            Ok(Some(chunk))
+            crc_cell.borrow_mut().update(slice);
+            Ok(Some(chunk.into_vec()))
           }
           Ok(None) => Ok(None),
           Err(err) => {
@@ -518,7 +582,7 @@ impl<
       head_buf,
     } = req;
     let expected_stored = chunked_sealed_total_len(plain_len, SSEC_CHUNK_BYTE as u32)?;
-    let cond = PutCond::if_absent().with_codec(CodecKind::Lz4Fast);
+    let cond = put_cond_for_payload(true, "");
     let init = StreamPutInit::new(ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
 
     let mut coalescer_init = ChunkCoalescer::new(ChunkCfg::default(), Some((key, aad)), plain_len)
@@ -583,7 +647,7 @@ impl<
 }
 
 fn push_ssec_chunk_step(
-  res: S3Result<Option<Vec<u8>>>,
+  res: S3Result<Option<PayloadChunk>>,
   plain_len: u64,
   coalescer: &RefCell<ChunkCoalescer>,
   digest_cell: &RefCell<Option<PayloadDigestAcc>>,
@@ -598,9 +662,20 @@ fn push_ssec_chunk_step(
         ));
       }
       if let Some(acc) = digest_cell.borrow_mut().as_mut() {
-        acc.update(&chunk);
+        acc.update(chunk.as_slice());
       }
-      co.push_owned_chunk(chunk).map_err(map_chunk_err)
+      match chunk {
+        PayloadChunk::Owned(v) => co.push_owned_chunk(v).map_err(map_chunk_err),
+        PayloadChunk::Local(mut buf) => {
+          let consumed = co.push_plain_step(buf.as_slice()).map_err(map_chunk_err)?;
+          if consumed < buf.len() {
+            let tail = buf.split_off(consumed);
+            co.push_owned_chunk(tail.as_slice().to_vec())
+              .map_err(map_chunk_err)?;
+          }
+          Ok(())
+        }
+      }
     }
     None => coalescer.borrow_mut().finish().map_err(map_chunk_err),
   }

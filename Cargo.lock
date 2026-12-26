@@ -1097,6 +1097,7 @@ version = "0.2.0"
 dependencies = [
  "hio_buf",
  "hio_exec",
+ "hio_sync",
  "hio_trait",
  "thiserror",
 ]
@@ -1179,6 +1180,7 @@ dependencies = [
  "hio_buf",
  "hio_compress",
  "hio_exec",
+ "hio_fs",
  "hio_http1",
  "hio_http_base",
  "hio_net",

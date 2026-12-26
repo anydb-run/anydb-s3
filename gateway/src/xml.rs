@@ -2,10 +2,10 @@
 
 use core::{fmt::Write as _, str::from_utf8};
 
+use aws_sigv4::uri_encode;
 use itoa::Buffer;
 
 use crate::{
-  auth::uri_encode,
   error::{S3ErrCode, S3Error, S3Result},
   post_policy::parse_iso8601_utc_secs,
 };

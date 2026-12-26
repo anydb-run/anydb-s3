@@ -131,26 +131,6 @@ pub fn percent_decode(raw: &str) -> S3Result<String> {
     .map_err(|_| S3Error::new(S3ErrCode::InvalidUri, "non-UTF-8 percent-decoded path"))
 }
 
-/// Encodes `raw` following AWS SigV4 URI rules (`A-Z a-z 0-9 - _ . ~`).
-#[must_use]
-pub fn uri_encode(raw: &str, encode_slash: bool) -> String {
-  const HEX: &[u8; 16] = b"0123456789ABCDEF";
-  let mut out = String::with_capacity(raw.len());
-  for &b in raw.as_bytes() {
-    let keep = b.is_ascii_alphanumeric()
-      || matches!(b, b'-' | b'_' | b'.' | b'~')
-      || (!encode_slash && b == b'/');
-    if keep {
-      out.push(b as char);
-    } else {
-      out.push('%');
-      out.push(HEX[(b >> 4) as usize] as char);
-      out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-  }
-  out
-}
-
 /// Strips `:port` from an HTTP `Host` header, preserving IPv6 bracketed addresses.
 #[must_use]
 pub fn strip_host_port(host: &str) -> &str {

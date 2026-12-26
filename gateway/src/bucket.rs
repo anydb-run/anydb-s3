@@ -9,7 +9,7 @@ use anydb_obj_s3::{
 };
 use anydb_spi_kv::{CdcSource, KeyRange, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
-use anydb_spi_tenant::{AuthSession, CapMask, TenantAuthSpi};
+use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::{EngineId, EngineMask, ResourceId};
 use anydb_tenant::{CAP_TENANT_ADMIN, RESOURCE_ACTIVE, ResourceArgs};
 use hio::srv::{Response, StatusCode};
@@ -78,10 +78,14 @@ impl<
         if self.plane.gate_is_stale() {
           self.plane.sync_gate_cdc().await?;
         }
-        if !self
-          .plane
-          .authorize(session, rid, CapMask::from_raw(CAP_S3_READ))
-          .await?
+        if !session.is_system
+          && !self
+            .plane
+            .get_grant(session.tenant_id, rid.get(), session.principal_id.get())
+            .await?
+            .is_some_and(|grant| {
+              CapMask::from_raw(grant.cap_mask).contains(CapMask::from_raw(CAP_S3_READ))
+            })
         {
           continue;
         }

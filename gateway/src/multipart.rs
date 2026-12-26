@@ -319,6 +319,7 @@ impl<
         ctx,
         session,
         target,
+        None,
         ReqPayloadStream::from_slice(data.to_vec()),
       )
       .await
@@ -330,6 +331,7 @@ impl<
     ctx: &Ctx<G>,
     session: &AuthSession,
     target: PartTarget<'_>,
+    max_body_len: Option<u64>,
     payload: ReqPayloadStream,
   ) -> S3Result<Response> {
     let PartTarget {
@@ -426,6 +428,8 @@ impl<
           cipher: cipher_arg,
           sse_alg: up.sse.sse_alg(),
           kms_key_id: up.sse.kms_key_id(),
+          content_type: &up.content_type,
+          max_body_len,
           quota: None,
         },
         payload,

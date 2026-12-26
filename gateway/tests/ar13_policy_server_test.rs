@@ -28,8 +28,8 @@ use anydb_spi_kv::{
   ScanStatus, ShardFence, VersionedVal, WriteItem,
 };
 use anydb_spi_obj::{
-  ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
-  PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{DeadlineMs, EngineMask, Epoch, HlcTs, TenantId};
 use anydb_tenant::TenantPlane;
@@ -113,7 +113,7 @@ impl ObjStore for FailDeleteObjStore {
     list_page(req: &ListPageReq) -> ObjResult<ListPage>;
     fence_epoch(scope: &str, epoch: Epoch) -> ObjResult<Epoch>;
   }
-  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
     self.delete_calls.set(self.delete_calls.get() + 1);
     let gate = self.pause_gate.borrow_mut().take();
     if let Some((started, resume)) = gate {
@@ -123,14 +123,7 @@ impl ObjStore for FailDeleteObjStore {
     if self.should_fail(key) {
       Err(ObjErr::InvalidKey)
     } else {
-      self.inner.delete(key).await
-    }
-  }
-  async fn delete_if_version(&self, key: &ObjKey, expected_version: u64) -> ObjResult<bool> {
-    if self.should_fail(key) {
-      Err(ObjErr::InvalidKey)
-    } else {
-      self.inner.delete_if_version(key, expected_version).await
+      self.inner.delete(key, cond).await
     }
   }
 }
